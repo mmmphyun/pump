@@ -1,0 +1,328 @@
+/// `validate.blood`의 경계·적대적 입력, 오류 상한, 속성 기반 퍼징, 제로-할당 예산 테스트.
+namespace pump
+
+/// `v.finish()`가 성공(`()`)해야 하는 테스트 헬퍼.
+priv fn expect_finish_ok(move v: Validator) {
+    try {
+        v.finish()?
+    } catch {
+        ValidationError { .. } => assert false
+    }
+}
+
+/// `v.finish()`가 실패해야 하며 발생한 `ValidationError`를 반환하는 테스트 헬퍼.
+priv fn expect_finish_err(move v: Validator, detail: str = "request validation failed") -> ValidationError {
+    try {
+        v.finish(detail)?
+        assert false
+        ValidationError {}
+    } catch {
+        err => err
+    }
+}
+
+/// 정상 빠른 경로의 모든 검증 규칙이 힙을 0회 할당하는지 런타임 예산으로 검증한다.
+@budget(max_heap_allocs: 0)
+priv fn check_valid_fast_path_zero_alloc(
+    slug: str
+    id: str
+    mail: str
+    text: str
+    n: i64
+) -> bool {
+    let v = Validator.new()
+    v.trimmed_non_empty("text", text)
+    v.min_len("text", text, 1)
+    v.max_len("text", text, 16)
+    v.ascii_slug("slug", slug)
+    v.uuid("id", id)
+    v.email("mail", mail)
+    v.ascii_printable("text", text)
+    v.range_i64("n", n, std.i64.MIN, std.i64.MAX)
+    v.is_ok()
+}
+
+test "Validator.non_empty and trimmed_non_empty check ASCII and Unicode whitespace" {
+    let ok = Validator.new()
+    ok.non_empty("a", "x")
+    ok.trimmed_non_empty("b", "  ok  ")
+    ok.trimmed_non_empty("c", "한글😀")
+    assert ok.is_ok()
+    assert ok.len() == 0
+    expect_finish_ok(move ok)
+
+    let bad = Validator.new()
+    bad.non_empty("empty", "")
+    bad.trimmed_non_empty("ws_empty", "")
+    bad.trimmed_non_empty("ws_ascii", " \t\r\n ")
+    // NBSP(U+00A0)와 전각 공백(U+3000)도 유니코드 공백으로 거부되어야 한다.
+    bad.trimmed_non_empty("ws_unicode", "\u{00A0}\u{3000}")
+    assert !bad.is_ok()
+    assert bad.len() == 4
+    let err = expect_finish_err(move bad)
+    assert err.issues.len() == 4
+    assert !err.truncated
+}
+
+test "Validator.min_len, max_len, and max_bytes handle multi-byte UTF-8 and u64.MAX" {
+    let s = "한글😀"
+    assert s.len() == 10
+
+    let ok = Validator.new()
+    ok.min_len("s", s, 0)
+    ok.min_len("s", s, 3)
+    ok.max_len("s", s, 3)
+    ok.max_len("s", s, std.u64.MAX)
+    ok.max_bytes("s", s, 10)
+    ok.max_len("empty", "", 0)
+    assert ok.is_ok()
+    expect_finish_ok(move ok)
+
+    let bad = Validator.new()
+    bad.min_len("too_short", s, 4)
+    bad.max_len("too_long", s, 2)
+    bad.max_bytes("too_many_bytes", s, 9)
+    bad.max_len("non_empty_zero", "a", 0)
+    bad.min_len("empty_one", "", 1)
+    assert bad.len() == 5
+    let err = expect_finish_err(move bad)
+    assert err.issues.len() == 5
+    assert err.issues[0].code == "min_len"
+    assert err.issues[1].code == "max_len"
+    assert err.issues[2].code == "max_bytes"
+}
+
+test "Validator numeric ranges handle i64.MIN, i64.MAX, and u64.MAX without overflow" {
+    let ok = Validator.new()
+    ok.range_i64("full_min", std.i64.MIN, std.i64.MIN, std.i64.MAX)
+    ok.range_i64("full_max", std.i64.MAX, std.i64.MIN, std.i64.MAX)
+    ok.range_i64("zero", 0, -1, 1)
+    ok.range_u64("u_min", 0, 0, std.u64.MAX)
+    ok.range_u64("u_max", std.u64.MAX, 0, std.u64.MAX)
+    ok.min_u64("min_ok", 10, 10)
+    ok.max_u64("max_ok", std.u64.MAX, std.u64.MAX)
+    assert ok.is_ok()
+    expect_finish_ok(move ok)
+
+    let bad = Validator.new()
+    bad.range_i64("below", std.i64.MIN, std.i64.MIN + 1, std.i64.MAX)
+    bad.range_i64("above", std.i64.MAX, std.i64.MIN, std.i64.MAX - 1)
+    bad.range_i64("inverted", 0, 10, 5)
+    bad.range_u64("u_below", 4, 5, 10)
+    bad.range_u64("u_above", std.u64.MAX, 0, std.u64.MAX - 1)
+    bad.min_u64("min_bad", 9, 10)
+    bad.max_u64("max_bad", 11, 10)
+    assert bad.len() == 7
+    let err = expect_finish_err(move bad)
+    assert err.issues.len() == 7
+}
+
+test "Validator.one_of and require" {
+    let roles: [str; 3] = ["admin", "editor", "viewer"]
+    let empty_roles: [str; 0] = []
+
+    let ok = Validator.new()
+    ok.one_of("role", "editor", roles)
+    ok.require("agree", true, "must_agree", "must accept terms")
+    assert ok.is_ok()
+    expect_finish_ok(move ok)
+
+    let bad = Validator.new()
+    bad.one_of("role", "owner", roles)
+    bad.one_of("none", "admin", empty_roles)
+    bad.require("agree", false, "must_agree", "must accept terms")
+    assert bad.len() == 3
+    let err = expect_finish_err(move bad)
+    assert err.issues[0].code == "invalid_choice"
+    assert err.issues[1].code == "invalid_choice"
+    assert err.issues[2].code == "must_agree"
+}
+
+test "Validator.ascii_slug accepts valid slugs and rejects malformed inputs" {
+    let ok = Validator.new()
+    ok.ascii_slug("s1", "a")
+    ok.ascii_slug("s2", "0")
+    ok.ascii_slug("s3", "hello-world-123")
+    ok.ascii_slug("s4", "a-b-c")
+    assert ok.is_ok()
+    expect_finish_ok(move ok)
+
+    let bad = Validator.new()
+    bad.ascii_slug("empty", "")
+    bad.ascii_slug("lead_dash", "-a")
+    bad.ascii_slug("trail_dash", "a-")
+    bad.ascii_slug("only_dash", "-")
+    bad.ascii_slug("double_dash", "a--b")
+    bad.ascii_slug("upper", "A")
+    bad.ascii_slug("underscore", "a_b")
+    bad.ascii_slug("space", "a b")
+    bad.ascii_slug("utf8", "슬러그")
+    assert bad.len() == 9
+    let err = expect_finish_err(move bad)
+    assert err.issues.len() == 9
+    assert err.issues[0].code == "invalid_slug"
+}
+
+test "Validator.uuid accepts lower/upper hex and rejects wrong length, dash, or non-hex" {
+    let ok = Validator.new()
+    ok.uuid("lower", "550e8400-e29b-41d4-a716-446655440000")
+    ok.uuid("upper", "550E8400-E29B-41D4-A716-446655440000")
+    ok.uuid("mixed", "01234567-89ab-CDEF-0123-456789abcdef")
+    assert ok.is_ok()
+    expect_finish_ok(move ok)
+
+    let bad = Validator.new()
+    bad.uuid("empty", "")
+    bad.uuid("short", "550e8400-e29b-41d4-a716-44665544000")
+    bad.uuid("long", "550e8400-e29b-41d4-a716-4466554400000")
+    bad.uuid("bad_dash_8", "550e8400_e29b-41d4-a716-446655440000")
+    bad.uuid("bad_dash_13", "550e8400-e29b_41d4-a716-446655440000")
+    bad.uuid("bad_dash_18", "550e8400-e29b-41d4_a716-446655440000")
+    bad.uuid("bad_dash_23", "550e8400-e29b-41d4-a716_446655440000")
+    bad.uuid("non_hex", "550e8400-e29b-41d4-a716-44665544000g")
+    bad.uuid("extra_dash", "550e8400-e29b-41d4-a716-44665544000-")
+    bad.uuid("utf8", "550e8400-e29b-41d4-a716-44665544000한")
+    assert bad.len() == 10
+    let err = expect_finish_err(move bad)
+    assert err.issues.len() == 10
+    assert err.issues[0].code == "invalid_uuid"
+}
+
+test "Validator.email enforces length, @, domain labels, and blocks injection bytes" {
+    let local64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert local64.len() == 64
+    let local65 = "${local64}a"
+    let domain189 = "b.ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd.eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    assert domain189.len() == 189
+    let email254 = "$local64@$domain189"
+    assert email254.len() == 254
+    let email255 = "${email254}f"
+    assert email255.len() == 255
+
+    let ok = Validator.new()
+    ok.email("min", "a@b.c")
+    ok.email("std", "user.name+tag@sub-1.example.com")
+    ok.email("local64", "$local64@b.c")
+    ok.email("max254", email254)
+    assert ok.is_ok()
+    expect_finish_ok(move ok)
+
+    let bad = Validator.new()
+    bad.email("empty", "")
+    bad.email("no_at", "user.example.com")
+    bad.email("two_at", "a@b@c.d")
+    bad.email("no_local", "@b.c")
+    bad.email("no_domain", "a@")
+    bad.email("local65", "$local65@b.c")
+    bad.email("over254", email255)
+    bad.email("short_domain", "a@b.")
+    bad.email("no_dot", "a@localhost")
+    bad.email("lead_dot", "a@.b.c")
+    bad.email("trail_dot", "a@b.c.")
+    bad.email("double_dot", "a@b..c")
+    bad.email("lead_dash", "a@-b.c")
+    bad.email("trail_dash", "a@b-.c")
+    bad.email("label_lead_dash", "a@b.-c")
+    bad.email("label_trail_dash", "a@b.c-")
+    bad.email("space", "a b@c.d")
+    bad.email("crlf", "a\r\n@c.d")
+    bad.email("nul", "a\0@c.d")
+    bad.email("tab", "a\t@c.d")
+    bad.email("del", "a\x7f@c.d")
+    bad.email("non_ascii_local", "한@c.d")
+    bad.email("non_ascii_domain", "a@한.d")
+    assert bad.len() == 23
+    let err = expect_finish_err(move bad)
+    assert err.issues.len() == 23
+    assert err.issues[0].code == "invalid_email"
+}
+
+test "Validator.ascii_printable rejects TAB, CR, LF, NUL, DEL, and non-ASCII" {
+    let ok = Validator.new()
+    ok.ascii_printable("empty", "")
+    ok.ascii_printable("bounds", " ~!@#09AZaz")
+    assert ok.is_ok()
+    expect_finish_ok(move ok)
+
+    let bad = Validator.new()
+    bad.ascii_printable("tab", "a\tb")
+    bad.ascii_printable("cr", "a\rb")
+    bad.ascii_printable("lf", "a\nb")
+    bad.ascii_printable("crlf", "a\r\nb")
+    bad.ascii_printable("nul", "a\0b")
+    bad.ascii_printable("del", "a\x7fb")
+    bad.ascii_printable("ctrl", "\x1f")
+    bad.ascii_printable("utf8", "한글")
+    assert bad.len() == 8
+    let err = expect_finish_err(move bad)
+    assert err.issues.len() == 8
+    assert err.issues[0].code == "invalid_chars"
+}
+
+test "Validator caps stored issues at MAX_VALIDATION_ISSUES while tracking total_issues" {
+    let v = Validator.new()
+    for i in 0..100 {
+        v.record("f$i", "invalid", "bad value")
+    }
+    assert !v.is_ok()
+    assert v.len() == 64
+    assert v.total_issues == 100
+    let err = expect_finish_err(move v, "batch failed")
+    assert err.detail == "batch failed"
+    assert err.issues.len() == 64
+    assert err.truncated
+}
+
+test "Validator valid fast path performs zero heap allocations" {
+    let ok = check_valid_fast_path_zero_alloc(
+        "hello-world"
+        "550e8400-e29b-41d4-a716-446655440000"
+        "alice@example.com"
+        "printable"
+        42
+    )
+    assert ok
+}
+
+test "Validator rules never trap on arbitrary valid UTF-8 inputs" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let s = random.utf8(64)
+    let lo = random.int_span(std.i64.MIN, std.i64.MAX)
+    let hi = random.int_span(std.i64.MIN, std.i64.MAX)
+    let x = random.int_span(std.i64.MIN, std.i64.MAX)
+    let u_lo = random.uint_span(0, std.u64.MAX)
+    let u_hi = random.uint_span(0, std.u64.MAX)
+    let u_x = random.uint_span(0, std.u64.MAX)
+    let allowed: [str; 2] = ["alpha", "beta"]
+
+    let v = Validator.new()
+    v.non_empty("s", s)
+    v.trimmed_non_empty("s", s)
+    v.min_len("s", s, u_lo)
+    v.max_len("s", s, u_hi)
+    v.max_bytes("s", s, u_hi)
+    v.range_i64("x", x, lo, hi)
+    v.range_u64("u", u_x, u_lo, u_hi)
+    v.min_u64("u", u_x, u_lo)
+    v.max_u64("u", u_x, u_hi)
+    v.one_of("s", s, allowed)
+    v.ascii_slug("s", s)
+    v.uuid("s", s)
+    v.email("s", s)
+    v.ascii_printable("s", s)
+    v.require("s", x == lo, "eq", "mismatch")
+
+    let expected_ok = v.is_ok()
+    assert v.len() <= MAX_VALIDATION_ISSUES
+    try {
+        v.finish()?
+        assert expected_ok
+    } catch {
+        ValidationError { issues, truncated, .. } => {
+            assert !expected_ok
+            assert issues.len() <= MAX_VALIDATION_ISSUES
+            assert issues.len() > 0
+            assert !truncated
+        }
+    }
+}

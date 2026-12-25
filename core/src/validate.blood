@@ -1,0 +1,301 @@
+/// 요청 입력값을 할당 없이 선형 시간으로 검증하고 오류를 [[MAX_VALIDATION_ISSUES]] 상한으로 수집하는 `Validator`.
+///
+/// 왜 필요한가:
+/// 핸들러 경계에서 정규식 백트래킹(ReDoS), UTF-8 경계 슬라이싱 트랩, 정수 오버플로,
+/// 대량 오류 적재로 인한 메모리 폭증을 막으면서 RFC 9457 [[ValidationError]]로 일관되게 변환하기 위함.
+namespace pump
+
+/// 단일 요청 검증 동안 발생한 필드 오류를 상한 내에서 누적하는 수집기.
+///
+/// 제약:
+/// - 내부 `issues` 벡터는 최대 [[MAX_VALIDATION_ISSUES]]개까지만 보관한다.
+/// - `total_issues`는 실제 기록 시도 횟수를 추적하되 `std.u64.MAX`에서 포화시켜 오버플로를 방지한다.
+pub struct Validator {
+    /// 상한 내에서 보관된 필드별 검증 오류 목록.
+    priv issues: Vec<FieldIssue> = []
+    /// 상한 초과분을 포함해 누적된 전체 검증 실패 건수(`std.u64.MAX` 포화).
+    pub total_issues: u64 = 0
+}
+
+/// ASCII 16진수 문자(`[0-9a-fA-F]`) 여부를 판별한다.
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// 이메일 형식을 정규식 없이 단일 O(n) 바이트 스캔으로 검증한다.
+///
+/// 제약:
+/// - 전체 길이 1-254 바이트, 모든 바이트는 공백 제외 출력 가능 ASCII(`0x21..=0x7E`).
+/// - 정확히 하나의 `'@'`로 나뉘며 로컬 파트는 1-64 바이트.
+/// - 도메인 파트는 3 바이트 이상이고 하나 이상의 `'.'`을 포함하며, 빈 라벨(`..`)과 라벨 선두·말미 `'.'`·`'-'`를 거부한다.
+priv fn is_valid_email(value: str) -> bool {
+    let n = value.len()
+    if n == 0 || n > 254 {
+        return false
+    }
+    let seen_at = false
+    let local_len: u64 = 0
+    let domain_len: u64 = 0
+    let label_len: u64 = 0
+    let label_prev: u8 = 0
+    let dot_count: u64 = 0
+    for i in 0..n {
+        let b = value.byte(i)
+        // 제어 문자(NUL, TAB, CR, LF), 공백, DEL, 비-ASCII 바이트를 일괄 거부한다.
+        if b <= 0x20 || b >= 0x7F {
+            return false
+        }
+        if b == '@' {
+            if seen_at || local_len == 0 || local_len > 64 {
+                return false
+            }
+            seen_at = true
+        } else if !seen_at {
+            local_len += 1
+            if local_len > 64 {
+                return false
+            }
+        } else {
+            domain_len += 1
+            if b == '.' {
+                if label_len == 0 || label_prev == '-' {
+                    return false
+                }
+                dot_count += 1
+                label_len = 0
+                label_prev = 0
+            } else {
+                if label_len == 0 && b == '-' {
+                    return false
+                }
+                label_len += 1
+                label_prev = b
+            }
+        }
+    }
+    seen_at && domain_len >= 3 && dot_count > 0 && label_len > 0 && label_prev != '-'
+}
+
+/// 빈 `Validator` 인스턴스를 생성한다.
+pub fn Validator.new() -> Validator {
+    Validator {
+        issues: []
+        total_issues: 0
+    }
+}
+
+/// 현재까지 기록된 검증 실패가 없는지 반환한다.
+pub fn Validator.is_ok(v: Validator) -> bool {
+    v.total_issues == 0
+}
+
+/// 내부에 보관된 검증 실패 항목 수를 반환한다(최대 [[MAX_VALIDATION_ISSUES]]).
+///
+/// 상한을 초과한 전체 발생 횟수는 `v.total_issues`로 확인한다.
+pub fn Validator.len(v: Validator) -> u64 {
+    v.issues.len()
+}
+
+/// 검증 실패 1건을 기록한다.
+///
+/// 부작용 및 주의사항:
+/// - `total_issues`는 `std.u64.MAX`에 도달하면 더 이상 증가하지 않는다(오버플로 트랩 방지).
+/// - `issues` 보관 개수가 [[MAX_VALIDATION_ISSUES]]에 도달한 이후의 항목은 메모리 보호를 위해 버린다.
+pub fn Validator.record(mut v: Validator, field: str, code: str, message: str) {
+    if v.total_issues < std.u64.MAX {
+        v.total_issues += 1
+    }
+    if v.issues.len() < MAX_VALIDATION_ISSUES {
+        v.issues.push(FieldIssue {
+            field: field.clone()
+            code: code.clone()
+            message: message.clone()
+        })
+    }
+}
+
+/// 문자열의 바이트 길이가 1 이상인지 검증한다.
+pub fn Validator.non_empty(mut v: Validator, field: str, value: str) {
+    if value.len() == 0 {
+        v.record(field, "required", "must not be empty")
+    }
+}
+
+/// 문자열에 유니코드 공백(`White_Space`)이 아닌 스칼라가 하나 이상 있는지 힙 할당 없이 검증한다.
+pub fn Validator.trimmed_non_empty(mut v: Validator, field: str, value: str) {
+    for cp in value.chars() {
+        let is_ws = match std.text.Char.check(cp) {
+            .Some(ch) => std.text.is_whitespace(ch)
+            .None => false
+        }
+        if !is_ws {
+            return
+        }
+    }
+    v.record(field, "required", "must not be blank")
+}
+
+/// 문자열의 유니코드 스칼라 개수가 `min` 이상인지 검증한다.
+///
+/// `min`에 도달하는 즉시 순회를 중단해 긴 입력의 불필요한 스캔을 피한다.
+pub fn Validator.min_len(mut v: Validator, field: str, value: str, min: u64) {
+    if min == 0 {
+        return
+    }
+    let count: u64 = 0
+    for _ in value.chars() {
+        count += 1
+        if count >= min {
+            return
+        }
+    }
+    v.record(field, "min_len", "is shorter than minimum length")
+}
+
+/// 문자열의 유니코드 스칼라 개수가 `max` 이하인지 검증한다.
+///
+/// 증가 전 `count == max`를 검사하므로 `max == std.u64.MAX`에서도 오버플로가 발생하지 않으며,
+/// 상한을 넘는 즉시 순회를 중단한다.
+pub fn Validator.max_len(mut v: Validator, field: str, value: str, max: u64) {
+    let count: u64 = 0
+    for _ in value.chars() {
+        if count == max {
+            v.record(field, "max_len", "exceeds maximum length")
+            return
+        }
+        count += 1
+    }
+}
+
+/// 문자열의 UTF-8 바이트 길이가 `max` 이하인지 검증한다.
+pub fn Validator.max_bytes(mut v: Validator, field: str, value: str, max: u64) {
+    if value.len() > max {
+        v.record(field, "max_bytes", "exceeds maximum byte length")
+    }
+}
+
+/// 부호 있는 64비트 정수가 `[lo, hi]` 폐구간에 포함되는지 검증한다.
+///
+/// `hi - lo` 뺄셈을 사용하지 않으므로 `std.i64.MIN`·`std.i64.MAX` 경계에서도 오버플로 트랩이 발생하지 않는다.
+pub fn Validator.range_i64(mut v: Validator, field: str, value: i64, lo: i64, hi: i64) {
+    if value < lo || value > hi {
+        v.record(field, "out_of_range", "must be within allowed range")
+    }
+}
+
+/// 부호 없는 64비트 정수가 `[lo, hi]` 폐구간에 포함되는지 검증한다.
+pub fn Validator.range_u64(mut v: Validator, field: str, value: u64, lo: u64, hi: u64) {
+    if value < lo || value > hi {
+        v.record(field, "out_of_range", "must be within allowed range")
+    }
+}
+
+/// 부호 없는 64비트 정수가 `min` 이상인지 검증한다.
+pub fn Validator.min_u64(mut v: Validator, field: str, value: u64, min: u64) {
+    if value < min {
+        v.record(field, "min", "must be at least minimum value")
+    }
+}
+
+/// 부호 없는 64비트 정수가 `max` 이하인지 검증한다.
+pub fn Validator.max_u64(mut v: Validator, field: str, value: u64, max: u64) {
+    if value > max {
+        v.record(field, "max", "must be at most maximum value")
+    }
+}
+
+/// 문자열이 허용 목록 `allowed`의 어느 한 원소와 정확히 일치하는지 힙 할당 없이 검증한다.
+///
+/// 제약: `allowed`가 비어 있으면 항상 실패로 기록한다.
+pub fn Validator.one_of(mut v: Validator, field: str, value: str, allowed: [str]) {
+    for item in allowed {
+        if value == item {
+            return
+        }
+    }
+    v.record(field, "invalid_choice", "must be one of the allowed values")
+}
+
+/// 비어 있지 않은 소문자 ASCII 슬러그(`[a-z0-9-]`, 선두·말미 `-` 및 연속 `--` 금지)인지 검증한다.
+pub fn Validator.ascii_slug(mut v: Validator, field: str, value: str) {
+    let n = value.len()
+    if n == 0 || value.byte(0) == '-' || value.byte(n - 1) == '-' {
+        v.record(field, "invalid_slug", "must be a valid ascii slug")
+        return
+    }
+    let prev_dash = false
+    for i in 0..n {
+        let b = value.byte(i)
+        let is_dash = b == '-'
+        let is_ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || is_dash
+        if !is_ok || (is_dash && prev_dash) {
+            v.record(field, "invalid_slug", "must be a valid ascii slug")
+            return
+        }
+        prev_dash = is_dash
+    }
+}
+
+/// 하이픈 포함 표준 36바이트 UUID 형식(`8-4-4-4-12`, 16진수)인지 검증한다.
+pub fn Validator.uuid(mut v: Validator, field: str, value: str) {
+    if value.len() != 36 {
+        v.record(field, "invalid_uuid", "must be a valid uuid")
+        return
+    }
+    for i in 0..36 {
+        let b = value.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != '-' {
+                v.record(field, "invalid_uuid", "must be a valid uuid")
+                return
+            }
+        } else if !is_ascii_hex(b) {
+            v.record(field, "invalid_uuid", "must be a valid uuid")
+            return
+        }
+    }
+}
+
+/// 이메일 주소 형식을 O(n) 선형 스캔으로 검증한다(정규식 미사용).
+pub fn Validator.email(mut v: Validator, field: str, value: str) {
+    if !is_valid_email(value) {
+        v.record(field, "invalid_email", "must be a valid email address")
+    }
+}
+
+/// 모든 바이트가 출력 가능 ASCII(`0x20..=0x7E`)인지 검증한다.
+///
+/// TAB, CR, LF, NUL, DEL 및 비-ASCII 바이트를 거부해 헤더·로그 주입을 차단한다.
+pub fn Validator.ascii_printable(mut v: Validator, field: str, value: str) {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 0x20 || b > 0x7E {
+            v.record(field, "invalid_chars", "must contain only printable ascii characters")
+            return
+        }
+    }
+}
+
+/// 임의의 불리언 조건이 참인지 검증하고 거짓이면 지정한 오류를 기록한다.
+pub fn Validator.require(mut v: Validator, field: str, cond: bool, code: str, message: str) {
+    if !cond {
+        v.record(field, code, message)
+    }
+}
+
+/// 누적된 오류가 없으면 통과하고, 하나 이상 있으면 [[ValidationError]]를 발생시킨다.
+///
+/// `total_issues > MAX_VALIDATION_ISSUES`이면 `truncated: true`로 표시한다.
+pub fn Validator.finish(
+    move v: Validator
+    detail: str = "request validation failed"
+) fails { ValidationError } {
+    if v.total_issues == 0 {
+        return
+    }
+    fail ValidationError {
+        detail: detail.clone()
+        issues: v.issues
+        truncated: v.total_issues > MAX_VALIDATION_ISSUES
+    }
+}
