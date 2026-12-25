@@ -20,3 +20,7 @@ docs/reference/blood-v0.0.22/
 Thumbs.db
 .vscode/
 .idea/
+
+# Benchmark baseline deps
+node_modules/
+__pycache__/
