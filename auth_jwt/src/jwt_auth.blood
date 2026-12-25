@@ -247,7 +247,10 @@ priv fn validate_claim_items(items: Vec<str>, max_count: u64) -> Option<Vec<str>
     let out: Vec<str> = []
     for i in 0u64..items.len() {
         let item = items[i]
-        if item.trim().is_empty() || item.len() > MAX_JWT_CLAIM_ITEM_BYTES || has_ascii_control(item) {
+        if item.trim().is_empty()
+            || item.trim().len() != item.len()
+            || item.len() > MAX_JWT_CLAIM_ITEM_BYTES
+            || has_ascii_control(item) {
             return .None
         }
         out.push(item.clone())

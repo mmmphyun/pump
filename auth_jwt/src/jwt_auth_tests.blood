@@ -338,6 +338,7 @@ test "JwtAuthenticator rejects excessive leeway and ASCII control characters in 
     let sub_ws = sign_test_token(hdr, TestJwtPayload { sub: " user-42 " }, sk)
     let tenant_ws = sign_test_token(hdr, TestJwtPayload { tenant_id: .Some(" t1 ") }, sk)
     let role_ws = sign_test_token(hdr, TestJwtPayload { roles: ["   "] }, sk)
+    let role_padded = sign_test_token(hdr, TestJwtPayload { roles: [" admin "] }, sk)
     let future_iat = sign_test_token(hdr, TestJwtPayload { iat: TEST_NOW_SECS + 60i64 }, sk)
 
     let strict_cfg = AuthConfig {
@@ -350,6 +351,7 @@ test "JwtAuthenticator rejects excessive leeway and ASCII control characters in 
             assert pump.Authenticator.authenticate(pump.Credentials.Bearer(sub_ws)) is .Err(pump.AuthFailure.InvalidCredentials)
             assert pump.Authenticator.authenticate(pump.Credentials.Bearer(tenant_ws)) is .Err(pump.AuthFailure.InvalidCredentials)
             assert pump.Authenticator.authenticate(pump.Credentials.Bearer(role_ws)) is .Err(pump.AuthFailure.InvalidCredentials)
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(role_padded)) is .Err(pump.AuthFailure.InvalidCredentials)
             assert pump.Authenticator.authenticate(pump.Credentials.Bearer(future_iat)) is .Err(pump.AuthFailure.InvalidCredentials)
         }
         true
