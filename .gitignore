@@ -13,7 +13,7 @@ dist/
 *.out
 
 # Local upstream language reference snapshot (fetched per dev environment)
-docs/reference/blood-v0.0.22/
+docs/reference/
 
 # OS / Editor
 .DS_Store
