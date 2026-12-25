@@ -1,7 +1,7 @@
-/// `pump.ops`: optional structured access logging, Prometheus metrics, and graceful runner.
+/// `pump.ops`: 선택적 구조화 접근 로깅, Prometheus 메트릭, 드레인 실행기 확장 패키지.
 ///
-/// `caps` covers `http`, `log`, and `pump`'s manifest ceilings so callers using only core `pump`
-/// avoid `.Env` and `.Stdio` dependencies.
+/// `http`, `log`, `pump`의 권한 상한을 분리 수용해 코어 `pump`만 사용하는 호출자가
+/// `.Env` 및 `.Stdio` 권한을 끌어들이지 않도록 설계했다.
 Package {
     name: "pump.ops"
     src: "src"

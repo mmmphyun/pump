@@ -1,8 +1,8 @@
-/// `pump`: zero-allocation hybrid backend library layered on `pkg/http`.
+/// `pump`: `pkg/http` 위에 얹는 제로 할당 하이브리드 백엔드 라이브러리.
 ///
-/// `caps` mirrors `http`'s required manifest ceiling (`.Clock`, `.Fs`, `.Net`, `.Process`,
-/// `.Random`, `.Scheduler`). `pump`'s own source code never spawns processes or opens files directly;
-/// `RateLimit` uses `.Clock` only.
+/// `caps`는 `http`가 요구하는 매니페스트 상한(`.Clock`, `.Fs`, `.Net`, `.Process`,
+/// `.Random`, `.Scheduler`)을 따른다. `pump` 자체 코드는 프로세스 생성이나 파일 직접 열기를 하지 않으며,
+/// `RateLimit`만 `.Clock`을 사용한다.
 Package {
     name: "pump"
     src: "src"

@@ -90,8 +90,11 @@ pub fn bench_dispatch_bare_app(mut b: std.perf.Bencher) -> u64 {
             | http.RouteConflict.BacktrackLimitExceeded { .. } => .None
         }
         let .Some(router) = router_opt else {
+            assert false
             return 0u64
         }
+        let check_res = http.dispatch(router, mut req)
+        assert check_res.status == 200u16
         while b.step() {
             let res = http.dispatch(router, mut req)
             acc = acc.wrapping_add(res.status.to_u64())
@@ -122,6 +125,8 @@ pub fn bench_dispatch_pump_stack_authed(mut b: std.perf.Bencher) -> u64 {
             pump.RequestId(pump.RequestIdConfig {}),
         } {
             let router = http.compile_app()?
+            let check_res = http.dispatch(router, mut req)
+            assert check_res.status == 200u16
             while b.step() {
                 let res = http.dispatch(router, mut req)
                 acc = acc.wrapping_add(res.status.to_u64())
@@ -139,7 +144,7 @@ pub fn bench_dispatch_pump_stack_authed(mut b: std.perf.Bencher) -> u64 {
         | http.RouteConflict.InvalidPattern { .. }
         | http.RouteConflict.BacktrackLimitExceeded { .. } => false
     }
-    let _ = ok
+    assert ok
     acc
 }
 
@@ -165,6 +170,8 @@ pub fn bench_dispatch_pump_stack_401(mut b: std.perf.Bencher) -> u64 {
             pump.RequestId(pump.RequestIdConfig {}),
         } {
             let router = http.compile_app()?
+            let check_res = http.dispatch(router, mut req)
+            assert check_res.status == 401u16
             while b.step() {
                 let res = http.dispatch(router, mut req)
                 acc = acc.wrapping_add(res.status.to_u64())
@@ -182,6 +189,6 @@ pub fn bench_dispatch_pump_stack_401(mut b: std.perf.Bencher) -> u64 {
         | http.RouteConflict.InvalidPattern { .. }
         | http.RouteConflict.BacktrackLimitExceeded { .. } => false
     }
-    let _ = ok
+    assert ok
     acc
 }
