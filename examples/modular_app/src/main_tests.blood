@@ -472,6 +472,63 @@ test "build_runtime_tokens fails closed unless env tokens are set or demo opt-in
     }
 }
 
+test "parse_runtime_port defaults to 8080 and rejects invalid or out-of-range values" {
+    provide { std.sys.Env.Empty } {
+        assert parse_runtime_port() == .Some(8080u16)
+    }
+
+    let custom = try {
+        std.sys.EnvMap.from([("PORT", "18088")])?
+    } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    provide { std.sys.Env.Fixed(move custom) } {
+        assert parse_runtime_port() == .Some(18088u16)
+    }
+
+    let min_port = try {
+        std.sys.EnvMap.from([("PORT", "1")])?
+    } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    provide { std.sys.Env.Fixed(move min_port) } {
+        assert parse_runtime_port() == .Some(1u16)
+    }
+
+    let max_port = try {
+        std.sys.EnvMap.from([("PORT", "65535")])?
+    } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    provide { std.sys.Env.Fixed(move max_port) } {
+        assert parse_runtime_port() == .Some(65535u16)
+    }
+
+    let invalid_ports: Vec<str> = ["0", "65536", "", "abc", "123456"]
+    for raw in invalid_ports {
+        let env_map = try {
+            std.sys.EnvMap.from([("PORT", raw.clone())])?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        provide { std.sys.Env.Fixed(move env_map) } {
+            assert parse_runtime_port().is_none()
+        }
+    }
+}
+
 test "idempotency replays identical POST, rejects payload mismatch with 422, and isolates users" {
     let drain = pump.DrainState.new()
     defer drain.release()

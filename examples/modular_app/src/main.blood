@@ -18,6 +18,9 @@ priv const TASKS_BASE_ID: u32 = 200u32
 /// 인메모리 작업 저장소의 최대 보관 건수.
 priv const MAX_TASKS: u64 = 1024u64
 
+/// `PORT` 환경 변수 미설정 시 사용할 기본 수신 포트.
+priv const DEFAULT_PORT: u16 = 8080u16
+
 /// `Users` 모듈 응답 모델.
 @derive(std.Json, Eq, Show)
 pub struct UserSummary {
@@ -359,7 +362,33 @@ priv fn build_runtime_tokens() -> Option<Vec<pump.StaticTokenEntry>> needs { std
     ])
 }
 
-/// 전체 보안·관측성·드레인 파이프라인을 조립해 `127.0.0.1:8080`에서 서버를 실행한다.
+/// `PORT` 환경 변수를 파싱해 `1..=65535` 범위의 수신 포트를 반환한다.
+///
+/// 제약:
+/// - 미설정(`.None`)일 때만 `DEFAULT_PORT`를 반환한다.
+/// - 빈 값, 5바이트 초과, 파싱 오류, 범위(`1-65535`) 밖 값은 모두 `.None`으로 fail-closed 거부한다.
+priv fn parse_runtime_port() -> Option<u16> needs { std.sys.Env } {
+    match std.sys.Env.var("PORT") {
+        .None => .Some(DEFAULT_PORT)
+        .Some(raw) => {
+            if raw.is_empty() || raw.len() > 5u64 {
+                return .None
+            }
+            let parsed: u64 = try {
+                std.num.parse_u64(raw)?
+            } catch {
+                std.Malformed { .. } | std.Overflow {} => return .None
+            }
+            if 1u64 <= parsed && parsed <= 65535u64 {
+                .Some(parsed.to_u16())
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+/// 전체 보안·관측성·드레인 파이프라인을 조립해 `127.0.0.1:<PORT>`(기본 `8080`)에서 서버를 실행한다.
 ///
 /// `provide` 나열 순서는 안쪽 -> 바깥쪽이며 실행은 오른쪽(`RequestId`) -> 왼쪽(`ModularApp`)이다.
 pub fn main() -> u8 needs {
@@ -377,6 +406,11 @@ pub fn main() -> u8 needs {
 } {
     let .Some(tokens) = build_runtime_tokens() else {
         std.sys.Stdio.eprintln("error: PUMP_USER_TOKEN and PUMP_ADMIN_TOKEN must be set, non-empty, and distinct (set PUMP_ALLOW_DEMO_TOKENS=1 with neither token set only for local demo)")
+        return 1u8
+    }
+
+    let .Some(port) = parse_runtime_port() else {
+        std.sys.Stdio.eprintln("error: PORT must be an integer in 1..=65535")
         return 1u8
     }
 
@@ -398,7 +432,7 @@ pub fn main() -> u8 needs {
         burst: 20u64
     }
 
-    let listener = http.listen(8080u16)?
+    let listener = http.listen(port)?
     defer { let _ = try std.sys.Net.close(move listener) }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _ = try signals.close() }
