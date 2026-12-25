@@ -1,0 +1,374 @@
+/// `ratelimit.blood`의 `retry_after_secs_ceil` 경계값, `RateLimit` 각 키 모드,
+/// `max_keys` 포화 fail-closed, `ExceedsBurst`, `ProblemErrors` 연동 테스트.
+namespace pump
+
+/// 테스트용 가상 시계(`std.sys.Clock`)의 나노초 카운터를 제어하는 서비스.
+priv service VirtualClockCtl {
+    fn advance(ns: u64)
+}
+
+/// 원자 카운터 기반의 테스트 전용 `std.sys.Clock` 및 `VirtualClockCtl` 구현.
+///
+/// 제약: `std.sys.Clock.Test`와 달리 임의의 `u64` 나노초 증가를 원자적으로 수행하며,
+/// `wall`·`zone_offset`·`sleep`은 본 테스트에서 사용하지 않는 최소 스텁이다.
+priv layer AtomicTestClock: std.sys.Clock, VirtualClockCtl {
+    let ticks: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+
+    fn now() -> u64 {
+        std.sync.Shared.with(ticks) { a =>
+            std.sync.Atomic.load<u64>(a, std.sync.Ordering.Acquire)
+        }
+    }
+
+    fn wall() -> std.time.Timestamp {
+        let cur = std.sync.Shared.with(ticks) { a =>
+            std.sync.Atomic.load<u64>(a, std.sync.Ordering.Acquire)
+        }
+        std.time.Timestamp { ns: cur.to_i64() }
+    }
+
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        0i64
+    }
+
+    fn sleep(d: std.time.Duration) {
+        if d.ns > 0i64 {
+            let delta = d.ns.to_u64()
+            std.sync.Shared.with(ticks) { a =>
+                let _ = std.sync.Atomic.fetch_add<u64>(a, delta, std.sync.Ordering.AcqRel)
+            }
+        }
+    }
+
+    fn advance(ns: u64) {
+        std.sync.Shared.with(ticks) { a =>
+            let _ = std.sync.Atomic.fetch_add<u64>(a, ns, std.sync.Ordering.AcqRel)
+        }
+    }
+}
+
+/// 하위 `http.App.handle` 호출 횟수를 추적하는 테스트 전용 카운터 서비스.
+priv service RlHitCounter {
+    fn bump()
+    fn count() -> u64
+}
+
+/// `Shared<Mutex<u64>>` 기반의 테스트 전용 `RlHitCounter` 구현.
+priv layer RlHitCounter.Slot: RlHitCounter {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+
+    fn bump() {
+        std.sync.Shared.with_mutex(counter) { mut n =>
+            n += 1
+        }
+    }
+
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex(counter) { mut n =>
+            n
+        }
+    }
+}
+
+/// 정상 통과 시 `200 ok`를 반환하고 호출 횟수를 기록하는 테스트 전용 `http.App`.
+priv layer RlOkApp: http.App needs { RlHitCounter } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/rl", 1u32)?
+    }
+
+    fn handle(mut _req: http.Request) -> http.Response {
+        RlHitCounter.bump()
+        http.Response.ok("ok")
+    }
+}
+
+/// 원시 헤더 문자열을 포함한 합성 `http.Request`를 생성한다.
+priv fn rl_build_req(header_lines: str) -> http.Request {
+    let target = "/rl"
+    let buf = std.bytes.Bytes.new()
+    let target_len = target.len()
+    buf.push_str(target)
+    let headers_off = buf.len()
+    buf.push_str(header_lines)
+    let headers_len = buf.len() - headers_off
+    let body_off = buf.len()
+    let head = http.RequestHead {
+        method: http.Method.Get
+        target: std.bytes.Span { off: 0u32, len: target_len.to_u32() }
+        path_len: target_len.to_u32()
+        minor: 1u8
+        headers: std.bytes.Span { off: headers_off.to_u32(), len: headers_len.to_u32() }
+        header_count: 1u32
+        content_length: 0u64
+        chunked: false
+        keep_alive: true
+    }
+    http.Request {
+        head
+        body_span: std.bytes.Span { off: body_off.to_u32(), len: 0u32 }
+        rx: move buf
+    }
+}
+
+/// `retry_after_secs_ceil`이 힙 할당 0회로 동작함을 검증하는 비공개 래퍼.
+///
+/// 제약: `@budget`은 핫 리프 대신 비공개 테스트 래퍼에 배치한다.
+@budget(max_heap_allocs: 0)
+priv fn check_retry_after_zero_alloc(ns: u64) -> u64 {
+    retry_after_secs_ceil(ns)
+}
+
+/// 지정한 길이의 ASCII 문자 `'a'` 반복 문자열을 생성한다.
+priv fn repeat_a(len: u64) -> str {
+    let s: str = ""
+    for _ in 0..len {
+        s.push("a")
+    }
+    s
+}
+
+test "retry_after_secs_ceil handles zero, boundaries, and u64 MAX without heap alloc" {
+    assert check_retry_after_zero_alloc(0u64) == 1u64
+    assert check_retry_after_zero_alloc(1u64) == 1u64
+    assert check_retry_after_zero_alloc(ratelimit.NS_PER_SEC) == 1u64
+    assert check_retry_after_zero_alloc(ratelimit.NS_PER_SEC + 1u64) == 2u64
+    assert check_retry_after_zero_alloc(std.u64.MAX) == 18_446_744_074u64
+}
+
+test "RateLimit Global allows burst, denies with 429 Retry-After problem+json, and refills" {
+    let cfg = RateLimitConfig {
+        key: RateLimitKey.Global
+        rate: ratelimit.Rate.per_second(1u64)
+        burst: 2u64
+    }
+    provide { AtomicTestClock, RequestCtx.Empty, RlHitCounter.Slot, RlOkApp, RateLimit(cfg) } {
+        let r1 = rl_build_req("")
+        let res1 = http.App.handle(mut r1)
+        assert res1.status == 200u16
+
+        let r2 = rl_build_req("")
+        let res2 = http.App.handle(mut r2)
+        assert res2.status == 200u16
+
+        let r3 = rl_build_req("")
+        let res3 = http.App.handle(mut r3)
+        assert res3.status == 429u16
+        assert res3.content_type == http.PROBLEM_MEDIA_TYPE
+        assert res3.header("Retry-After") == .Some("1")
+        assert RlHitCounter.count() == 2u64
+
+        // 가상 시계를 1초 전진하면 토큰 1개가 보충되어야 한다.
+        VirtualClockCtl.advance(ratelimit.NS_PER_SEC)
+        let r4 = rl_build_req("")
+        let res4 = http.App.handle(mut r4)
+        assert res4.status == 200u16
+        assert RlHitCounter.count() == 3u64
+
+        let r5 = rl_build_req("")
+        let res5 = http.App.handle(mut r5)
+        assert res5.status == 429u16
+        assert res5.header("Retry-After") == .Some("1")
+        assert RlHitCounter.count() == 3u64
+    }
+}
+
+test "RateLimit Global ExceedsBurst returns 429 without Retry-After header" {
+    let cfg = RateLimitConfig {
+        key: RateLimitKey.Global
+        rate: ratelimit.Rate.per_second(1u64)
+        burst: 0u64
+    }
+    provide { AtomicTestClock, RequestCtx.Empty, RlHitCounter.Slot, RlOkApp, RateLimit(cfg) } {
+        let req = rl_build_req("")
+        let res = http.App.handle(mut req)
+        assert res.status == 429u16
+        assert res.content_type == http.PROBLEM_MEDIA_TYPE
+        assert res.header("Retry-After").is_none()
+        assert RlHitCounter.count() == 0u64
+    }
+}
+
+test "RateLimit PrincipalSub rejects unauthenticated with 401 and isolates users" {
+    let cfg = RateLimitConfig {
+        key: RateLimitKey.PrincipalSub
+        rate: ratelimit.Rate.per_second(1u64)
+        burst: 1u64
+    }
+    provide { AtomicTestClock, RequestCtx.Slot, RlHitCounter.Slot, RlOkApp, RateLimit(cfg) } {
+        // 미인증 요청은 401로 거부되며 빈 버킷 토큰을 소모하지 않아야 한다.
+        let anon_req = rl_build_req("")
+        let anon_res = http.App.handle(mut anon_req)
+        assert anon_res.status == 401u16
+        assert anon_res.content_type == http.PROBLEM_MEDIA_TYPE
+        assert RlHitCounter.count() == 0u64
+
+        // 빈 subject도 단일 "" 버킷으로 합쳐지지 않고 401로 거부되어야 한다.
+        RequestCtx.set_principal(Principal { subject: "" })
+        let empty_sub_req = rl_build_req("")
+        let empty_sub_res = http.App.handle(mut empty_sub_req)
+        assert empty_sub_res.status == 401u16
+        assert empty_sub_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        // alice의 버킷이 고갈되어도 bob은 독립적으로 허용되어야 한다.
+        RequestCtx.set_principal(Principal { subject: "alice" })
+        let a1 = rl_build_req("")
+        assert http.App.handle(mut a1).status == 200u16
+
+        let a2 = rl_build_req("")
+        let a2_res = http.App.handle(mut a2)
+        assert a2_res.status == 429u16
+        assert a2_res.content_type == http.PROBLEM_MEDIA_TYPE
+        assert a2_res.header("Retry-After") == .Some("1")
+
+        RequestCtx.set_principal(Principal { subject: "bob" })
+        let b1 = rl_build_req("")
+        assert http.App.handle(mut b1).status == 200u16
+        assert RlHitCounter.count() == 2u64
+    }
+}
+
+test "RateLimit PrincipalTenant handles missing tenant with 400 and shares tenant bucket" {
+    let cfg = RateLimitConfig {
+        key: RateLimitKey.PrincipalTenant
+        rate: ratelimit.Rate.per_second(1u64)
+        burst: 1u64
+    }
+    provide { AtomicTestClock, RequestCtx.Slot, RlHitCounter.Slot, RlOkApp, RateLimit(cfg) } {
+        // 미인증 요청은 401로 거부된다.
+        let unauth_req = rl_build_req("")
+        let unauth_res = http.App.handle(mut unauth_req)
+        assert unauth_res.status == 401u16
+        assert unauth_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        // tenant_id가 None이거나 빈 문자열인 인증 주체는 400으로 거부된다.
+        RequestCtx.set_principal(Principal { subject: "u1", tenant_id: .None })
+        let no_tid_req = rl_build_req("")
+        let no_tid_res = http.App.handle(mut no_tid_req)
+        assert no_tid_res.status == 400u16
+        assert no_tid_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        RequestCtx.set_principal(Principal { subject: "u1", tenant_id: .Some("") })
+        let empty_tid_req = rl_build_req("")
+        let empty_tid_res = http.App.handle(mut empty_tid_req)
+        assert empty_tid_res.status == 400u16
+        assert empty_tid_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        // 서로 다른 사용자여도 같은 테넌트면 단일 버킷을 공유한다.
+        RequestCtx.set_principal(Principal { subject: "u1", tenant_id: .Some("tenant-a") })
+        let t1 = rl_build_req("")
+        assert http.App.handle(mut t1).status == 200u16
+
+        RequestCtx.set_principal(Principal { subject: "u2", tenant_id: .Some("tenant-a") })
+        let t2 = rl_build_req("")
+        let t2_res = http.App.handle(mut t2)
+        assert t2_res.status == 429u16
+        assert t2_res.content_type == http.PROBLEM_MEDIA_TYPE
+        assert t2_res.header("Retry-After") == .Some("1")
+        assert RlHitCounter.count() == 1u64
+    }
+}
+
+test "RateLimit Header enforces max_len clamp, rejects missing/empty/oversized with 400" {
+    // max_len을 55 초과로 지정해도 내부적으로 55로 클램프되어야 한다.
+    let clamp_cfg = RateLimitConfig {
+        key: RateLimitKey.Header { name: "x-api-key", max_len: 100u64 }
+        rate: ratelimit.Rate.per_second(1u64)
+        burst: 1u64
+    }
+    provide { AtomicTestClock, RequestCtx.Empty, RlHitCounter.Slot, RlOkApp, RateLimit(clamp_cfg) } {
+        let missing = rl_build_req("")
+        let missing_res = http.App.handle(mut missing)
+        assert missing_res.status == 400u16
+        assert missing_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        let empty_hdr = rl_build_req("X-Api-Key: \r\n")
+        let empty_res = http.App.handle(mut empty_hdr)
+        assert empty_res.status == 400u16
+        assert empty_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        let at_55 = repeat_a(MAX_RATE_LIMIT_HEADER_LEN)
+        let ok_req = rl_build_req("X-Api-Key: $at_55\r\n")
+        assert http.App.handle(mut ok_req).status == 200u16
+
+        // 56바이트는 앞 55바이트로 절단되지 않고 400으로 거부되어야 한다.
+        let over_55 = repeat_a(MAX_RATE_LIMIT_HEADER_LEN + 1u64)
+        let bad_req = rl_build_req("X-Api-Key: $over_55\r\n")
+        let bad_res = http.App.handle(mut bad_req)
+        assert bad_res.status == 400u16
+        assert bad_res.content_type == http.PROBLEM_MEDIA_TYPE
+        assert RlHitCounter.count() == 1u64
+    }
+
+    // 사용자 지정 max_len(8) 이하만 허용한다.
+    let small_cfg = RateLimitConfig {
+        key: RateLimitKey.Header { name: "x-client", max_len: 8u64 }
+        rate: ratelimit.Rate.per_second(1u64)
+        burst: 1u64
+    }
+    provide { AtomicTestClock, RequestCtx.Empty, RlHitCounter.Slot, RlOkApp, RateLimit(small_cfg) } {
+        let ok_8 = rl_build_req("X-Client: 12345678\r\n")
+        assert http.App.handle(mut ok_8).status == 200u16
+
+        let bad_9 = rl_build_req("X-Client: 123456789\r\n")
+        let bad_9_res = http.App.handle(mut bad_9)
+        assert bad_9_res.status == 400u16
+        assert bad_9_res.content_type == http.PROBLEM_MEDIA_TYPE
+    }
+}
+
+test "RateLimit fails closed with 503 Retry-After 1 when max_keys is saturated" {
+    let cfg = RateLimitConfig {
+        key: RateLimitKey.Header { name: "x-client" }
+        rate: ratelimit.Rate.per_second(1u64)
+        burst: 1u64
+        max_keys: 2u64
+    }
+    provide { AtomicTestClock, RequestCtx.Empty, RlHitCounter.Slot, RlOkApp, RateLimit(cfg) } {
+        let r1 = rl_build_req("X-Client: k1\r\n")
+        assert http.App.handle(mut r1).status == 200u16
+
+        let r2 = rl_build_req("X-Client: k2\r\n")
+        assert http.App.handle(mut r2).status == 200u16
+
+        // 3번째 고유 키는 max_keys(2) 포화로 503 + Retry-After: 1을 반환한다.
+        let r3 = rl_build_req("X-Client: k3\r\n")
+        let r3_res = http.App.handle(mut r3)
+        assert r3_res.status == 503u16
+        assert r3_res.content_type == http.PROBLEM_MEDIA_TYPE
+        assert r3_res.header("Retry-After") == .Some("1")
+        assert RlHitCounter.count() == 2u64
+    }
+}
+
+test "RateLimit combined with ProblemErrors preserves Retry-After on 429 and 503" {
+    let cfg = RateLimitConfig {
+        key: RateLimitKey.Header { name: "x-client" }
+        rate: ratelimit.Rate.per_second(1u64)
+        burst: 1u64
+        max_keys: 1u64
+    }
+    provide {
+        AtomicTestClock
+        RequestCtx.Empty
+        RlHitCounter.Slot
+        RlOkApp
+        RateLimit(cfg)
+        ProblemErrors
+    } {
+        let r1 = rl_build_req("X-Client: alpha\r\n")
+        assert http.App.handle(mut r1).status == 200u16
+
+        let r2 = rl_build_req("X-Client: alpha\r\n")
+        let res429 = http.App.handle(mut r2)
+        assert res429.status == 429u16
+        assert res429.content_type == http.PROBLEM_MEDIA_TYPE
+        assert res429.header("Retry-After") == .Some("1")
+
+        let r3 = rl_build_req("X-Client: beta\r\n")
+        let res503 = http.App.handle(mut r3)
+        assert res503.status == 503u16
+        assert res503.content_type == http.PROBLEM_MEDIA_TYPE
+        assert res503.header("Retry-After") == .Some("1")
+        assert RlHitCounter.count() == 1u64
+    }
+}

@@ -1,0 +1,216 @@
+/// 요청당 토큰 버킷 레이트리밋 미들웨어(`RateLimit`), 키 정책(`RateLimitKey`), 설정(`RateLimitConfig`) 및
+/// `Retry-After` 올림 계산 헬퍼(`retry_after_secs_ceil`).
+///
+/// 왜 필요한가:
+/// - 단일 전역 버킷(`Global`)은 락프리 `ratelimit.AtomicLimiter`로 처리하고,
+///   인증 주체(`PrincipalSub`, `PrincipalTenant`) 및 헤더(`Header`) 기반 제한은
+///   상한(`max_keys`, `max_len <= 55`)이 강제된 `ratelimit.KeyedLimiter`로 격리하기 위함.
+/// - `ratelimit.KeyedLimiter`는 비시드(unseeded) `std.Map`을 사용하므로 HashDoS 방어선으로
+///   `max_keys` 상한과 `MAX_RATE_LIMIT_HEADER_LEN`(55바이트) 키 길이 상한을 강제한다.
+namespace pump
+
+/// `RateLimitConfig.max_keys`가 `0`이거나 생략될 때 적용하는 동시 추적 키 기본 상한.
+///
+/// 제약: `ratelimit.KeyedLimiter`가 비시드 `std.Map`을 사용하므로 무제한 키 삽입에 따른
+/// 메모리 고갈 및 HashDoS 위험을 막기 위해 양수 상한을 기본 강제한다.
+pub const DEFAULT_MAX_RATE_LIMIT_KEYS: u64 = 4096
+
+/// `RateLimitKey.Header` 키로 허용하는 최대 헤더 값 바이트 길이.
+///
+/// 제약: `ratelimit` 인라인 키 한계(55바이트)와 HashDoS 방어를 위해 `max_len`이
+/// 이 값을 넘으면 내부적으로 `55`로 클램프하며, 초과 헤더는 절단 충돌 없이 `400`으로 거부한다.
+pub const MAX_RATE_LIMIT_HEADER_LEN: u64 = 55
+
+/// 레이트리밋 버킷을 식별할 키 추출 전략.
+@derive(Eq, Show)
+pub enum RateLimitKey {
+    /// `RequestCtx.principal()`의 비어 있지 않은 `subject`를 키로 사용한다.
+    /// 반드시 `AuthGuard` 안쪽(`provide` 오른쪽)에 배치해야 하며, 미인증·빈 주체는 `401`로 거부한다.
+    PrincipalSub
+    /// `RequestCtx.principal()`의 비어 있지 않은 `tenant_id`를 키로 사용한다.
+    /// 미인증 요청은 `401`, 테넌트가 없거나 빈 문자열인 인증 주체는 `400`으로 거부한다.
+    PrincipalTenant
+    /// 지정한 요청 헤더 값을 키로 사용한다(누락·빈 값·길이 초과는 `400`으로 fail-closed 거부).
+    /// `max_len`은 내부적으로 [[MAX_RATE_LIMIT_HEADER_LEN]](55) 이하로 클램프된다.
+    Header { name: str, max_len: u64 = 55 }
+    /// 모든 요청이 단일 락프리 `ratelimit.AtomicLimiter` 버킷을 공유한다.
+    Global
+}
+
+/// `RateLimit` 미들웨어 설정.
+pub struct RateLimitConfig {
+    /// 버킷 키 추출 전략.
+    pub key: RateLimitKey
+    /// 토큰 보충 속도(`ratelimit.Rate`).
+    pub rate: ratelimit.Rate
+    /// 버킷 최대 용량(버스트 크기). `0`이면 모든 요청이 `Decision.ExceedsBurst`로 거부된다.
+    pub burst: u64
+    /// 키 기반 모드에서 동시에 추적할 최대 키 개수(`0`이면 [[DEFAULT_MAX_RATE_LIMIT_KEYS]] 적용).
+    pub max_keys: u64 = DEFAULT_MAX_RATE_LIMIT_KEYS
+}
+
+/// 나노초 대기 시간을 RFC 9110 `Retry-After` 정수 초 단위로 올림(ceil) 변환한다.
+///
+/// 제약:
+/// - `retry_after_ns == 0`이어도 즉시 재시도 폭주를 피하기 위해 최소 `1`초를 반환한다.
+/// - `retry_after_ns - 1`을 먼저 나눈 뒤 `1`을 더하므로 `std.u64.MAX` 입력에서도 오버플로가 없다.
+pub fn retry_after_secs_ceil(retry_after_ns: u64) -> u64 {
+    if retry_after_ns == 0u64 {
+        1u64
+    } else {
+        (retry_after_ns - 1u64) / ratelimit.NS_PER_SEC + 1u64
+    }
+}
+
+/// 요청과 키 정책으로부터 버킷 키를 추출하거나 실패 시 즉시 반환할 RFC 9457 응답을 돌려준다.
+///
+/// 제약:
+/// - 미인증 요청이 빈 문자열(`""`) 단일 버킷으로 합쳐져 타인 쿼터를 잠식하지 않도록 `401`로 차단한다.
+/// - `Header` 값은 절단(truncation)에 따른 키 충돌을 막기 위해 상한 초과 시 `400`으로 거부한다.
+priv fn resolve_rate_limit_key(req: http.Request, key_cfg: RateLimitKey) -> Result<str, http.Response> needs { RequestCtx } {
+    match key_cfg {
+        .PrincipalSub => match move RequestCtx.principal() {
+            .Some(p) => {
+                if p.subject.len() == 0u64 {
+                    .Err(http.Response.status_problem(401u16))
+                } else {
+                    .Ok(p.subject)
+                }
+            }
+            .None => .Err(http.Response.status_problem(401u16))
+        }
+        .PrincipalTenant => match move RequestCtx.principal() {
+            .Some(p) => match move p.tenant_id {
+                .Some(tid) => {
+                    if tid.len() == 0u64 {
+                        .Err(http.Response.status_problem(400u16))
+                    } else {
+                        .Ok(tid)
+                    }
+                }
+                .None => .Err(http.Response.status_problem(400u16))
+            }
+            .None => .Err(http.Response.status_problem(401u16))
+        }
+        .Header { name, max_len } => {
+            let eff_max: u64 = if max_len > MAX_RATE_LIMIT_HEADER_LEN {
+                MAX_RATE_LIMIT_HEADER_LEN
+            } else {
+                max_len
+            }
+            match move req.header(name) {
+                .Some(v) => {
+                    if v.len() == 0u64 || v.len() > eff_max {
+                        .Err(http.Response.status_problem(400u16))
+                    } else {
+                        .Ok(v)
+                    }
+                }
+                .None => .Err(http.Response.status_problem(400u16))
+            }
+        }
+        .Global => .Err(http.Response.status_problem(500u16))
+    }
+}
+
+/// `ratelimit.Decision`을 거부 응답으로 변환한다. 허용 시 `.None`을 반환한다.
+///
+/// - `Denied`: `429` Problem Details와 올림 계산된 `Retry-After` 헤더를 부여한다.
+/// - `ExceedsBurst`: 재시도 성공을 잘못 암시하지 않도록 `Retry-After` 없이 `429`를 반환한다.
+priv fn rate_limit_denied_response(dec: ratelimit.Decision) -> Option<http.Response> {
+    match dec {
+        .Allowed => .None
+        .Denied { retry_after_ns } => {
+            let secs = retry_after_secs_ceil(retry_after_ns)
+            .Some(http.Response.status_problem(429u16).with_header("Retry-After", "$secs"))
+        }
+        .ExceedsBurst => .Some(http.Response.status_problem(429u16))
+    }
+}
+
+/// `RateLimitConfig`로부터 락프리 전역 `AtomicLimiter`를 생성한다.
+///
+/// 제약: `layer` 본문의 `let` 초기화 스텝은 중첩 구조체 리터럴·분기식을 직접 허용하지 않으므로
+/// 별도 헬퍼 함수 호출로 분리한다.
+priv fn init_global_limiter(cfg: RateLimitConfig) -> ratelimit.AtomicLimiter {
+    ratelimit.AtomicLimiter.new(ratelimit.Config { rate: cfg.rate, burst: cfg.burst })
+}
+
+/// `RateLimitConfig`로부터 키 상한이 강제된 `Shared<Mutex<KeyedLimiter<str>>>`를 생성한다.
+///
+/// 제약: `cfg.max_keys == 0`이면 [[DEFAULT_MAX_RATE_LIMIT_KEYS]]를 적용하고, `shards`는 `0`으로 고정한다.
+priv fn init_keyed_limiter(
+    cfg: RateLimitConfig
+) -> std.sync.Shared<std.sync.Mutex<ratelimit.KeyedLimiter<str>>> fails { ratelimit.Error } {
+    let eff_max_keys: u64 = if cfg.max_keys == 0u64 {
+        DEFAULT_MAX_RATE_LIMIT_KEYS
+    } else {
+        cfg.max_keys
+    }
+    let lim = ratelimit.KeyedLimiter.new<str>(ratelimit.KeyedConfig {
+        rate: cfg.rate
+        burst: cfg.burst
+        max_keys: eff_max_keys
+        shards: 0u64
+    })?
+    std.sync.Shared.new_mutex(move lim)
+}
+
+/// 요청당 토큰 버킷 레이트리밋을 강제하는 `http.App` 미들웨어 레이어.
+///
+/// 배치 규칙:
+/// - `PrincipalSub`·`PrincipalTenant` 모드는 반드시 `AuthGuard` 안쪽(`provide` 오른쪽)에 배치해야 한다.
+///   바깥쪽에 배치하면 `RequestCtx.principal()`이 `.None`이므로 모든 요청이 `401`로 거부된다.
+/// - `ProblemErrors`와 조합 시 `429`·`503` 응답의 `Retry-After` 헤더와
+///   `application/problem+json` 형식이 그대로 보존된다.
+///
+/// 락 경계 및 HashDoS 주의사항:
+/// - `Global` 모드는 락프리 `ratelimit.AtomicLimiter`를 사용한다.
+/// - 키 기반 모드는 `std.sync.Shared<std.sync.Mutex<ratelimit.KeyedLimiter<str>>>`를 사용하며,
+///   시각 조회(`std.sys.Clock.now()`), 키 추출, 하위 `http.App.handle` 호출은 모두 뮤텍스 밖에서 수행한다.
+/// - `ratelimit.KeyedLimiter`는 비시드 `std.Map`을 사용하므로 `max_keys`(기본 `4096`)와
+///   `max_len <= 55` 상한을 HashDoS 방어선으로 강제한다.
+/// - `ShardedKeyedLimiter`는 `layer`에 drop 훅이 없어 선형 자원 누수가 생기므로 사용하지 않는다.
+pub layer RateLimit(config: RateLimitConfig): http.App needs { http.App, RequestCtx, std.sys.Clock } fails { ratelimit.Error } {
+    let global_lim: ratelimit.AtomicLimiter = init_global_limiter(config)
+    let keyed_lim: std.sync.Shared<std.sync.Mutex<ratelimit.KeyedLimiter<str>>> =
+        init_keyed_limiter(config)?
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if config.key is .Global {
+            let now_ns: u64 = std.sys.Clock.now()
+            let dec = global_lim.check(now_ns)
+            if rate_limit_denied_response(dec) is .Some(res) {
+                return res
+            }
+            return http.App.handle(mut req)
+        }
+        let key: str = match move resolve_rate_limit_key(req, config.key) {
+            .Ok(k) => k
+            .Err(res) => return res
+        }
+        // 시계 조회와 키 추출을 임계 구역 밖에서 끝내 뮤텍스 보유 시간을 check 1회로 제한한다.
+        let now_ns: u64 = std.sys.Clock.now()
+        let checked: Result<ratelimit.Decision, ratelimit.Error> =
+            std.sync.Shared.with_mutex(keyed_lim) { mut lim =>
+                try lim.check(key, now_ns)
+            }
+        match checked {
+            .Ok(dec) => {
+                if rate_limit_denied_response(dec) is .Some(res) {
+                    return res
+                }
+                http.App.handle(mut req)
+            }
+            .Err(err) => match err {
+                // max_keys 포화 시에도 fail-closed(503 + Retry-After: 1)로 응답한다.
+                ratelimit.Error.KeyLimitReached | ratelimit.Error.InvalidConfig =>
+                    http.Response.status_problem(503u16).with_header("Retry-After", "1")
+            }
+        }
+    }
+}
