@@ -21,14 +21,14 @@ flowchart LR
     Cors --> ProblemErrors["ProblemErrors"]
     ProblemErrors --> BodyLimit["BodyLimit"]
     BodyLimit --> HealthRoutes["HealthRoutes (/healthz, /readyz)"]
-    HealthRoutes --> OpenApiRoute["OpenApiRoute (/openapi.json)"]
-    OpenApiRoute --> AuthGuard["AuthGuard (401 -> 404/405 -> 403)"]
+    HealthRoutes --> AuthGuard["AuthGuard (401 -> 404/405 -> 403)"]
     AuthGuard --> RateLimit["RateLimit (PrincipalSub)"]
-    RateLimit --> App["App / Module Router"]
+    RateLimit --> OpenApiRoute["OpenApiRoute (/openapi.json)"]
+    OpenApiRoute --> App["App / Module Router"]
 ```
 
 - `RequestId`를 `AccessLog` 바깥에 두어 종료 시 `defer RequestCtx.clear()`가 실행되기 전에 `AccessLog`가 `request_id`를 기록하도록 보장한다.
-- 공개 엔드포인트(`/healthz`, `/readyz`, `/openapi.json`)가 필요한 경우에만 `HealthRoutes`·`OpenApiRoute`를 `AuthGuard` 바깥에 배치한다.
+- 운영 환경 기본값으로 `OpenApiRoute`를 `AuthGuard` 안쪽에 배치한다(`examples/modular_app/src/main.blood`). `/healthz`·`/readyz`만 프로브용으로 바깥에 둔다.
 - `PrincipalSub`/`PrincipalTenant` 기반 `RateLimit`은 반드시 `AuthGuard` 안쪽에 배치해 미인증 요청이 사용자 버킷을 소모하지 못하도록 막는다.
 
 ## 패키지 구성 및 권한 상한 (`caps`)
@@ -93,40 +93,42 @@ pub service Notes {
 
 ## 벤치마크 요약
 
-상세 목표와 공정성 규칙은 [bench/TARGETS.md](bench/TARGETS.md), 실행 하네스는 [bench/run_bench.py](bench/run_bench.py)에 정의되어 있다.
+상세 목표와 공정성 규칙은 [bench/TARGETS.md](bench/TARGETS.md), 실행 하네스는 [bench/run_bench.py](bench/run_bench.py), 전체 Linux x86-64 CI 결과 표는 [bench/RESULTS.md](bench/RESULTS.md)에 있다.
 
-### 결정적 지표 (하드웨어 무관, Blood `0.0.22` `--release` Windows x86-64 빌드)
+### 결정적 지표 (하드웨어 무관, Blood `0.0.22` `--release`, Linux x86-64 CI Run `51742486971`)
 
-| 아티팩트 | 바이트 크기 | 비고 |
+| 아티팩트 | Linux x86-64 크기 | 비고 |
 |---|---:|---|
-| `target/raw_http_bench_server.exe` | `771,584` B (`0.74 MiB`) | 순수 `pkg/http` 기준 서버 |
-| `target/pump_bench_server.exe` | `836,096` B (`0.80 MiB`) | 전체 `pump` 미들웨어 스택 (`+64.5 KiB`) |
-| `target/minimal_api.exe` | `833,536` B (`0.80 MiB`) | FastAPI형 최소 예제 |
-| `target/modular_app.exe` | `1,037,312` B (`0.99 MiB`) | NestJS형 다중 모듈 + `pump.ops` 예제 |
+| `target/raw_http_bench_server` | `825K` (`0.80 MiB`) | 순수 `pkg/http` 기준 서버 |
+| `target/pump_bench_server` | `888K` (`0.87 MiB`) | 전체 `pump` 미들웨어 스택 (`+63K`) |
+| `target/minimal_api` | `884K` (`0.86 MiB`) | FastAPI형 최소 예제 |
+| `target/modular_app` | `1008K` (`0.98 MiB`) | NestJS형 다중 모듈 + `pump.ops` 예제 |
 
+- 테스트 검증(CI Run `51742486971`): `blood check` 통과, `blood lint` 워크스페이스 `0`건, `blood test` `93/93` 통과, `blood test --release`(VM 전용 `std.Tape` 제외) `82/82` 통과.
 - 핫 패스 제로 할당: `Principal.has_role`, `Validator` 유효 경로, `is_valid_request_id`, `is_blank_header_value`, `retry_after_secs_ceil`, `can_transition_drain`, `MountRange.contains`에 `@budget(max_heap_allocs: 0)` 검증 적용.
 
-### 마이크로 벤치마크 (`blood bench -k bench_dispatch`, `-O3`, 로컬 Windows)
+### 마이크로 벤치마크 (`blood bench -k bench_dispatch`, `-O3`, Linux x86-64 CI Run `51742486971`)
 
 | 벤치마크 | 중앙값 (ns/iter) | p95 (ns/iter) | Peak RSS |
 |---|---:|---:|---:|
-| `pump.bench_dispatch_bare_app` | `50.60` | `51.53` | `4.2 MiB` |
-| `pump.bench_dispatch_pump_stack_401` | `1738.3` | `1863.8` | `4.3 MiB` |
-| `pump.bench_dispatch_pump_stack_authed` | `1758.1` | `1836.6` | `4.3 MiB` |
+| `pump.bench_dispatch_bare_app` | `26.80` | `27.39` | `2.4 MiB` |
+| `pump.bench_dispatch_pump_stack_401` | `941.6` | `1002.6` | `2.4 MiB` |
+| `pump.bench_dispatch_pump_stack_authed` | `998.2` | `1003.8` | `2.4 MiB` |
 
-### E2E 크로스 언어 벤치마크 (로컬 Windows 11 AMD64, 12코어, concurrency=16, 4 client procs, 0 errors)
+### E2E 크로스 언어 벤치마크 (공유 VM 변동 포함, `ubuntu-latest` 4 vCPU, `Linux-7.0.0-1024-azure-x86_64`, `concurrency=16`, `4` client procs, `0` errors, CI Run `51742486971`)
 
-| 대상 | S1 401 RPS (p99) | S2 422 RPS (p99) | S3 200 RPS (p99) | S4 201 RPS (p99) | 안정 RSS |
-|---|---:|---:|---:|---:|---:|
-| `pump` | `32,389.5` (`1.00ms`) | `28,671.5` (`1.09ms`) | `30,553.0` (`1.07ms`) | `31,098.0` (`1.00ms`) | `5.16 MiB` |
-| `raw_pkg_http` | `35,311.5` (`0.98ms`) | `36,993.5` (`0.85ms`) | `38,386.0` (`0.85ms`) | `38,183.0` (`0.83ms`) | `5.06 MiB` |
-| `fastapi_uvicorn` | `2,477.5` (`7.58ms`) | `1,109.5` (`19.81ms`) | `1,495.5` (`12.61ms`) | `1,120.5` (`17.51ms`) | *(측정 하네스 수정됨, CI 재측정 예정)* |
-| `express_node` | `15,649.5` (`1.52ms`) | `12,589.0` (`1.82ms`) | `14,451.5` (`1.57ms`) | `12,781.5` (`1.73ms`) | `78.66 MiB` |
+| 대상 | 배포 크기 | 콜드 스타트 중앙값 | 안정 RSS | S1 401 RPS (p99) | S2 422 RPS (p99) | S3 200 RPS (p99) | S4 201 RPS (p99) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `pump` | `0.87 MiB` | `1.35 ms` | `2.85 MiB` | `32,215.0` (`3.41ms`) | `33,475.7` (`3.41ms`) | `35,167.7` (`3.39ms`) | `34,092.0` (`3.42ms`) |
+| `raw_pkg_http` | `0.80 MiB` | `1.25 ms` | `2.77 MiB` | `33,858.7` (`2.48ms`) | `35,046.3` (`3.36ms`) | `31,775.7` (`2.27ms`) | `34,561.3` (`3.17ms`) |
+| `express_node` | `2.36 MiB`* | `108.81 ms` | `116.64 MiB` | `10,740.3` (`3.05ms`) | `7,833.0` (`4.21ms`) | `9,145.7` (`3.58ms`) | `8,167.3` (`4.15ms`) |
+| `fastapi_uvicorn` | `9.81 MiB`* | `270.14 ms` | `93.21 MiB` | `3,614.7` (`5.59ms`) | `1,402.7` (`14.45ms`) | `1,938.7` (`9.84ms`) | `1,443.3` (`13.48ms`) |
 
-- `pump` vs `raw_pkg_http`: S1 `91.7%`, S2 `77.5%`, S3 `79.6%`, S4 `81.4%` RPS (p99 `S1 1.03x`, `S2 1.28x`, `S3 1.26x`, `S4 1.20x`). S2-S4는 `bench/TARGETS.md` 목표(`>= 85%` RPS, `p99 <= 1.2x`) 대비 소폭 미달이며, 추후 `RequestCtx`·`RateLimit` 락 구간 최적화 대상이다.
-- `pump` vs `fastapi_uvicorn`: `13.1x`-`27.8x` RPS.
-- `pump` vs `express_node`: `2.07x`-`2.43x` RPS, 안정 RSS `15.2x` 낮음.
-- Linux x86-64 CI 실행 결과 및 Run ID는 GitHub Actions `benchmark-linux-x86_64` 통과 후 아래에 기록한다.
+`*` 런타임 본체를 제외한 의존성 디렉터리 크기(`node_modules` / 격리 `site-packages`).
+
+- `pump` vs `raw_pkg_http`: RPS `S1 95.1%`, `S2 95.5%`, `S3 110.7%`(공유 VM 변동), `S4 98.6%` (`>= 85%` 목표 충족). 다만 `p99` 지연 비율은 `S1 1.37x`, `S2 1.01x`, `S3 1.49x`, `S4 1.08x`로 `S1`/`S3`에서 공유 VM 꼬리 지연 목표(`<= 1.2x`)를 초과했다.
+- `pump` vs `fastapi_uvicorn`: 콜드 스타트 `200.1x` 빠름, 안정 RSS `32.7x` 낮음, RPS `8.91x`-`23.87x`.
+- `pump` vs `express_node`: 콜드 스타트 `80.6x` 빠름, 안정 RSS `40.9x` 낮음, RPS `3.00x`-`4.27x`.
 
 ## 검증 명령
 
