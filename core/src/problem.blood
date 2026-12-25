@@ -1,0 +1,169 @@
+/// RFC 9457 Problem Details 검증 오류 모델(`FieldIssue`, `ValidationError`, `ValidationProblem`)과
+/// 오류 응답을 `application/problem+json`으로 정규화하는 `ProblemErrors` 레이어.
+///
+/// 왜 필요한가:
+/// 핸들러나 `http.Router`가 반환한 평문 4xx/5xx 응답과 내부 오류 메시지를 API 경계에서
+/// 단일 RFC 9457 형식으로 통일하고, 5xx 본문의 내부 정보(DB 오류, 경로, 비밀값) 유출을 차단하기 위함.
+namespace pump
+
+/// 단일 `ValidationProblem` 응답에 포함할 수 있는 최대 필드 오류 개수.
+///
+/// 제약: 악의적·대량 오류 페이로드로 인한 응답 메모리 폭증을 막기 위해 상한을 고정한다.
+pub const MAX_VALIDATION_ISSUES: u64 = 64
+
+/// RFC 9457 검증 오류 확장 멤버의 기본 문제 타입 URI.
+pub const VALIDATION_PROBLEM_TYPE: str = "https://pump.blood/problems/validation-error"
+
+/// 요청 필드 단위의 검증 실패 항목.
+@derive(Eq, Show, std.Json)
+pub struct FieldIssue {
+    /// 오류가 발생한 요청 필드 이름 또는 경로(예: `"email"`, `"items[0].qty"`).
+    pub field: str
+    /// 기계 판독용 오류 코드(예: `"required"`, `"invalid_format"`).
+    pub code: str
+    /// 클라이언트 표시용 오류 설명 메시지.
+    pub message: str
+}
+
+/// 여러 필드 검증 실패를 묶는 도메인 오류 값.
+///
+/// 제약:
+/// - `truncated`가 `true`이거나 `issues.len() > MAX_VALIDATION_ISSUES`인 경우
+///   응답 직렬화 시 최대 [[MAX_VALIDATION_ISSUES]]개까지만 내보내고 `truncated: true`로 표시한다.
+@derive(Eq, Show)
+pub struct ValidationError {
+    /// 전체 검증 실패 요약 문구.
+    pub detail: str = "request validation failed"
+    /// 수집된 필드별 검증 오류 목록.
+    pub issues: Vec<FieldIssue> = []
+    /// 오류 개수가 상한을 넘어 일부가 잘렸는지 여부.
+    pub truncated: bool = false
+}
+
+/// RFC 9457 표준 멤버와 `errors`/`truncated` 확장 멤버를 평탄화(flat)해 직렬화하는 구조체.
+///
+/// `std.json.encode` 및 `std.json.decode<ValidationProblem>`에서 `details`의
+/// `type`/`title`/`status`/`detail`/`instance`가 최상위 멤버로 대칭 왕복한다.
+@derive(Eq, Show, std.Json)
+pub struct ValidationProblem {
+    /// RFC 9457 표준 문제 상세 멤버.
+    @std.Json(flatten: true)
+    pub details: http.ProblemDetails
+    /// 필드별 검증 실패 목록.
+    pub errors: Vec<FieldIssue>
+    /// `errors`가 [[MAX_VALIDATION_ISSUES]] 상한으로 잘렸는지 여부.
+    pub truncated: bool = false
+}
+
+/// `ValidationError`를 RFC 9457 표준 `ProblemDetails`(HTTP 422)로 변환한다.
+///
+/// 참고: `http.Problem` 트레이트는 순수 변환으로 `errors` 확장 멤버를 담지 않는다.
+/// 필드별 `errors`와 `truncated`까지 응답 본문에 포함하려면 [[validation_problem]]을 사용한다.
+impl http.Problem for ValidationError {
+    fn into_problem(move value: Self) -> http.ProblemDetails {
+        http.ProblemDetails {
+            kind: VALIDATION_PROBLEM_TYPE
+            title: "Validation Failed"
+            status: .Some(422u16)
+            detail: value.detail
+        }
+    }
+}
+
+/// `ValidationError`를 `errors`·`truncated` 확장 멤버가 포함된 422 `application/problem+json` 응답으로 변환한다.
+///
+/// 제약: `err.issues.len()`이 [[MAX_VALIDATION_ISSUES]]를 초과하면 앞쪽 항목만 유지하고 `truncated`를 `true`로 강제한다.
+pub fn validation_problem(move err: ValidationError) -> http.Response {
+    let ValidationError { detail, issues, truncated } = move err
+    let is_truncated = truncated
+    let bounded_issues = if issues.len() > MAX_VALIDATION_ISSUES {
+        is_truncated = true
+        issues.slice(0, MAX_VALIDATION_ISSUES)
+    } else {
+        issues
+    }
+    let body = ValidationProblem {
+        details: http.ProblemDetails {
+            kind: VALIDATION_PROBLEM_TYPE
+            title: "Validation Failed"
+            status: .Some(422u16)
+            detail
+        }
+        errors: bounded_issues
+        truncated: is_truncated
+    }
+    http.Response.problem_json(422u16, body)
+}
+
+/// `ct`가 `application/problem+json` 미디어 타입인지 ASCII 대소문자 무시로 검사한다.
+///
+/// 선행 OWS(공백, 탭)를 건너뛰고 타입명 뒤의 `;` 파라미터나 공백을 허용하되
+/// `application/problem+json-extra` 같은 접두 오일치는 거부한다.
+priv fn is_problem_json_media_type(ct: str) -> bool {
+    let n = ct.len()
+    let start: u64 = 0
+    while start < n && (ct.byte(start) == ' ' || ct.byte(start) == '\t') {
+        start += 1
+    }
+    let target_len = http.PROBLEM_MEDIA_TYPE.len()
+    if n < start || n - start < target_len {
+        return false
+    }
+    let end = start + target_len
+    if !std.bytes.eq_ignore_ascii_case(ct, start, end, http.PROBLEM_MEDIA_TYPE) {
+        return false
+    }
+    if end == n {
+        return true
+    }
+    let sep = ct.byte(end)
+    sep == ';' || sep == ' ' || sep == '\t'
+}
+
+/// `value`가 `.Some`이면 `res`에 지정한 헤더를 추가한다(CRLF·토큰 검증은 `http.Response.with_header`가 수행).
+priv fn keep_header(move res: http.Response, name: str, value: Option<str>) -> http.Response {
+    match value {
+        .Some(v) => res.with_header(name, v)
+        .None => res
+    }
+}
+
+/// 4xx/5xx 응답을 RFC 9457 `application/problem+json` 형식으로 정규화하는 `http.App` 미들웨어 레이어.
+///
+/// 동작 규칙:
+/// - `2xx`/`3xx` 및 이미 `application/problem+json`인 응답은 변경 없이 그대로 통과시킨다.
+/// - `405`는 `Allow`, `401`은 `WWW-Authenticate`, `429`/`503`은 `Retry-After` 헤더를 보존한다.
+/// - `5xx`는 내부 오류 메시지·경로·비밀값 유출을 막기 위해 원본 본문을 완전히 폐기하고
+///   원래 상태 코드를 유지한 `http.ProblemPolicy.production().status(res.status, "")` 응답으로 대체한다.
+///
+/// 부작용 및 주의사항:
+/// - 4xx에서도 기존 비-problem 본문은 표준 상태 코드 기반 문제 상세로 대체된다.
+/// - 도메인별 `detail`이나 `errors`를 전달해야 하는 핸들러는 `application/problem+json`으로 직접 반환할 것.
+pub layer ProblemErrors: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let res = http.App.handle(mut req)
+        if res.status < 400u16 || is_problem_json_media_type(res.content_type) {
+            return res
+        }
+        let status = res.status
+        let allow: Option<str> = if status == 405u16 { res.header("allow") } else { .None }
+        let www_auth: Option<str> = if status == 401u16 { res.header("www-authenticate") } else { .None }
+        let retry_after: Option<str> = if status == 429u16 || status == 503u16 {
+            res.header("retry-after")
+        } else {
+            .None
+        }
+        let base = if status >= 500u16 {
+            http.ProblemPolicy.production().status(status, "")
+        } else {
+            http.Response.status_problem(status)
+        }
+        let out = keep_header(move base, "Allow", allow)
+        let out = keep_header(move out, "WWW-Authenticate", www_auth)
+        keep_header(move out, "Retry-After", retry_after)
+    }
+}

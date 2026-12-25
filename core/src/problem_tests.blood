@@ -1,0 +1,249 @@
+/// `problem.blood`의 검증 오류 직렬화, `http.Problem` 구현, `ProblemErrors` 미들웨어 레이어 테스트.
+namespace pump
+
+/// 테스트용 응답 본문 문자열 추출 헬퍼.
+priv fn response_body_text(body: http.Body) -> str {
+    match body {
+        .Text(s) => s.clone()
+        .Empty | .SizedEmpty(_) | .Bytes(_) => ""
+    }
+}
+
+/// 지정한 `http.Response`를 모든 경로에 반환하는 테스트 전용 `http.App` 스텁.
+priv layer FixedResponseApp(move template: http.Response): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/test", 0u32)?
+    }
+
+    fn handle(mut _req: http.Request) -> http.Response {
+        http.Response {
+            status: template.status
+            content_type: template.content_type.clone()
+            headers: template.headers.clone()
+            body: template.body.clone()
+        }
+    }
+}
+
+/// `ProblemErrors`를 씌운 `FixedResponseApp`에 합성 `GET /test` 요청을 전달한다.
+priv fn call_with_problem_errors(move template: http.Response) -> http.Response {
+    provide { FixedResponseApp(move template) } {
+        provide { ProblemErrors } {
+            http.call(http.Method.Get, "/test")
+        }
+    }
+}
+
+/// `ValidationProblem` JSON 디코딩 실패 시 테스트를 즉시 중단하는 헬퍼.
+priv fn decode_validation_problem(text: str) -> ValidationProblem {
+    try {
+        std.json.decode<ValidationProblem>(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            ValidationProblem {
+                details: http.ProblemDetails {}
+                errors: []
+                truncated: false
+            }
+        }
+    }
+}
+
+/// `http.ProblemDetails` JSON 디코딩 실패 시 테스트를 즉시 중단하는 헬퍼.
+priv fn decode_problem_details(text: str) -> http.ProblemDetails {
+    try {
+        std.json.decode<http.ProblemDetails>(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            http.ProblemDetails {}
+        }
+    }
+}
+
+test "MAX_VALIDATION_ISSUES is 64" {
+    assert MAX_VALIDATION_ISSUES == 64
+}
+
+test "validation_problem returns 422 problem+json and round-trips flat RFC 9457 JSON" {
+    let err = ValidationError {
+        detail: "invalid user payload"
+        issues: [
+            FieldIssue { field: "email", code: "invalid_format", message: "must be an email" }
+            FieldIssue { field: "age", code: "min", message: "must be >= 0" }
+        ]
+        truncated: false
+    }
+    let res = validation_problem(move err)
+    assert res.status == 422u16
+    assert res.content_type == http.PROBLEM_MEDIA_TYPE
+
+    let raw = response_body_text(res.body)
+    // @std.Json(flatten: true)가 표준 멤버를 최상위 필드로 평탄화하는지 확인
+    assert raw.contains("\"type\":\"https://pump.blood/problems/validation-error\"")
+    assert raw.contains("\"title\":\"Validation Failed\"")
+    assert raw.contains("\"status\":422")
+    assert raw.contains("\"detail\":\"invalid user payload\"")
+    assert raw.contains("\"errors\":[")
+    assert raw.contains("\"truncated\":false")
+
+    let decoded = decode_validation_problem(raw)
+    assert decoded.details.kind == VALIDATION_PROBLEM_TYPE
+    assert decoded.details.title == "Validation Failed"
+    assert decoded.details.status is .Some(422u16)
+    assert decoded.details.detail == "invalid user payload"
+    assert decoded.errors.len() == 2
+    assert decoded.errors[0].field == "email"
+    assert decoded.errors[0].code == "invalid_format"
+    assert decoded.errors[1].field == "age"
+    assert !decoded.truncated
+}
+
+test "validation_problem preserves truncated flag and caps issues at MAX_VALIDATION_ISSUES" {
+    let marked = ValidationError {
+        issues: [FieldIssue { field: "name", code: "required", message: "missing" }]
+        truncated: true
+    }
+    let marked_res = validation_problem(move marked)
+    assert marked_res.status == 422u16
+    let marked_raw = response_body_text(marked_res.body)
+    assert marked_raw.contains("\"truncated\":true")
+    let marked_decoded = decode_validation_problem(marked_raw)
+    assert marked_decoded.details.detail == "request validation failed"
+    assert marked_decoded.truncated
+    assert marked_decoded.errors.len() == 1
+
+    let many: Vec<FieldIssue> = []
+    for i in 0..(MAX_VALIDATION_ISSUES + 5) {
+        many.push(FieldIssue {
+            field: "f$i"
+            code: "bad"
+            message: "invalid"
+        })
+    }
+    let capped_res = validation_problem(move ValidationError { issues: move many })
+    assert capped_res.status == 422u16
+    let capped_decoded = decode_validation_problem(response_body_text(capped_res.body))
+    assert capped_decoded.errors.len() == MAX_VALIDATION_ISSUES
+    assert capped_decoded.truncated
+}
+
+test "ValidationError implements http.Problem for Response.problem" {
+    let err = ValidationError { detail: "missing title" }
+    let res = http.Response.problem(move err)
+    assert res.status == 422u16
+    assert res.content_type == http.PROBLEM_MEDIA_TYPE
+    let details = decode_problem_details(response_body_text(res.body))
+    assert details.kind == VALIDATION_PROBLEM_TYPE
+    assert details.title == "Validation Failed"
+    assert details.status is .Some(422u16)
+    assert details.detail == "missing title"
+}
+
+test "ProblemErrors passes 200 and 204 responses untouched" {
+    let ok = call_with_problem_errors(http.Response.ok("hello"))
+    assert ok.status == 200u16
+    assert ok.content_type == "text/plain"
+    assert response_body_text(ok.body) == "hello"
+
+    let no_content = call_with_problem_errors(http.Response.no_content())
+    assert no_content.status == 204u16
+    assert no_content.content_type == ""
+    assert no_content.body == http.Body.Empty
+}
+
+test "ProblemErrors passes existing problem+json untouched case-insensitively" {
+    let custom_body = "{\"title\":\"Custom\",\"status\":409,\"detail\":\"conflict-kept\"}"
+    let plain_ct = http.Response {
+        status: 409u16
+        content_type: "APPLICATION/PROBLEM+JSON"
+        headers: ""
+        body: http.Body.Text(custom_body.clone())
+    }
+    let res1 = call_with_problem_errors(move plain_ct)
+    assert res1.status == 409u16
+    assert res1.content_type == "APPLICATION/PROBLEM+JSON"
+    assert response_body_text(res1.body) == custom_body
+
+    let with_charset = http.Response {
+        status: 422u16
+        content_type: "Application/Problem+Json; charset=utf-8"
+        headers: ""
+        body: http.Body.Text(custom_body.clone())
+    }
+    let res2 = call_with_problem_errors(move with_charset)
+    assert res2.status == 422u16
+    assert res2.content_type == "Application/Problem+Json; charset=utf-8"
+    assert response_body_text(res2.body) == custom_body
+
+    // 접두사만 겹치는 비표준 미디어 타입은 정규화 대상이어야 한다.
+    let spoofed_ct = http.Response {
+        status: 400u16
+        content_type: "application/problem+json-extra"
+        headers: ""
+        body: http.Body.Text("raw bad request")
+    }
+    let res3 = call_with_problem_errors(move spoofed_ct)
+    assert res3.status == 400u16
+    assert res3.content_type == http.PROBLEM_MEDIA_TYPE
+    assert !response_body_text(res3.body).contains("raw bad request")
+}
+
+test "ProblemErrors converts bare 404 to problem+json" {
+    let res = call_with_problem_errors(http.Response.status(404u16))
+    assert res.status == 404u16
+    assert res.content_type == http.PROBLEM_MEDIA_TYPE
+    let details = decode_problem_details(response_body_text(res.body))
+    assert details.status is .Some(404u16)
+    assert details.title == "Not Found"
+}
+
+test "ProblemErrors preserves Allow on 405, WWW-Authenticate on 401, and Retry-After on 429" {
+    let res405 = call_with_problem_errors(http.Response.wrong_method("GET, HEAD"))
+    assert res405.status == 405u16
+    assert res405.content_type == http.PROBLEM_MEDIA_TYPE
+    assert res405.header("allow") == .Some("GET, HEAD")
+
+    let res401 = call_with_problem_errors(
+        http.Response.status(401u16).with_header("WWW-Authenticate", "Bearer realm=\"api\"")
+    )
+    assert res401.status == 401u16
+    assert res401.content_type == http.PROBLEM_MEDIA_TYPE
+    assert res401.header("www-authenticate") == .Some("Bearer realm=\"api\"")
+
+    let res429 = call_with_problem_errors(
+        http.Response.status(429u16).with_header("Retry-After", "12")
+    )
+    assert res429.status == 429u16
+    assert res429.content_type == http.PROBLEM_MEDIA_TYPE
+    assert res429.header("retry-after") == .Some("12")
+}
+
+test "ProblemErrors strips internal body on 500 and keeps 503 status with Retry-After" {
+    let res500 = call_with_problem_errors(http.Response.text(500u16, "db password=secret"))
+    assert res500.status == 500u16
+    assert res500.content_type == http.PROBLEM_MEDIA_TYPE
+    let body500 = response_body_text(res500.body)
+    assert !body500.contains("secret")
+    assert !body500.contains("password")
+    let details500 = decode_problem_details(body500)
+    assert details500.status is .Some(500u16)
+    assert details500.title == "Internal Server Error"
+    assert details500.detail == ""
+
+    let res503 = call_with_problem_errors(
+        http.Response.text(503u16, "upstream pool exhausted at 10.0.0.9")
+            .with_header("Retry-After", "30")
+    )
+    assert res503.status == 503u16
+    assert res503.content_type == http.PROBLEM_MEDIA_TYPE
+    assert res503.header("retry-after") == .Some("30")
+    let body503 = response_body_text(res503.body)
+    assert !body503.contains("10.0.0.9")
+    assert !body503.contains("pool")
+    let details503 = decode_problem_details(body503)
+    assert details503.status is .Some(503u16)
+    assert details503.title == "Service Unavailable"
+    assert details503.detail == ""
+}
