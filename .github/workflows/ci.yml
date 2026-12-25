@@ -93,7 +93,7 @@ jobs:
       - name: Run Blood micro-benchmarks
         run: blood bench -k bench_dispatch
 
-      - name: Verify modular_app startup gates, endpoints, and idle SIGTERM exit
+      - name: Verify modular_app startup gates, endpoints, and in-flight SIGTERM drain
         run: python3 scripts/verify_graceful_drain.py --binary target/modular_app
 
       - name: Verify external consumer package install (pump, pump+pump.ops, standalone pump.ops)

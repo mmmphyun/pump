@@ -1,4 +1,4 @@
-"""Startup gate, live endpoint, and idle SIGTERM exit verification script for modular_app."""
+"""Startup gate, live endpoint, and in-flight SIGTERM drain verification script for modular_app."""
 
 from __future__ import annotations
 
@@ -176,8 +176,116 @@ def verify_live_endpoints(port: int) -> None:
     print("PASS live endpoints: healthz/readyz/openapi/RBAC/idempotency/BOLA")
 
 
+def recv_http_response(sock: socket.socket, timeout: float = 5.0) -> Tuple[int, Dict[str, str], bytes]:
+    sock.settimeout(timeout)
+    buf = bytearray()
+    header_end = -1
+    content_length: Optional[int] = None
+    while True:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if header_end < 0:
+            idx = buf.find(b"\r\n\r\n")
+            if idx >= 0:
+                header_end = idx + 4
+                head_text = buf[:idx].decode("iso-8859-1")
+                for line in head_text.split("\r\n")[1:]:
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        if k.strip().lower() == "content-length":
+                            content_length = int(v.strip())
+        if header_end >= 0 and content_length is not None and len(buf) - header_end >= content_length:
+            break
+    if header_end < 0:
+        raise AssertionError(f"incomplete HTTP response: {bytes(buf)!r}")
+    head_lines = buf[: header_end - 4].decode("iso-8859-1").split("\r\n")
+    parts = head_lines[0].split(" ", 2)
+    if len(parts) < 2:
+        raise AssertionError(f"malformed status line: {head_lines[0]!r}")
+    status = int(parts[1])
+    headers: Dict[str, str] = {}
+    for line in head_lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    body = bytes(buf[header_end : header_end + content_length] if content_length is not None else buf[header_end:])
+    return status, headers, body
+
+
+def verify_inflight_sigterm_drain(port: int, proc: subprocess.Popen[bytes], err_tmp) -> None:
+    payload = json.dumps({"title": "inflight-drain-ok"}).encode("utf-8")
+    raw_head = (
+        f"POST /v1/tasks HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{port}\r\n"
+        f"Authorization: Bearer {USER_TOKEN}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Idempotency-Key: drain-inflight-1\r\n"
+        f"Content-Length: {len(payload)}\r\n"
+        f"Connection: keep-alive\r\n"
+        f"\r\n"
+    ).encode("ascii")
+
+    # Socket A holds an in-flight POST request in PHASE_READING with body withheld.
+    sock_a = socket.create_connection(("127.0.0.1", port), timeout=5)
+    # Socket B stays open across SIGTERM to observe live /readyz flipping from 200 to 503.
+    conn_b = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        sock_a.sendall(raw_head)
+        time.sleep(0.05)
+
+        conn_b.request("GET", "/readyz")
+        res_before = conn_b.getresponse()
+        body_before = res_before.read()
+        assert res_before.status == 200, f"pre-SIGTERM /readyz status={res_before.status} body={body_before!r}"
+
+        proc.send_signal(signal.SIGTERM)
+        time.sleep(0.15)
+        assert proc.poll() is None, f"server exited while request was in-flight (rc={proc.returncode})"
+
+        conn_b.request("GET", "/readyz")
+        res_drain = conn_b.getresponse()
+        body_drain = res_drain.read()
+        assert res_drain.status == 503, f"draining /readyz status={res_drain.status} body={body_drain!r}"
+        assert res_drain.headers.get("Cache-Control") == "no-store", (
+            f"draining /readyz Cache-Control={res_drain.headers.get('Cache-Control')!r}"
+        )
+        assert (res_drain.headers.get("Connection") or "").lower() == "close", (
+            f"draining /readyz Connection={res_drain.headers.get('Connection')!r}"
+        )
+        assert json.loads(body_drain.decode("utf-8")) == {"status": "not_ready"}, (
+            f"unexpected draining /readyz body: {body_drain!r}"
+        )
+
+        # Complete Socket A's withheld body and confirm the in-flight write finishes with 201.
+        sock_a.sendall(payload)
+        status_a, headers_a, body_a = recv_http_response(sock_a, timeout=5.0)
+        assert status_a == 201, f"in-flight POST status={status_a} body={body_a!r}"
+        assert headers_a.get("connection", "").lower() == "close", (
+            f"in-flight POST Connection={headers_a.get('connection')!r}"
+        )
+        created_a = json.loads(body_a.decode("utf-8"))
+        assert created_a["title"] == "inflight-drain-ok" and created_a["owner"] == "bob", (
+            f"unexpected in-flight payload: {created_a!r}"
+        )
+    finally:
+        sock_a.close()
+        conn_b.close()
+
+    rc = proc.wait(timeout=5)
+    stderr_text = read_tmp_stderr(err_tmp)
+    if rc != 0:
+        raise AssertionError(f"in-flight SIGTERM expected exit 0, got {rc} (stderr={stderr_text!r})")
+    stderr_lower = stderr_text.lower()
+    for bad_marker in ("panic", "runtime trap", "exit 101"):
+        if bad_marker in stderr_lower:
+            raise AssertionError(f"unexpected error marker {bad_marker!r} in stderr: {stderr_text!r}")
+    print("PASS in-flight SIGTERM drain: readyz=503, inflight=201, exit=0")
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify modular_app startup gates, endpoints, and idle SIGTERM exit.")
+    parser = argparse.ArgumentParser(description="Verify modular_app startup gates, endpoints, and in-flight SIGTERM drain.")
     parser.add_argument("--binary", default="target/modular_app", help="Path to modular_app executable")
     parser.add_argument("--port", type=int, default=0, help="Loopback port (0 selects a free port)")
     args = parser.parse_args()
@@ -220,15 +328,11 @@ def main() -> int:
         verify_live_endpoints(port)
 
         if os.name == "nt":
-            print("SKIP idle SIGTERM graceful exit: POSIX signal test runs on Linux CI")
+            print("SKIP in-flight SIGTERM drain: POSIX signal test runs on Linux CI")
             proc.terminate()
             proc.wait(timeout=5)
         else:
-            proc.send_signal(signal.SIGTERM)
-            rc = proc.wait(timeout=5)
-            if rc != 0:
-                raise AssertionError(f"idle SIGTERM expected exit 0, got {rc} (stderr={read_tmp_stderr(err_tmp)!r})")
-            print("PASS idle SIGTERM graceful exit: exit=0")
+            verify_inflight_sigterm_drain(port, proc, err_tmp)
     finally:
         if proc.poll() is None:
             proc.kill()
