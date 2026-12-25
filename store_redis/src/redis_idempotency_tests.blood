@@ -308,9 +308,11 @@ test "RedisIdempotencyStore fails closed with Unavailable503 when Redis is unrea
                 }
                 let acq = pump.IdempotencyStore.acquire(scope, [1u8; 32], 1u64, 100u64, policy)
                 assert acq is .Unavailable503
-                // TTL=0 및 lease=0이면 영구 키 방지를 위해 즉시 Unavailable503을 반환한다.
+                // TTL=0이면 lease>0이어도 complete가 조기 반환하므로 fail-closed Unavailable503을 반환한다.
                 let zero_policy = pump.IdempotencyStorePolicy { ttl_ns: 0u64, inflight_lease_ns: 0u64 }
                 assert pump.IdempotencyStore.acquire(scope, [1u8; 32], 1u64, 100u64, zero_policy) is .Unavailable503
+                let zero_ttl_with_lease = pump.IdempotencyStorePolicy { ttl_ns: 0u64, inflight_lease_ns: 60_000_000_000u64 }
+                assert pump.IdempotencyStore.acquire(scope, [1u8; 32], 2u64, 100u64, zero_ttl_with_lease) is .Unavailable503
                 // complete와 abort도 트랩 없이 안전하게 반환되어야 한다.
                 pump.IdempotencyStore.complete(scope, 1u64, [1u8; 32], pump.IdempotencyCompletion.TooLarge, 101u64, policy)
                 pump.IdempotencyStore.abort(scope, 1u64)

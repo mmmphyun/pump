@@ -400,6 +400,11 @@ pub fn encode_cached_response_hex(
     if ct_len > pump.MAX_CACHED_HEADERS_BYTES || hdr_len > pump.MAX_CACHED_HEADERS_BYTES - ct_len {
         return .None
     }
+    let eff_max_body = if max_cached_body_bytes > MAX_CACHED_BODY_BYTES_CAP {
+        MAX_CACHED_BODY_BYTES_CAP
+    } else {
+        max_cached_body_bytes
+    }
     let out = std.bytes.Bytes.new()
     out.push_byte(RECORD_MAGIC_0)
     out.push_byte(RECORD_MAGIC_1)
@@ -417,7 +422,7 @@ pub fn encode_cached_response_hex(
             out.push_str(resp.headers)
         }
         .Text(s) => {
-            if s.len() > max_cached_body_bytes || s.len() > std.u32.MAX.to_u64() {
+            if s.len() > eff_max_body || s.len() > std.u32.MAX.to_u64() {
                 return .None
             }
             out.push_byte(1u8)
@@ -429,7 +434,7 @@ pub fn encode_cached_response_hex(
             out.push_str(s)
         }
         .Bytes(v) => {
-            if v.len() > max_cached_body_bytes || v.len() > std.u32.MAX.to_u64() {
+            if v.len() > eff_max_body || v.len() > std.u32.MAX.to_u64() {
                 return .None
             }
             out.push_byte(2u8)
@@ -696,6 +701,9 @@ pub layer RedisIdempotencyStore(config: Config): pump.IdempotencyStore needs {
         _now_ns: u64,
         policy: pump.IdempotencyStorePolicy
     ) -> pump.IdempotencyAcquireResult {
+        if policy.ttl_ns == 0u64 {
+            return pump.IdempotencyAcquireResult.Unavailable503
+        }
         // inflight_lease_ns == 0이어도 프로세스 강제 종료 시 영구 키 누수를 막기 위해 ttl_ms를 임대 상한으로 사용한다.
         let lease_ns = if policy.inflight_lease_ns > 0u64 {
             policy.inflight_lease_ns
@@ -733,7 +741,7 @@ pub layer RedisIdempotencyStore(config: Config): pump.IdempotencyStore needs {
         if std.bytes.eq(tag, b"MISMATCH") {
             return pump.IdempotencyAcquireResult.Mismatch422
         }
-        if std.bytes.eq(tag, b"REPLAY") && items.len() >= 2u64 {
+        if std.bytes.eq(tag, b"REPLAY") && items.len() == 2u64 {
             let .Some(data_bytes) = value_as_bytes(items[1u64]) else {
                 return pump.IdempotencyAcquireResult.Unavailable503
             }
