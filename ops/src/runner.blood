@@ -62,21 +62,29 @@ pub fn serve_with_drain(
     signals: std.sys.SignalWatcher,
     options: http.ServeOptions,
 ) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
-    if !drain.mark_ready() {
+    if !(drain.phase() is .Starting) {
         return
     }
     defer finish_drain(drain)
+    // 라우터 컴파일과 리액터 오픈이 끝난 뒤에만 Ready를 노출해 기동 실패 시 조기 200 응답을 막는다.
     let router: http.Router = http.compile_app()?
     let (cycle, reactor, transport) = http.SignalCycle.open(listener, signals, options)?
     defer {
         cycle.close(mut reactor)
         reactor.close_sockets(transport)
     }
-    while !reactor.is_drained() && !std.tasks.scope_cancelled() {
+    if !drain.mark_ready() {
+        return
+    }
+    while !reactor.is_drained() {
         let now: http.Now = cycle.begin(mut reactor, mut transport, signals)?
-        let _ = sync_drain_and_action(drain, reactor.is_draining())
+        let stop_now: bool = reactor.is_draining() || std.tasks.scope_cancelled()
+        let _ = sync_drain_and_action(drain, stop_now)
         http.Reactor.dispatch_service_sockets(mut reactor, transport, router, now)?
-        let action: http.TickAction = sync_drain_and_action(drain, reactor.is_draining())
+        let action: http.TickAction = sync_drain_and_action(
+            drain,
+            reactor.is_draining() || std.tasks.scope_cancelled()
+        )
         cycle.end(mut reactor, mut transport, now, action)
         let _ = sync_drain_and_action(drain, reactor.is_draining())
     }
