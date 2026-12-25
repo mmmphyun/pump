@@ -146,8 +146,7 @@ priv fn match_static_token(
         let scheme_ok = entry_scheme_matches(cred_header, entry.api_key_header)
         let eq_u: u64 = if eq { 1u64 } else { 0u64 }
         let scheme_u: u64 = if scheme_ok { 1u64 } else { 0u64 }
-        let matched: bool = (eq_u & scheme_u) == 1u64
-        let hit_bit: u64 = if matched { 1u64 } else { 0u64 }
+        let hit_bit: u64 = eq_u & scheme_u
         let take_bit: u64 = hit_bit & (1u64 - found)
         matched_idx = std.crypto.ct_select_u64(take_bit, i, matched_idx)
         found = found | hit_bit
@@ -280,27 +279,41 @@ pub fn decide_auth_outcome(
 ///
 /// CR, LF, `"`, `\`, 제어 문자(`< 0x20`, `0x7f`), 비-ASCII(`>= 0x80`)를 모두 제거하며,
 /// 결과가 비어 있으면 `"api"`로 대체한다.
+/// 바이트별 `to_str`/`push` 할당을 피하기 위해 128바이트 스택 버퍼에 모은 뒤 한 번만 변환한다.
 priv fn sanitize_realm(realm: str) -> str {
-    let out: str = ""
+    let buf: [u8; 128] = [0u8; 128]
+    let out_len: u64 = 0u64
     let n = realm.len()
     let cap: u64 = if n > 128u64 { 128u64 } else { n }
     for i in 0..cap {
         let b = realm.byte(i)
         if b >= 32u8 && b <= 126u8 && b != '"' && b != '\\' {
-            let ch_bytes: [u8; 1] = [b]
-            if (try std.bytes.to_str(ch_bytes)).ok() is .Some(s) {
-                out.push(s)
-            }
+            buf[out_len] = b
+            out_len += 1u64
         }
     }
-    if out.is_empty() { "api" } else { out }
+    if out_len == 0u64 {
+        return "api"
+    }
+    match (try std.bytes.to_str(buf[0..out_len])).ok() {
+        .Some(s) => if s.is_empty() { "api" } else { s }
+        .None => "api"
+    }
 }
 
-/// 위생 처리된 `WWW-Authenticate` 헤더를 포함한 RFC 9457 `401` 응답을 생성한다.
-priv fn challenge_401(realm: str) -> http.Response {
-    let safe_realm = sanitize_realm(realm)
+/// 레이어 초기화 시점에 `WWW-Authenticate` 헤더 값을 한 번만 위생 처리해 생성한다.
+///
+/// 제약: `layer` 본문의 `let` 초기화 스텝에서 파라미터 필드 투영을 직접 넘기는 제한을 피하기 위해
+/// `policy` 전체를 인자로 받는다.
+priv fn build_challenge_header(policy: AuthPolicy) -> str {
+    let safe_realm = sanitize_realm(policy.realm)
+    "Bearer realm=\"${safe_realm}\""
+}
+
+/// 사전 계산된 `WWW-Authenticate` 헤더를 포함한 RFC 9457 `401` 응답을 생성한다.
+priv fn challenge_401(challenge_header: str) -> http.Response {
     http.Response.status_problem(401u16)
-        .with_header("WWW-Authenticate", "Bearer realm=\"${safe_realm}\"")
+        .with_header("WWW-Authenticate", challenge_header)
 }
 
 /// 역할·스코프·주체 이름을 노출하지 않는 고정 상세 RFC 9457 `403` 응답을 생성한다.
@@ -417,8 +430,11 @@ priv fn evaluate_route_rules(
 /// 부작용 및 격리 보장:
 /// - 진입 시와 `defer` 종료 시 `RequestCtx.clear_principal()`만 호출해 외곽 `RequestId`의 `request_id`를 유지한다.
 /// - 공개 라우트는 `Authenticator`를 호출하지 않고 주체를 설정하지 않은 채 하위 핸들러로 위임한다.
-/// - 인증 성공·인가 통과 시에만 `RequestCtx.set_route_pattern` 및 `RequestCtx.set_principal`을 수행한다.
+/// - 인증 성공·인가 통과 시에만 `RequestCtx.set_auth_context`(단일 락)로 패턴과 주체를 함께 기록한다.
 pub layer AuthGuard(policy: AuthPolicy): http.App needs { http.App, Authenticator, RequestCtx } {
+    // 401 응답마다 realm 위생 처리와 문자열 포맷팅을 반복하지 않도록 초기화 시점에 한 번만 계산한다.
+    let challenge_header: str = build_challenge_header(policy)
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
     }
@@ -448,12 +464,12 @@ pub layer AuthGuard(policy: AuthPolicy): http.App needs { http.App, Authenticato
         }
 
         let .Some(creds) = extract_credentials(req, policy.api_key_header) else {
-            return challenge_401(policy.realm)
+            return challenge_401(challenge_header)
         }
         let auth_res = Authenticator.authenticate(creds)
         let principal = match move auth_res {
             .Ok(p) => p
-            .Err(_) => return challenge_401(policy.realm)
+            .Err(_) => return challenge_401(challenge_header)
         }
 
         let (role_ok, scope_ok) = match matched_pattern {
@@ -471,13 +487,13 @@ pub layer AuthGuard(policy: AuthPolicy): http.App needs { http.App, Authenticato
         )
         match outcome {
             .Allow => {
-                if matched_pattern is .Some(pat) {
-                    RequestCtx.set_route_pattern(pat)
+                match matched_pattern {
+                    .Some(pat) => RequestCtx.set_auth_context(pat, move principal)
+                    .None => RequestCtx.set_principal(move principal)
                 }
-                RequestCtx.set_principal(move principal)
                 http.App.handle(mut req)
             }
-            .Challenge401 => challenge_401(policy.realm)
+            .Challenge401 => challenge_401(challenge_header)
             .NotFound404 => http.Response.status_problem(404u16)
             .MethodNotAllowed405 => wrong_method_405(req.allow)
             .Forbidden403 => forbidden_403()

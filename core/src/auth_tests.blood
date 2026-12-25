@@ -2,7 +2,7 @@
 /// `AuthGuard` 신뢰 경계 통합 테스트.
 namespace pump
 
-/// `decide_auth_outcome` 전수 검증 모델의 상태: 2 * 3 * 3 = 18 조합.
+/// `decide_auth_outcome` 전수 검증 모델의 상태: 2 * 3 * 5 = 30 조합.
 @derive(Copy, Eq, Hash, Show)
 priv struct AuthDecisionState {
     initialized: bool
@@ -11,7 +11,7 @@ priv struct AuthDecisionState {
     auth_idx: u8
 }
 
-/// 18개 조합 중 하나를 선택하는 모델 전이 액션.
+/// 30개 조합 중 하나를 선택하는 모델 전이 액션.
 @derive(Copy, Eq, Show)
 priv struct AuthDecisionAction {
     index: u8
@@ -30,21 +30,23 @@ priv fn idx_to_match_kind(idx: u8) -> RouteMatchKind {
     }
 }
 
-/// `0..3` 인덱스를 `AuthCheckState`로 매핑한다.
+/// `0..5` 인덱스를 `AuthCheckState` 전체 5개 변형으로 매핑한다.
 priv fn idx_to_auth_state(idx: u8) -> AuthCheckState {
     match idx {
         0u8 => AuthCheckState.Unauthenticated
         1u8 => AuthCheckState.Authenticated { role_ok: true, scope_ok: true }
-        _ => AuthCheckState.Authenticated { role_ok: false, scope_ok: true }
+        2u8 => AuthCheckState.Authenticated { role_ok: false, scope_ok: true }
+        3u8 => AuthCheckState.Authenticated { role_ok: true, scope_ok: false }
+        _ => AuthCheckState.Authenticated { role_ok: false, scope_ok: false }
     }
 }
 
-/// `0..18` 인덱스를 `(is_public, match_kind, auth_state)` 상태로 디코딩한다.
+/// `0..30` 인덱스를 `(is_public, match_kind, auth_state)` 상태로 디코딩한다.
 priv fn decode_auth_state(index: u8) -> AuthDecisionState {
-    let is_public = index >= 9u8
-    let rem = if is_public { index - 9u8 } else { index }
-    let match_idx = rem / 3u8
-    let auth_idx = rem % 3u8
+    let is_public = index >= 15u8
+    let rem = if is_public { index - 15u8 } else { index }
+    let match_idx = rem / 5u8
+    let auth_idx = rem % 5u8
     AuthDecisionState {
         initialized: true
         is_public
@@ -64,13 +66,13 @@ impl verify.Model<AuthDecisionState, AuthDecisionAction> for AuthDecisionModel {
     }
 
     fn actions(_m: Self, _s: AuthDecisionState, mut out: Vec<AuthDecisionAction>) {
-        for i in 0u8..18u8 {
+        for i in 0u8..30u8 {
             out.push(AuthDecisionAction { index: i })
         }
     }
 
     fn step(_m: Self, _s: AuthDecisionState, a: AuthDecisionAction) -> Option<AuthDecisionState> {
-        if a.index < 18u8 {
+        if a.index < 30u8 {
             .Some(decode_auth_state(a.index))
         } else {
             .None
@@ -222,9 +224,9 @@ test "decide_auth_outcome satisfies all precedence invariants exhaustively via p
         name: "auth_outcome_precedence"
         deadlock: false
     })
-    // 초기 상태 1개 + (2 * 3 * 3) = 19개 고유 상태가 전수 탐색되었는지 확인
+    // 초기 상태 1개 + (2 * 3 * 5) = 31개 고유 상태가 전수 탐색되었는지 확인
     assert space.is_exhausted()
-    assert space.states_len() == 19u64
+    assert space.states_len() == 31u64
 
     // role_ok/scope_ok 전체 4개 조합까지 직접 확인
     assert decide_auth_outcome(false, RouteMatchKind.Matched, AuthCheckState.Authenticated { role_ok: true, scope_ok: true }) is .Allow

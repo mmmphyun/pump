@@ -75,18 +75,19 @@ pub fn retry_after_secs_ceil(retry_after_ns: u64) -> u64 {
 /// - `Header` 값은 절단(truncation)에 따른 키 충돌을 막기 위해 상한 초과 시 `400`으로 거부한다.
 priv fn resolve_rate_limit_key(req: http.Request, key_cfg: RateLimitKey) -> Result<str, http.Response> needs { RequestCtx } {
     match key_cfg {
-        .PrincipalSub => match move RequestCtx.principal() {
-            .Some(p) => {
-                if p.subject.len() == 0u64 {
+        .PrincipalSub => match move RequestCtx.principal_subject() {
+            .Some(sub) => {
+                if sub.len() == 0u64 {
                     .Err(http.Response.status_problem(401u16))
                 } else {
-                    .Ok(p.subject)
+                    .Ok(sub)
                 }
             }
             .None => .Err(http.Response.status_problem(401u16))
         }
-        .PrincipalTenant => match move RequestCtx.principal() {
-            .Some(p) => match move p.tenant_id {
+        // 미인증(401)과 테넌트 누락 인증 주체(400)를 구분하면서도 roles/scopes 복제는 피한다.
+        .PrincipalTenant => match move RequestCtx.principal_subject() {
+            .Some(_) => match move RequestCtx.principal_tenant_id() {
                 .Some(tid) => {
                     if tid.len() == 0u64 {
                         .Err(http.Response.status_problem(400u16))
@@ -144,11 +145,14 @@ priv fn init_global_limiter(cfg: RateLimitConfig) -> ratelimit.AtomicLimiter {
 
 /// `RateLimitConfig`로부터 키 상한이 강제된 `Shared<Mutex<KeyedLimiter<str>>>`를 생성한다.
 ///
-/// 제약: `cfg.max_keys == 0`이면 [[DEFAULT_MAX_RATE_LIMIT_KEYS]]를 적용하고, `shards`는 `0`으로 고정한다.
+/// 제약: `cfg.key`가 `.Global`이면 미사용 테이블 할당을 피하기 위해 `max_keys`를 `1`로 줄인다.
+/// `cfg.max_keys == 0`이면 [[DEFAULT_MAX_RATE_LIMIT_KEYS]]를 적용하고, `shards`는 `0`으로 고정한다.
 priv fn init_keyed_limiter(
     cfg: RateLimitConfig
 ) -> std.sync.Shared<std.sync.Mutex<ratelimit.KeyedLimiter<str>>> fails { ratelimit.Error } {
-    let eff_max_keys: u64 = if cfg.max_keys == 0u64 {
+    let eff_max_keys: u64 = if cfg.key is .Global {
+        1u64
+    } else if cfg.max_keys == 0u64 {
         DEFAULT_MAX_RATE_LIMIT_KEYS
     } else {
         cfg.max_keys
