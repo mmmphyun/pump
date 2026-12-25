@@ -177,9 +177,82 @@ test "RequestCtx Empty returns empty defaults without trapping" {
         RequestCtx.clear_principal()
         RequestCtx.reset()
         RequestCtx.clear()
+        RequestCtx.begin_request("ignored-req")
+        RequestCtx.set_auth_context("/ignored", sample_principal("ignored"))
 
         assert RequestCtx.request_id() == ""
         assert RequestCtx.route_pattern() == ""
         assert RequestCtx.principal().is_none()
+        assert RequestCtx.principal_subject().is_none()
+        assert RequestCtx.principal_tenant_id().is_none()
+    }
+}
+
+test "RequestCtx Slot begin_request clears stale auth state and sets request_id" {
+    provide { RequestCtx.Slot } {
+        RequestCtx.set_request_id("req-old")
+        RequestCtx.set_route_pattern("/old/:id")
+        RequestCtx.set_principal(sample_principal("alice"))
+
+        RequestCtx.begin_request("req-new")
+        assert RequestCtx.request_id() == "req-new"
+        assert RequestCtx.route_pattern() == ""
+        assert RequestCtx.principal().is_none()
+        assert RequestCtx.principal_subject().is_none()
+        assert RequestCtx.principal_tenant_id().is_none()
+
+        // 장문(> 23B) 요청 ID도 락 밖 복제 후 정확히 기록되어야 함
+        let long_id = "req-begin-0123456789abcdefghijklmnopqrstuvwxyz"
+        RequestCtx.set_route_pattern("/stale")
+        RequestCtx.set_principal(sample_principal("bob"))
+        RequestCtx.begin_request(long_id)
+        assert RequestCtx.request_id() == long_id
+        assert RequestCtx.route_pattern() == ""
+        assert RequestCtx.principal().is_none()
+    }
+}
+
+test "RequestCtx Slot set_auth_context updates pattern and principal atomically" {
+    provide { RequestCtx.Slot } {
+        RequestCtx.begin_request("req-auth-1")
+        RequestCtx.set_auth_context("/orders/:id", sample_principal("alice"))
+
+        assert RequestCtx.request_id() == "req-auth-1"
+        assert RequestCtx.route_pattern() == "/orders/:id"
+        let p = RequestCtx.principal()
+        assert p is .Some(user) && user.subject == "alice" && user.tenant_id == .Some("tenant-a")
+
+        // 기존 인증 컨텍스트를 덮어쓰면서도 request_id는 유지되어야 함
+        RequestCtx.set_auth_context(
+            "/api/v1/workspaces/:ws_id/members/:member_id",
+            Principal { subject: "carol", tenant_id: .None, roles: ["owner"] }
+        )
+        assert RequestCtx.request_id() == "req-auth-1"
+        assert RequestCtx.route_pattern() == "/api/v1/workspaces/:ws_id/members/:member_id"
+        assert RequestCtx.principal_subject() == .Some("carol")
+        assert RequestCtx.principal_tenant_id().is_none()
+    }
+}
+
+test "RequestCtx Slot principal_subject and principal_tenant_id handle all auth states" {
+    provide { RequestCtx.Slot } {
+        // 미인증 상태에서는 두 조회 모두 .None
+        assert RequestCtx.principal_subject().is_none()
+        assert RequestCtx.principal_tenant_id().is_none()
+
+        // 테넌트가 있는 인증 주체
+        RequestCtx.set_principal(sample_principal("alice"))
+        assert RequestCtx.principal_subject() == .Some("alice")
+        assert RequestCtx.principal_tenant_id() == .Some("tenant-a")
+
+        // 테넌트가 없는 인증 주체
+        RequestCtx.set_principal(Principal { subject: "solo-user", tenant_id: .None, roles: ["viewer"] })
+        assert RequestCtx.principal_subject() == .Some("solo-user")
+        assert RequestCtx.principal_tenant_id().is_none()
+
+        // clear_principal 이후 다시 .None 반환
+        RequestCtx.clear_principal()
+        assert RequestCtx.principal_subject().is_none()
+        assert RequestCtx.principal_tenant_id().is_none()
     }
 }

@@ -105,6 +105,14 @@ pub service RequestCtx {
     fn clear_principal()
     /// 현재 요청 주체의 복제본을 반환한다. 미인증 상태면 `.None`.
     fn principal() -> Option<Principal>
+    /// 이전 요청의 `route_pattern`·`principal`을 비우고 `request_id`를 단일 락으로 기록한다.
+    fn begin_request(id: str)
+    /// `route_pattern`과 `principal`을 단일 락으로 함께 기록해 인증 통과 경로의 락 횟수를 줄인다.
+    fn set_auth_context(pattern: str, move p: Principal)
+    /// `roles`/`scopes` `Vec<str>` 복제 없이 현재 주체의 `subject`만 반환한다. 미인증 상태면 `.None`.
+    fn principal_subject() -> Option<str>
+    /// `roles`/`scopes` `Vec<str>` 복제 없이 현재 주체의 `tenant_id`만 반환한다. 미인증이거나 테넌트가 없으면 `.None`.
+    fn principal_tenant_id() -> Option<str>
 }
 
 /// `Shared<Mutex<RequestState>>` 단일 슬롯으로 상태를 유지하는 `RequestCtx` 구현.
@@ -181,6 +189,41 @@ pub layer RequestCtx.Slot: RequestCtx {
             s.principal.clone()
         }
     }
+
+    fn begin_request(id: str) {
+        let next = id.clone()
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.request_id = move next
+            s.route_pattern = ""
+            s.principal = .None
+        }
+    }
+
+    fn set_auth_context(pattern: str, move p: Principal) {
+        let next_pattern = pattern.clone()
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.route_pattern = move next_pattern
+            s.principal = .Some(move p)
+        }
+    }
+
+    fn principal_subject() -> Option<str> {
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            match s.principal {
+                .Some(p) => .Some(p.subject.clone())
+                .None => .None
+            }
+        }
+    }
+
+    fn principal_tenant_id() -> Option<str> {
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            match s.principal {
+                .Some(p) => p.tenant_id.clone()
+                .None => .None
+            }
+        }
+    }
 }
 
 /// 모든 쓰기를 무시하고 빈 기본값을 반환하는 no-op `RequestCtx` 스텁.
@@ -199,4 +242,8 @@ pub layer RequestCtx.Empty: RequestCtx {
     fn set_principal(move _p: Principal) {}
     fn clear_principal() {}
     fn principal() -> Option<Principal> { .None }
+    fn begin_request(_id: str) {}
+    fn set_auth_context(_pattern: str, move _p: Principal) {}
+    fn principal_subject() -> Option<str> { .None }
+    fn principal_tenant_id() -> Option<str> { .None }
 }

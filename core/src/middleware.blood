@@ -69,19 +69,19 @@ priv fn resolve_request_id(req: http.Request, config: RequestIdConfig) -> str {
 /// 요청 ID를 결정해 `RequestCtx`와 응답 헤더에 전파하는 `http.App` 미들웨어 레이어.
 ///
 /// 부작용 및 주의사항:
-/// - 이전 요청의 트랩으로 슬롯이 잔류했을 가능성에 대비해 진입 시 `RequestCtx.reset()`을 먼저 호출한다.
+/// - 이전 요청의 트랩으로 슬롯이 잔류했을 가능성에 대비해 `RequestCtx.begin_request(id)`로
+///   `route_pattern`·`principal` 초기화와 `request_id` 기록을 단일 락에서 처리한다.
 /// - 구조적 종료 시 `defer RequestCtx.clear()`로 슬롯을 비워 다음 요청으로의 상태 누출을 막는다.
-/// - 트랩은 `defer`를 건너뛰므로 서버 루프와 조합 시 이 레이어의 진입 `reset()`이 이중 방어선 역할을 한다.
+/// - 트랩은 `defer`를 건너뛰므로 서버 루프와 조합 시 이 레이어의 진입 `begin_request()`가 이중 방어선 역할을 한다.
 pub layer RequestId(config: RequestIdConfig): http.App needs { http.App, RequestCtx } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        RequestCtx.reset()
         defer RequestCtx.clear()
         let id = resolve_request_id(req, config)
-        RequestCtx.set_request_id(id)
+        RequestCtx.begin_request(id)
         let res = http.App.handle(mut req)
         res.with_header(config.response_header, id)
     }
