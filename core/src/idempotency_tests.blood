@@ -1012,7 +1012,7 @@ test "15. full middleware composition, all 4 Body variants, and IdempotencyConfi
 
 /// 저장소의 `used_bytes`가 실제 슬롯 `approx_bytes` 합계와 정확히 일치하는지 검증한다.
 priv fn assert_store_used_bytes_invariant(
-    store_mutex: std.sync.Shared<std.sync.Mutex<IdempotencyStore>>
+    store_mutex: std.sync.Shared<std.sync.Mutex<InMemoryIdempotencyState>>
 ) -> u64 {
     std.sync.Shared.with_mutex(store_mutex) { mut store =>
         let sum: u64 = 0u64
@@ -1026,7 +1026,7 @@ priv fn assert_store_used_bytes_invariant(
 
 /// 저장소 내 현재 슬롯 개수를 반환한다.
 priv fn store_slots_count(
-    store_mutex: std.sync.Shared<std.sync.Mutex<IdempotencyStore>>
+    store_mutex: std.sync.Shared<std.sync.Mutex<InMemoryIdempotencyState>>
 ) -> u64 {
     std.sync.Shared.with_mutex(store_mutex) { mut store =>
         store.slots.len()
@@ -1448,4 +1448,68 @@ test "21. standalone Idempotency bypasses 404 and 405 without polluting store" {
 
         assert IdemAppCtl.count() == 4u64
     }
+}
+
+test "IdempotencyWithStore replays via InMemoryIdempotencyState.InMemory and rejects payload mismatch" {
+    let ok = try {
+        provide {
+            IdemTestClock
+            RequestCtx.Slot
+            IdemAppCtl.Slot
+            IdemTestApp
+            IdempotencyStore.InMemory(IdempotencyConfig {})
+            IdempotencyWithStore(IdempotencyConfig {})
+        } {
+            RequestCtx.set_principal(Principal { subject: "store-user", tenant_id: .Some("t1") })
+            let r1 = idem_build_raw_req(
+                http.Method.Post,
+                "/orders",
+                "{\"item\":\"book\"}",
+                std.bytes.of_str("Content-Type: application/json\r\nIdempotency-Key: store-k1\r\n").view_of(),
+                [],
+                true,
+                "/orders"
+            )
+            let res1 = http.App.handle(mut r1)
+            assert res1.status == 201u16
+            assert res1.header(IDEMPOTENCY_REPLAYED_HEADER).is_none()
+
+            let r2 = idem_build_raw_req(
+                http.Method.Post,
+                "/orders",
+                "{\"item\":\"book\"}",
+                std.bytes.of_str("Content-Type: application/json\r\nIdempotency-Key: store-k1\r\n").view_of(),
+                [],
+                true,
+                "/orders"
+            )
+            let res2 = http.App.handle(mut r2)
+            assert res2.status == 201u16
+            assert res2.header(IDEMPOTENCY_REPLAYED_HEADER) == .Some("true")
+
+            let r3 = idem_build_raw_req(
+                http.Method.Post,
+                "/orders",
+                "{\"item\":\"pen\"}",
+                std.bytes.of_str("Content-Type: application/json\r\nIdempotency-Key: store-k1\r\n").view_of(),
+                [],
+                true,
+                "/orders"
+            )
+            let res3 = http.App.handle(mut r3)
+            assert res3.status == 422u16
+            assert res3.content_type == http.PROBLEM_MEDIA_TYPE
+
+            assert IdemAppCtl.count() == 1u64
+        }
+        true
+    } catch {
+        IdempotencyConfigError.InvalidHeaderName
+        | IdempotencyConfigError.ZeroMaxKeyLen
+        | IdempotencyConfigError.ZeroTtl
+        | IdempotencyConfigError.ZeroMaxEntries
+        | IdempotencyConfigError.ZeroMaxPerPrincipal
+        | IdempotencyConfigError.ZeroMaxTotalBytes => false
+    }
+    assert ok
 }

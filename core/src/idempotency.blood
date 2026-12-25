@@ -562,29 +562,22 @@ priv fn is_allowed_replay_header(raw: [u8], name_start: u64, name_end: u64) -> b
         || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-encoding")
 }
 
-/// 응답의 원시 `headers` 문자열에서 허용 목록에 포함된 표현 헤더 라인만 추려낸다.
+/// 응답의 원시 `headers` 문자열에서 허용 목록에 포함된 표현 헤더 라인만 `next_raw_header_line`으로 엄격 추출한다.
 priv fn filter_replay_headers(headers: str) -> str {
-    let src_bytes = std.bytes.of_str(headers)
-    let raw: [u8] = src_bytes.view_of()
+    let raw: [u8] = headers
     let end: u64 = raw.len()
     let out = std.bytes.Bytes.new()
     loop (at: u64 = 0u64) {
-        if at >= end { break }
-        let lf: u64 = std.bytes.find_byte(raw, at, end, 10u8)
-        let line_end: u64 = if lf < end && lf > at && raw[lf - 1u64] == 13u8 {
-            lf - 1u64
-        } else {
-            lf
-        }
-        let next_at: u64 = if lf < end { lf + 1u64 } else { end }
-        if line_end > at && std.bytes.find_byte(raw, at, line_end, 13u8) >= line_end {
-            let colon: u64 = std.bytes.find_byte(raw, at, line_end, 58u8)
-            if colon > at && colon < line_end && is_allowed_replay_header(raw, at, colon) {
-                out.push_bytes(raw[at..line_end])
-                out.push_str("\r\n")
+        match next_raw_header_line(raw, at, end) {
+            .Done | .Malformed => break
+            .Line(line) => {
+                if is_allowed_replay_header(raw, line.name_start, line.name_end) {
+                    out.push_bytes(raw[line.name_start..line.val_end])
+                    out.push_str("\r\n")
+                }
+                continue(line.next_at)
             }
         }
-        continue(next_at)
     }
     (try out.to_str()).ok() ?? ""
 }
@@ -641,8 +634,8 @@ priv struct IdempotencySlot {
     state: SlotState
 }
 
-/// 뮤텍스로 보호되는 멱등성 저장소 내부 상태.
-priv struct IdempotencyStore {
+/// 뮤텍스로 보호되는 인메모리 멱등성 저장소 내부 상태.
+priv struct InMemoryIdempotencyState {
     slots: Vec<IdempotencySlot>
     used_bytes: u64
     next_seq: u64
@@ -651,9 +644,9 @@ priv struct IdempotencyStore {
 /// 빈 멱등성 저장소 뮤텍스를 생성한다.
 ///
 /// 제약: `layer` 본문의 `let` 초기화 식 제약을 피하고 `Shared` 자동 해제를 유지하기 위해
-/// `ValidatedConfig`와 분리된 `Shared<Mutex<IdempotencyStore>>`로 반환한다.
-priv fn init_idempotency_store() -> std.sync.Shared<std.sync.Mutex<IdempotencyStore>> {
-    std.sync.Shared.new_mutex(IdempotencyStore {
+/// `ValidatedConfig`와 분리된 `Shared<Mutex<InMemoryIdempotencyState>>`로 반환한다.
+priv fn init_idempotency_store() -> std.sync.Shared<std.sync.Mutex<InMemoryIdempotencyState>> {
+    std.sync.Shared.new_mutex(InMemoryIdempotencyState {
         slots: []
         used_bytes: 0u64
         next_seq: 0u64
@@ -663,7 +656,7 @@ priv fn init_idempotency_store() -> std.sync.Shared<std.sync.Mutex<IdempotencySt
 /// 슬롯을 `swap_remove`로 제거하고 `used_bytes`를 포화 뺄셈으로 회수한다.
 ///
 /// 인덱스가 유효해 제거에 성공하면 `true`, 범위 밖이면 `false`를 반환한다.
-priv fn remove_slot(mut store: IdempotencyStore, idx: u64) -> bool {
+priv fn remove_slot(mut store: InMemoryIdempotencyState, idx: u64) -> bool {
     try {
         let removed = store.slots.swap_remove(idx)?
         store.used_bytes = saturating_sub(store.used_bytes, removed.approx_bytes)
@@ -687,7 +680,7 @@ priv fn is_method_enabled(methods: Vec<http.Method>, method: http.Method) -> boo
 ///
 /// 단일 패스 `swap_remove`의 인덱스 앨리어싱 버그를 원천 차단하기 위해
 /// 조회 패스와 분리하고, 삭제 시에는 인덱스 `i`를 증가시키지 않는다.
-priv fn prune_expired_slots(mut store: IdempotencyStore, now_ns: u64, ttl_ns: u64, inflight_lease_ns: u64) {
+priv fn prune_expired_slots(mut store: InMemoryIdempotencyState, now_ns: u64, ttl_ns: u64, inflight_lease_ns: u64) {
     let i: u64 = 0u64
     while i < store.slots.len() {
         let expired = match store.slots[i].state {
@@ -708,7 +701,7 @@ priv fn prune_expired_slots(mut store: IdempotencyStore, now_ns: u64, ttl_ns: u6
 
 /// 지정한 조건(`principal_only`이면 동일 주체)에 맞는 가장 오래된 `Completed` 슬롯 인덱스를 찾는다.
 priv fn find_oldest_completed(
-    store: IdempotencyStore,
+    store: InMemoryIdempotencyState,
     principal_only: bool,
     tenant_id: Option<str>,
     subject: str
@@ -752,7 +745,7 @@ priv enum AcquireOutcome {
 /// - 전역 LRU 채움률을 희생하는 대신, 타 테넌트 캐시 퇴거에 따른 이중 실행 공격 차단을 보장한다.
 priv fn acquire_idempotency_slot(
     cfg: ValidatedConfig,
-    store_mutex: std.sync.Shared<std.sync.Mutex<IdempotencyStore>>,
+    store_mutex: std.sync.Shared<std.sync.Mutex<InMemoryIdempotencyState>>,
     move scope: IdempotencyScopeKey,
     req_fp: [u8; 32],
     token: u64,
@@ -858,7 +851,7 @@ priv fn acquire_idempotency_slot(
 /// 예산 부족 시에도 동일 `(tenant_id, subject)` 주체 캐시만 퇴거해 교차 테넌트 캐시 보호를 보장한다.
 priv fn commit_idempotency_slot(
     cfg: ValidatedConfig,
-    store_mutex: std.sync.Shared<std.sync.Mutex<IdempotencyStore>>,
+    store_mutex: std.sync.Shared<std.sync.Mutex<InMemoryIdempotencyState>>,
     token: u64,
     fingerprint: [u8; 32],
     move entry: CompletedEntry,
@@ -940,7 +933,7 @@ priv fn commit_idempotency_slot(
 ///
 /// 이미 커밋된 `Completed` 슬롯이나 재할당된 새 `InFlight` 슬롯은 건드리지 않는다.
 priv fn release_idempotency_slot(
-    store_mutex: std.sync.Shared<std.sync.Mutex<IdempotencyStore>>,
+    store_mutex: std.sync.Shared<std.sync.Mutex<InMemoryIdempotencyState>>,
     token: u64
 ) {
     std.sync.Shared.with_mutex(store_mutex) { mut store =>
@@ -976,7 +969,7 @@ priv fn release_idempotency_slot(
 /// - 커밋과 `defer` 해제는 단조 증가 `token`이 일치하는 `InFlight` 슬롯에만 작용해 ABA를 방지한다.
 pub layer Idempotency(config: IdempotencyConfig): http.App needs { http.App, RequestCtx, std.sys.Clock } fails { IdempotencyConfigError } {
     let cfg: ValidatedConfig = validate_idempotency_config(config)?
-    let store: std.sync.Shared<std.sync.Mutex<IdempotencyStore>> = init_idempotency_store()
+    let store: std.sync.Shared<std.sync.Mutex<InMemoryIdempotencyState>> = init_idempotency_store()
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
@@ -1061,6 +1054,301 @@ pub layer Idempotency(config: IdempotencyConfig): http.App needs { http.App, Req
             .Cached(cached) => {
                 let completed_ns = std.sys.Clock.now()
                 commit_idempotency_slot(cfg, store, token, req_fp, CompletedEntry.Cached(move cached), completed_ns)
+                res
+            }
+        }
+    }
+}
+
+/// 분산·외부 멱등성 저장소 교환용 스코프 키.
+@derive(Eq)
+pub struct IdempotencyScope {
+    /// 멀티테넌트 격리 식별자. 단일 테넌트는 `.None`.
+    pub tenant_id: Option<str>
+    /// 서버 인증 주체 식별자.
+    pub subject: str
+    /// 요청 HTTP 메서드.
+    pub method: http.Method
+    /// 매칭된 라우트 템플릿 패턴.
+    pub route_pattern: str
+    /// 검증된 `Idempotency-Key` 헤더 값.
+    pub key: str
+}
+
+/// 분산·외부 멱등성 저장소 교환용 응답 본문 스냅샷.
+pub enum IdempotencyCachedBody {
+    Empty
+    Text(str)
+    Bytes(Vec<u8>)
+    SizedEmpty(u64)
+}
+
+/// 분산·외부 멱등성 저장소 교환용 `2xx` 응답 스냅샷.
+pub struct IdempotencyCachedResponse {
+    pub status: u16
+    pub content_type: str
+    pub headers: str
+    pub body: IdempotencyCachedBody
+}
+
+/// `IdempotencyStore` 연산에 전달하는 만료·임대 정책.
+@derive(Copy, Eq, Show)
+pub struct IdempotencyStorePolicy {
+    pub ttl_ns: u64
+    pub inflight_lease_ns: u64
+}
+
+/// `IdempotencyStore.acquire` 결과.
+pub enum IdempotencyAcquireResult {
+    Proceed
+    Replay(IdempotencyCachedResponse)
+    Conflict409
+    Mismatch422
+    Unavailable503
+}
+
+/// `IdempotencyStore.complete`에 전달할 완료 페이로드.
+pub enum IdempotencyCompletion {
+    Cached(IdempotencyCachedResponse)
+    TooLarge
+}
+
+/// 외부·분산 멱등성 저장소(예: 인메모리, Redis)를 위한 공유 가능 서비스 경계.
+///
+/// 불변식:
+/// - `acquire` -> `complete`/`abort`는 단조 `token` 펜싱을 강제해 만료된 이전 보유자의
+///   지연 완료·삭제가 신규 보유자의 슬롯을 덮어쓰지 못하게 막아야 한다.
+/// - 저장소 연결·타임아웃·프로토콜 실패 시 `acquire`는 항상 `Unavailable503`(fail-closed)을 반환해야 한다.
+pub shareable service IdempotencyStore {
+    fn acquire(
+        scope: IdempotencyScope,
+        fingerprint: [u8; 32],
+        token: u64,
+        now_ns: u64,
+        policy: IdempotencyStorePolicy
+    ) -> IdempotencyAcquireResult
+    fn complete(
+        scope: IdempotencyScope,
+        token: u64,
+        fingerprint: [u8; 32],
+        entry: IdempotencyCompletion,
+        completed_ns: u64,
+        policy: IdempotencyStorePolicy
+    )
+    fn abort(scope: IdempotencyScope, token: u64)
+}
+
+/// 내부 `IdempotencyScopeKey`와 공개 `IdempotencyScope` 변환.
+priv fn to_internal_scope(scope: IdempotencyScope) -> IdempotencyScopeKey {
+    IdempotencyScopeKey {
+        tenant_id: scope.tenant_id.clone()
+        subject: scope.subject.clone()
+        method: scope.method
+        route_pattern: scope.route_pattern.clone()
+        key: scope.key.clone()
+    }
+}
+
+/// 내부 `CachedResponse`를 공개 `IdempotencyCachedResponse`로 변환한다.
+priv fn to_public_cached_response(move resp: CachedResponse) -> IdempotencyCachedResponse {
+    let CachedResponse { status, content_type, headers, body } = move resp
+    let pub_body = match move body {
+        .Empty => IdempotencyCachedBody.Empty
+        .Text(s) => IdempotencyCachedBody.Text(move s)
+        .Bytes(v) => IdempotencyCachedBody.Bytes(move v)
+        .SizedEmpty(n) => IdempotencyCachedBody.SizedEmpty(n)
+    }
+    IdempotencyCachedResponse { status, content_type: move content_type, headers: move headers, body: move pub_body }
+}
+
+/// 공개 `IdempotencyCachedResponse`를 내부 `CachedResponse`로 변환한다.
+priv fn to_internal_cached_response(move resp: IdempotencyCachedResponse) -> CachedResponse {
+    let IdempotencyCachedResponse { status, content_type, headers, body } = move resp
+    let int_body = match move body {
+        .Empty => CachedBody.Empty
+        .Text(s) => CachedBody.Text(move s)
+        .Bytes(v) => CachedBody.Bytes(move v)
+        .SizedEmpty(n) => CachedBody.SizedEmpty(n)
+    }
+    CachedResponse { status, content_type: move content_type, headers: move headers, body: move int_body }
+}
+
+/// 공개 `IdempotencyCachedResponse`로부터 `Idempotent-Replayed: true` 응답을 복원한다.
+priv fn build_public_replay_response(move resp: IdempotencyCachedResponse) -> http.Response {
+    build_replay_response(to_internal_cached_response(move resp))
+}
+
+/// `defer`의 단일 비제네릭 직접 호출 제약을 맞추기 위한 `abort` 래퍼.
+priv fn abort_store_slot(scope: IdempotencyScope, token: u64) needs { IdempotencyStore } {
+    IdempotencyStore.abort(scope, token)
+}
+
+/// 기존 인메모리 슬롯 저장소를 `IdempotencyStore` 서비스로 제공하는 기본 구현.
+pub layer IdempotencyStore.InMemory(config: IdempotencyConfig): IdempotencyStore fails { IdempotencyConfigError } {
+    let cfg: ValidatedConfig = validate_idempotency_config(config)?
+    let store: std.sync.Shared<std.sync.Mutex<InMemoryIdempotencyState>> = init_idempotency_store()
+
+    fn acquire(
+        scope: IdempotencyScope,
+        fingerprint: [u8; 32],
+        token: u64,
+        now_ns: u64,
+        policy: IdempotencyStorePolicy
+    ) -> IdempotencyAcquireResult {
+        let eff_cfg = ValidatedConfig {
+            header_name: cfg.header_name.clone()
+            eff_max_key_len: cfg.eff_max_key_len
+            ttl_ns: policy.ttl_ns
+            inflight_lease_ns: policy.inflight_lease_ns
+            eff_max_entries: cfg.eff_max_entries
+            max_entries_per_principal: cfg.max_entries_per_principal
+            max_cached_body_bytes: cfg.max_cached_body_bytes
+            max_total_bytes: cfg.max_total_bytes
+            bypass_unauthenticated: cfg.bypass_unauthenticated
+            require_key: cfg.require_key
+            methods: cfg.methods.clone()
+        }
+        let internal_scope = to_internal_scope(scope)
+        match move acquire_idempotency_slot(eff_cfg, store, move internal_scope, fingerprint, token, now_ns) {
+            .Proceed => IdempotencyAcquireResult.Proceed
+            .Replay(resp) => IdempotencyAcquireResult.Replay(to_public_cached_response(move resp))
+            .Conflict409 => IdempotencyAcquireResult.Conflict409
+            .Mismatch422 => IdempotencyAcquireResult.Mismatch422
+            .ServiceUnavailable503 => IdempotencyAcquireResult.Unavailable503
+        }
+    }
+
+    fn complete(
+        _scope: IdempotencyScope,
+        token: u64,
+        fingerprint: [u8; 32],
+        entry: IdempotencyCompletion,
+        completed_ns: u64,
+        policy: IdempotencyStorePolicy
+    ) {
+        let eff_cfg = ValidatedConfig {
+            header_name: cfg.header_name.clone()
+            eff_max_key_len: cfg.eff_max_key_len
+            ttl_ns: policy.ttl_ns
+            inflight_lease_ns: policy.inflight_lease_ns
+            eff_max_entries: cfg.eff_max_entries
+            max_entries_per_principal: cfg.max_entries_per_principal
+            max_cached_body_bytes: cfg.max_cached_body_bytes
+            max_total_bytes: cfg.max_total_bytes
+            bypass_unauthenticated: cfg.bypass_unauthenticated
+            require_key: cfg.require_key
+            methods: cfg.methods.clone()
+        }
+        let internal_entry = match entry {
+            .TooLarge => CompletedEntry.TooLarge
+            .Cached(resp) => {
+                let int_body = match resp.body {
+                    .Empty => CachedBody.Empty
+                    .Text(s) => CachedBody.Text(s.clone())
+                    .Bytes(v) => CachedBody.Bytes(v.clone())
+                    .SizedEmpty(n) => CachedBody.SizedEmpty(n)
+                }
+                CompletedEntry.Cached(CachedResponse {
+                    status: resp.status
+                    content_type: resp.content_type.clone()
+                    headers: resp.headers.clone()
+                    body: int_body
+                })
+            }
+        }
+        commit_idempotency_slot(eff_cfg, store, token, fingerprint, move internal_entry, completed_ns)
+    }
+
+    fn abort(_scope: IdempotencyScope, token: u64) {
+        release_idempotency_slot(store, token)
+    }
+}
+
+/// 외부·분산 `IdempotencyStore` 서비스를 주입받아 동작하는 `Idempotency-Key` 미들웨어 레이어.
+pub layer IdempotencyWithStore(config: IdempotencyConfig): http.App needs { http.App, RequestCtx, IdempotencyStore, std.sys.Clock } fails { IdempotencyConfigError } {
+    let cfg: ValidatedConfig = validate_idempotency_config(config)?
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let method = req.method()
+        if !is_method_enabled(cfg.methods, method) {
+            return http.App.handle(mut req)
+        }
+        let matched_pattern: str = match req.route_pattern() {
+            .Some(pat) => if req.match_status == 200u16 {
+                pat.to_owned()
+            } else {
+                return http.App.handle(mut req)
+            }
+            .None => return http.App.handle(mut req)
+        }
+        let subject: str = match move RequestCtx.principal_subject() {
+            .Some(sub) => {
+                if sub.is_empty() {
+                    if cfg.bypass_unauthenticated {
+                        return http.App.handle(mut req)
+                    }
+                    return http.Response.status_problem(401u16)
+                }
+                sub
+            }
+            .None => {
+                if cfg.bypass_unauthenticated {
+                    return http.App.handle(mut req)
+                }
+                return http.Response.status_problem(401u16)
+            }
+        }
+        let tenant_id: Option<str> = RequestCtx.principal_tenant_id()
+        let key: str = match move extract_idempotency_key(req, cfg.header_name, cfg.eff_max_key_len) {
+            .Absent => {
+                if cfg.require_key {
+                    return http.Response.status_problem(400u16)
+                }
+                return http.App.handle(mut req)
+            }
+            .Invalid => return http.Response.status_problem(400u16)
+            .Present(k) => k
+        }
+        let req_fp = request_fingerprint(req)
+        let now_ns = std.sys.Clock.now()
+        let token = std.sync.next_unique_id()
+        let policy = IdempotencyStorePolicy {
+            ttl_ns: cfg.ttl_ns
+            inflight_lease_ns: cfg.inflight_lease_ns
+        }
+        let scope = IdempotencyScope {
+            tenant_id
+            subject
+            method
+            route_pattern: matched_pattern
+            key
+        }
+        match move IdempotencyStore.acquire(scope.clone(), req_fp, token, now_ns, policy) {
+            .Proceed => {}
+            .Replay(cached) => return build_public_replay_response(move cached)
+            .Conflict409 => return http.Response.status_problem(409u16)
+            .Mismatch422 => return http.Response.status_problem(422u16)
+            .Unavailable503 =>
+                return http.Response.status_problem(503u16).with_header("Retry-After", "1")
+        }
+        defer abort_store_slot(scope.clone(), token)
+
+        let res = http.App.handle(mut req)
+        match move build_cached_response(res, cfg.max_cached_body_bytes) {
+            .Uncacheable => res
+            .TooLarge => {
+                let completed_ns = std.sys.Clock.now()
+                IdempotencyStore.complete(scope.clone(), token, req_fp, IdempotencyCompletion.TooLarge, completed_ns, policy)
+                res
+            }
+            .Cached(cached) => {
+                let completed_ns = std.sys.Clock.now()
+                let pub_cached = to_public_cached_response(move cached)
+                IdempotencyStore.complete(scope.clone(), token, req_fp, IdempotencyCompletion.Cached(move pub_cached), completed_ns, policy)
                 res
             }
         }
