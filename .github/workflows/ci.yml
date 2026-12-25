@@ -12,6 +12,7 @@ permissions:
 
 env:
   BLOOD_VERSION: "0.0.22"
+  BLOOD_LINUX_SHA256: "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b"
 
 jobs:
   linux-x86_64:
@@ -37,8 +38,7 @@ jobs:
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
           curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
-          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
-          (cd "${tmp}" && grep "  ${archive}$" SHA256SUMS.txt | sha256sum -c -)
+          echo "${BLOOD_LINUX_SHA256}  ${tmp}/${archive}" | sha256sum -c -
           mkdir -p "${HOME}/.local/blood"
           tar -xzf "${tmp}/${archive}" -C "${HOME}/.local/blood"
           test -x "${HOME}/.local/blood/blood"
@@ -92,41 +92,96 @@ jobs:
       - name: Run Blood micro-benchmarks
         run: blood bench -k bench_dispatch
 
-      - name: Verify modular_app live endpoints and SIGTERM graceful drain
+      - name: Verify modular_app startup gates, endpoints, and idle SIGTERM exit
         run: python3 scripts/verify_graceful_drain.py --binary target/modular_app
 
-      - name: Verify external consumer package install (pump + pump.ops)
+      - name: Verify external consumer package install (pump, pump+pump.ops, standalone pump.ops)
         shell: bash
         env:
           BLOOD_PKG_ALLOW_LOCAL: "1"
         run: |
           set -euo pipefail
           rev="$(git rev-parse HEAD)"
-          repo_url="file://${GITHUB_WORKSPACE}"
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
 
-          mkdir -p "${tmp}/core_only/src" "${tmp}/with_ops/src"
+          mkdir -p "${tmp}/core_only/src" "${tmp}/with_ops/src" "${tmp}/ops_only/src"
 
-          cat > "${tmp}/core_only/package.blood" <<EOF
-          Package {
+          python3 - "${tmp}" "${GITHUB_WORKSPACE}" "${rev}" <<'PY'
+          import json
+          import pathlib
+          import sys
+          import urllib.parse
+
+          tmp, ws, rev = sys.argv[1], sys.argv[2], sys.argv[3]
+          # Escape workspace path safely before embedding inside Blood manifest strings.
+          repo_url = "file://" + urllib.parse.quote(ws, safe="/:")
+          url_lit = json.dumps(repo_url)
+          rev_lit = json.dumps(rev)
+
+          pathlib.Path(tmp, "core_only", "package.blood").write_text(f"""Package {{
               name: "consumer.core"
               src: "src"
               version: "0.1.0"
               caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
               test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
               deps: [
-                  Dep { name: "pump", source: .Git { url: "${repo_url}", rev: "${rev}", path: "core" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-                  Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-                  Dep { name: "ratelimit", source: .Blood }
+                  Dep {{ name: "pump", source: .Git {{ url: {url_lit}, rev: {rev_lit}, path: "core" }}, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }}
+                  Dep {{ name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }}
+                  Dep {{ name: "ratelimit", source: .Blood }}
               ]
               grants: [
-                  Grant { via: ["http", "schedule"], caps: [.Clock] }
-                  Grant { via: ["http", "tls"], caps: [.Fs] }
-                  Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+                  Grant {{ via: ["http", "schedule"], caps: [.Clock] }}
+                  Grant {{ via: ["http", "tls"], caps: [.Fs] }}
+                  Grant {{ via: ["http", "tls.io"], caps: [.Fs, .Net] }}
               ]
-          }
-          EOF
+          }}
+          """, encoding="utf-8")
+
+          pathlib.Path(tmp, "with_ops", "package.blood").write_text(f"""Package {{
+              name: "consumer.ops"
+              src: "src"
+              version: "0.1.0"
+              caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+              test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+              deps: [
+                  Dep {{ name: "pump", source: .Git {{ url: {url_lit}, rev: {rev_lit}, path: "core" }}, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }}
+                  Dep {{ name: "pump.ops", source: .Git {{ url: {url_lit}, rev: {rev_lit}, path: "ops" }}, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }}
+                  Dep {{ name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }}
+                  Dep {{ name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }}
+                  Dep {{ name: "metrics", source: .Blood }}
+                  Dep {{ name: "ratelimit", source: .Blood }}
+              ]
+              grants: [
+                  Grant {{ via: ["http", "schedule"], caps: [.Clock] }}
+                  Grant {{ via: ["http", "tls"], caps: [.Fs] }}
+                  Grant {{ via: ["http", "tls.io"], caps: [.Fs, .Net] }}
+              ]
+          }}
+          """, encoding="utf-8")
+
+          pathlib.Path(tmp, "ops_only", "package.blood").write_text(f"""Package {{
+              name: "consumer.opsonly"
+              src: "src"
+              version: "0.1.0"
+              caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+              test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+              deps: [
+                  Dep {{ name: "pump.ops", source: .Git {{ url: {url_lit}, rev: {rev_lit}, path: "ops" }}, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }}
+                  Dep {{ name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }}
+                  Dep {{ name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }}
+                  Dep {{ name: "metrics", source: .Blood }}
+                  Dep {{ name: "ratelimit", source: .Blood }}
+              ]
+              grants: [
+                  Grant {{ via: ["pump.ops", "pump"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }}
+                  Grant {{ via: ["http", "schedule"], caps: [.Clock] }}
+                  Grant {{ via: ["http", "tls"], caps: [.Fs] }}
+                  Grant {{ via: ["http", "tls.io"], caps: [.Fs, .Net] }}
+              ]
+          }}
+          """, encoding="utf-8")
+          PY
 
           cat > "${tmp}/core_only/src/main_tests.blood" <<'EOF'
           namespace consumer_core
@@ -156,36 +211,6 @@ jobs:
                   assert res.status() == 200u16
                   assert res.header("x-request-id") == .Some("ext-1")
               }
-          }
-          EOF
-
-          (
-            cd "${tmp}/core_only"
-            blood pkg lock
-            blood check
-            blood test
-          )
-
-          cat > "${tmp}/with_ops/package.blood" <<EOF
-          Package {
-              name: "consumer.ops"
-              src: "src"
-              version: "0.1.0"
-              caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
-              test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
-              deps: [
-                  Dep { name: "pump", source: .Git { url: "${repo_url}", rev: "${rev}", path: "core" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-                  Dep { name: "pump.ops", source: .Git { url: "${repo_url}", rev: "${rev}", path: "ops" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
-                  Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-                  Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
-                  Dep { name: "metrics", source: .Blood }
-                  Dep { name: "ratelimit", source: .Blood }
-              ]
-              grants: [
-                  Grant { via: ["http", "schedule"], caps: [.Clock] }
-                  Grant { via: ["http", "tls"], caps: [.Fs] }
-                  Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-              ]
           }
           EOF
 
@@ -228,12 +253,24 @@ jobs:
           }
           EOF
 
-          (
-            cd "${tmp}/with_ops"
-            blood pkg lock
-            blood check
-            blood test
-          )
+          cat > "${tmp}/ops_only/src/main_tests.blood" <<'EOF'
+          namespace consumer_opsonly
+
+          test "standalone pump.ops consumer resolves sibling pump transitively" {
+              let m = pump.ops.HttpMetrics.new()
+              defer m.close()
+              assert m.total() == 0u64
+          }
+          EOF
+
+          for dir in core_only with_ops ops_only; do
+            (
+              cd "${tmp}/${dir}"
+              blood pkg lock
+              blood check
+              blood test
+            )
+          done
 
       - name: Upload benchmark binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
