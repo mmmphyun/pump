@@ -98,7 +98,7 @@ priv layer NotesInMemory: Notes {
     }
 }
 
-/// `Notes.contract()`로부터 OpenAPI 3.1.0 JSON 명세를 생성한다.
+/// `Notes.Http.contract()`로부터 OpenAPI 3.1.0 JSON 명세를 생성한다.
 priv fn build_spec() -> str {
     let cfg = pump.OpenApiConfig {
         info: pump.OpenApiInfo {

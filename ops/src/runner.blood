@@ -50,6 +50,7 @@ priv fn sync_drain_and_action(drain: pump.DrainState, reactor_draining: bool) ->
 ///
 /// 부작용 및 주의사항:
 /// - `Starting` 이외의 상태(예: 이미 `Draining`·`Stopped`)라면 서버 루프를 시작하지 않고 즉시 반환한다.
+/// - 단일 `DrainState` 인스턴스당 하나의 서버 루프만 실행하는 단일 호출자 계약을 전제한다.
 /// - `cycle.begin`이 시그널을 감지해 리액터를 드레인으로 전환하면 요청 디스패치 직전에
 ///   `sync_drain_and_action`이 `drain.mark_draining()`을 호출해 같은 턴의 `/readyz` 응답부터 `503`을 반환한다.
 /// - 외부에서 `drain`이 `Draining` 또는 `Stopped`로 바뀌면 `TickAction.Stop`을 전달해 리액터도 드레인을 시작한다.
