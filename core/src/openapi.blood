@@ -1,0 +1,627 @@
+/// `http.ApiContract` 메타데이터로부터 OpenAPI 3.1.0 명세 JSON을 생성하는 빌더와
+/// 이를 HTTP 엔드포인트로 노출하는 `OpenApiRoute` 미들웨어 레이어.
+///
+/// 왜 필요한가:
+/// 핸들러와 별도로 수기 OpenAPI 문서를 유지할 때 발생하는 계약 불일치(drift)를 막고,
+/// `std.json.Writer`를 통해서만 키·값을 직렬화해 문자열 보간 기반 JSON 인젝션을 원천 차단하기 위함.
+///
+/// 주의:
+/// `OpenApiRoute`는 내부 API 구조와 경로·파라미터 스키마를 노출할 수 있으므로
+/// 프로덕션 배포에서는 `AuthGuard` 뒤에 배치하거나 불필요한 경우 비활성화한다.
+namespace pump
+
+/// OpenAPI 3.1 `info` 객체 메타데이터.
+@derive(Eq, Show)
+pub struct OpenApiInfo {
+    /// API 문서 제목.
+    pub title: str
+    /// API 명세 버전 문자열.
+    pub version: str
+    /// 선택적 API 설명. 빈 문자열이면 출력에서 생략한다.
+    pub description: str = ""
+}
+
+/// OpenAPI 3.1 `servers` 배열의 단일 서버 항목.
+@derive(Eq, Show)
+pub struct OpenApiServer {
+    /// 서버 기본 URL.
+    pub url: str
+    /// 선택적 서버 설명. 빈 문자열이면 출력에서 생략한다.
+    pub description: str = ""
+}
+
+/// OpenAPI 3.1 `components.securitySchemes` 항목 정의.
+@derive(Eq, Show)
+pub enum SecurityScheme {
+    /// HTTP Bearer 토큰 인증 스킴(`scheme: "bearer"`).
+    Bearer {
+        /// `components.securitySchemes` 내 식별 키.
+        name: str = "bearerAuth"
+        /// 선택적 토큰 형식 힌트(예: `"JWT"`). 빈 문자열이면 생략한다.
+        bearer_format: str = "JWT"
+        /// 선택적 설명. 빈 문자열이면 생략한다.
+        description: str = ""
+    }
+    /// 요청 헤더 기반 API 키 인증 스킴(`in: "header"`).
+    ApiKeyHeader {
+        /// `components.securitySchemes` 내 식별 키.
+        name: str = "apiKeyAuth"
+        /// 인증 키를 전달할 HTTP 헤더 이름.
+        header_name: str
+        /// 선택적 설명. 빈 문자열이면 생략한다.
+        description: str = ""
+    }
+}
+
+/// [[build_openapi_31]]에 전달하는 문서 전역 설정.
+pub struct OpenApiConfig {
+    /// 문서 `info` 메타데이터.
+    pub info: OpenApiInfo
+    /// 선택적 서버 목록. 비어 있으면 `servers` 필드를 생략한다.
+    pub servers: Vec<OpenApiServer> = []
+    /// 선택적 보안 스킴 정의 목록. 비어 있으면 `securitySchemes`를 생략한다.
+    pub security_schemes: Vec<SecurityScheme> = []
+    /// 전역 기본 보안 요구사항 스킴 이름 목록. 비어 있지 않으면 문서 최상위 `security`를 출력한다.
+    pub default_security: Vec<str> = []
+}
+
+/// 경로별 오퍼레이션 그룹핑용 내부 레코드(최초 등장 순서 보존).
+priv struct OpenApiOpEntry {
+    method_key: str
+    tag: str
+    endpoint: http.EndpointContract
+}
+
+/// 동일 경로에 속한 오퍼레이션 목록.
+priv struct OpenApiPathEntry {
+    path: str
+    ops: Vec<OpenApiOpEntry>
+}
+
+/// 중복 제거된 요청 본문 미디어 타입 항목.
+priv struct RequestBodyMedia {
+    media_type: str
+    is_binary: bool
+}
+
+/// `http.Method`를 OpenAPI 3.1 Path Item 소문자 키 문자열로 변환한다.
+priv fn method_to_openapi_key(method: http.Method) -> str {
+    match method {
+        .Get => "get"
+        .Head => "head"
+        .Post => "post"
+        .Put => "put"
+        .Delete => "delete"
+        .Patch => "patch"
+        .Options => "options"
+        .Connect => "connect"
+        .Trace => "trace"
+        .Query => "query"
+    }
+}
+
+/// Blood 타입 이름을 OpenAPI 3.1 기본 JSON Schema `type` 문자열로 매핑한다.
+priv fn map_blood_schema_type(type_name: str) -> str {
+    match type_name {
+        "i8" | "i16" | "i32" | "i64" | "i128" => "integer"
+        "u8" | "u16" | "u32" | "u64" | "u128" => "integer"
+        "f32" | "f64" => "number"
+        "bool" => "boolean"
+        _ => "string"
+    }
+}
+
+/// `u64` 값을 문자열 보간 없이 10진 `str`로 변환한다.
+priv fn u64_to_decimal_str(value: u64) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, value)
+    out
+}
+
+/// `paths` 그룹 목록에 엔드포인트를 최초 등장 순서대로 추가하며 `(path, method_key)` 중복은 최초 항목을 유지한다.
+priv fn push_unique_endpoint(
+    mut groups: Vec<OpenApiPathEntry>,
+    move tag: str,
+    move ep: http.EndpointContract
+) {
+    let method_key = method_to_openapi_key(ep.method)
+    let path_idx: Option<u64> = .None
+    for i in 0..groups.len() {
+        if groups[i].path == ep.path {
+            path_idx = .Some(i)
+            break
+        }
+    }
+    match path_idx {
+        .Some(idx) => {
+            for j in 0..groups[idx].ops.len() {
+                // JSON 객체 키 중복 방지를 위해 동일 (path, method)는 최초 등록분만 유지한다.
+                if groups[idx].ops[j].method_key == method_key {
+                    return
+                }
+            }
+            groups[idx].ops.push(OpenApiOpEntry {
+                method_key
+                tag
+                endpoint: ep
+            })
+        }
+        .None => {
+            let group_path = ep.path.clone()
+            let ops: Vec<OpenApiOpEntry> = []
+            ops.push(OpenApiOpEntry {
+                method_key
+                tag
+                endpoint: ep
+            })
+            groups.push(OpenApiPathEntry {
+                path: group_path
+                ops
+            })
+        }
+    }
+}
+
+/// `std.json.Writer`에 RFC 9457 `application/problem+json` 오류 응답 객체를 기록한다.
+priv fn write_problem_response(
+    mut w: std.json.Writer,
+    status_code: u16,
+    schema_ref: str
+) {
+    let status_key = u64_to_decimal_str(status_code.to_u64())
+    let desc = http.reason(status_code)
+    let final_desc = if desc.is_empty() { "Error" } else { desc }
+    w.key(status_key)
+    w.begin_object()
+    w.field_str("description", final_desc)
+    w.key("content")
+    w.begin_object()
+    w.key(http.PROBLEM_MEDIA_TYPE)
+    w.begin_object()
+    w.key("schema")
+    w.begin_object()
+    w.field_str("$$ref", schema_ref)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    w.end_object()
+}
+
+/// `parameters`에 포함되는 비-본문 위치 파라미터인지 판별한다.
+priv fn param_in_location_name(loc: http.ParamIn) -> Option<str> {
+    match loc {
+        .Path => .Some("path")
+        .Query => .Some("query")
+        .Header => .Some("header")
+        .Cookie => .Some("cookie")
+        .Body | .Form | .RawBody => .None
+    }
+}
+
+/// `requestBody` 미디어 타입 목록에 중복 없이 항목을 추가한다.
+priv fn push_unique_media(
+    mut medias: Vec<RequestBodyMedia>,
+    media_type: str,
+    is_binary: bool
+) {
+    for i in 0..medias.len() {
+        if medias[i].media_type == media_type {
+            return
+        }
+    }
+    medias.push(RequestBodyMedia { media_type: media_type.clone(), is_binary })
+}
+
+/// 단일 엔드포인트 오퍼레이션 객체를 `w`에 기록한다.
+priv fn write_operation(
+    mut w: std.json.Writer,
+    entry: OpenApiOpEntry,
+    has_default_security: bool
+) {
+    let ep = entry.endpoint
+    w.key(entry.method_key)
+    w.begin_object()
+    w.field_str("operationId", ep.operation)
+    if !ep.summary.is_empty() {
+        w.field_str("summary", ep.summary)
+    }
+    if !entry.tag.is_empty() {
+        w.key("tags")
+        w.begin_array()
+        w.str(entry.tag)
+        w.end_array()
+    }
+
+    let has_non_body_param = false
+    let body_required = false
+    let medias: Vec<RequestBodyMedia> = []
+    for i in 0..ep.params.len() {
+        let p = ep.params[i]
+        match p.location {
+            .Path | .Query | .Header | .Cookie => {
+                has_non_body_param = true
+            }
+            .Body => {
+                if p.required {
+                    body_required = true
+                }
+                push_unique_media(mut medias, "application/json", false)
+            }
+            .Form => {
+                if p.required {
+                    body_required = true
+                }
+                push_unique_media(mut medias, "application/x-www-form-urlencoded", false)
+            }
+            .RawBody => {
+                if p.required {
+                    body_required = true
+                }
+                push_unique_media(mut medias, "application/octet-stream", true)
+            }
+        }
+    }
+
+    if has_non_body_param {
+        w.key("parameters")
+        w.begin_array()
+        for i in 0..ep.params.len() {
+            let p = ep.params[i]
+            if param_in_location_name(p.location) is .Some(in_name) {
+                let param_name = if p.wire_name.is_empty() { p.name } else { p.wire_name }
+                // OpenAPI 3.1 규칙상 path 파라미터는 계약 필드와 무관하게 항상 required: true여야 한다.
+                let is_required = if p.location is .Path { true } else { p.required }
+                w.begin_object()
+                w.field_str("name", param_name)
+                w.field_str("in", in_name)
+                w.field_bool("required", is_required)
+                w.key("schema")
+                w.begin_object()
+                w.field_str("type", map_blood_schema_type(p.type_name))
+                w.end_object()
+                w.end_object()
+            }
+        }
+        w.end_array()
+    }
+
+    if !medias.is_empty() {
+        w.key("requestBody")
+        w.begin_object()
+        w.field_bool("required", body_required)
+        w.key("content")
+        w.begin_object()
+        for i in 0..medias.len() {
+            let m = medias[i]
+            w.key(m.media_type)
+            w.begin_object()
+            w.key("schema")
+            w.begin_object()
+            if m.is_binary {
+                w.field_str("type", "string")
+                w.field_str("format", "binary")
+            } else {
+                w.field_str("type", "object")
+            }
+            w.end_object()
+            w.end_object()
+        }
+        w.end_object()
+        w.end_object()
+    }
+
+    w.key("responses")
+    w.begin_object()
+    let ok_key = u64_to_decimal_str(ep.status.to_u64())
+    let ok_desc = http.reason(ep.status)
+    let ok_final_desc = if ok_desc.is_empty() { "Response" } else { ok_desc }
+    w.key(ok_key)
+    w.begin_object()
+    w.field_str("description", ok_final_desc)
+    w.end_object()
+
+    if ep.status != 400u16 {
+        write_problem_response(mut w, 400u16, "#/components/schemas/ProblemDetails")
+    }
+    if ep.status != 401u16 {
+        write_problem_response(mut w, 401u16, "#/components/schemas/ProblemDetails")
+    }
+    if ep.status != 403u16 {
+        write_problem_response(mut w, 403u16, "#/components/schemas/ProblemDetails")
+    }
+    if ep.status != 422u16 {
+        write_problem_response(mut w, 422u16, "#/components/schemas/ValidationProblem")
+    }
+    if ep.status != 500u16 {
+        write_problem_response(mut w, 500u16, "#/components/schemas/ProblemDetails")
+    }
+    w.end_object()
+
+    // 전역 security가 활성화된 문서에서 공개 라우트는 빈 배열로 전역 요구사항을 명시 해제한다.
+    if has_default_security && ep.is_public {
+        w.key("security")
+        w.begin_array()
+        w.end_array()
+    }
+
+    w.end_object()
+}
+
+/// `components.schemas`의 RFC 9457 공통 스키마(`ProblemDetails`, `FieldIssue`, `ValidationProblem`)를 기록한다.
+priv fn write_component_schemas(mut w: std.json.Writer) {
+    w.key("schemas")
+    w.begin_object()
+
+    // ProblemDetails
+    w.key("ProblemDetails")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    w.key("type")
+    w.begin_object()
+    w.field_str("type", "string")
+    w.end_object()
+    w.key("title")
+    w.begin_object()
+    w.field_str("type", "string")
+    w.end_object()
+    w.key("status")
+    w.begin_object()
+    w.field_str("type", "integer")
+    w.end_object()
+    w.key("detail")
+    w.begin_object()
+    w.field_str("type", "string")
+    w.end_object()
+    w.key("instance")
+    w.begin_object()
+    w.field_str("type", "string")
+    w.end_object()
+    w.end_object()
+    w.end_object()
+
+    // FieldIssue
+    w.key("FieldIssue")
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    w.key("field")
+    w.begin_object()
+    w.field_str("type", "string")
+    w.end_object()
+    w.key("code")
+    w.begin_object()
+    w.field_str("type", "string")
+    w.end_object()
+    w.key("message")
+    w.begin_object()
+    w.field_str("type", "string")
+    w.end_object()
+    w.end_object()
+    w.key("required")
+    w.begin_array()
+    w.str("field")
+    w.str("code")
+    w.str("message")
+    w.end_array()
+    w.end_object()
+
+    // ValidationProblem
+    w.key("ValidationProblem")
+    w.begin_object()
+    w.key("allOf")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("$$ref", "#/components/schemas/ProblemDetails")
+    w.end_object()
+    w.begin_object()
+    w.field_str("type", "object")
+    w.key("properties")
+    w.begin_object()
+    w.key("errors")
+    w.begin_object()
+    w.field_str("type", "array")
+    w.key("items")
+    w.begin_object()
+    w.field_str("$$ref", "#/components/schemas/FieldIssue")
+    w.end_object()
+    w.end_object()
+    w.key("truncated")
+    w.begin_object()
+    w.field_str("type", "boolean")
+    w.end_object()
+    w.end_object()
+    w.key("required")
+    w.begin_array()
+    w.str("errors")
+    w.end_array()
+    w.end_object()
+    w.end_array()
+    w.end_object()
+
+    w.end_object()
+}
+
+/// 보안 스킴 이름 중복을 건너뛰며 `components.securitySchemes` 객체를 기록한다.
+priv fn write_security_schemes(mut w: std.json.Writer, schemes: Vec<SecurityScheme>) {
+    w.key("securitySchemes")
+    w.begin_object()
+    let seen: Vec<str> = []
+    for i in 0..schemes.len() {
+        let scheme = schemes[i]
+        let scheme_name = match scheme {
+            .Bearer { name, .. } => name
+            .ApiKeyHeader { name, .. } => name
+        }
+        let dup = for j in 0..seen.len() {
+            if seen[j] == scheme_name {
+                break true
+            }
+        } else {
+            false
+        }
+        if dup {
+            continue
+        }
+        seen.push(scheme_name.clone())
+        w.key(scheme_name)
+        w.begin_object()
+        match scheme {
+            .Bearer { bearer_format, description, .. } => {
+                w.field_str("type", "http")
+                w.field_str("scheme", "bearer")
+                if !bearer_format.is_empty() {
+                    w.field_str("bearerFormat", bearer_format)
+                }
+                if !description.is_empty() {
+                    w.field_str("description", description)
+                }
+            }
+            .ApiKeyHeader { header_name, description, .. } => {
+                w.field_str("type", "apiKey")
+                w.field_str("in", "header")
+                w.field_str("name", header_name)
+                if !description.is_empty() {
+                    w.field_str("description", description)
+                }
+            }
+        }
+        w.end_object()
+    }
+    w.end_object()
+}
+
+/// [[OpenApiConfig]]와 `http.ApiContract` 목록에서 OpenAPI 3.1.0 JSON 문서를 생성한다.
+///
+/// 불변식 및 제약:
+/// - 모든 JSON 키와 값은 `std.json.Writer`를 통해서만 기록하며 원시 문자열 보간을 사용하지 않는다.
+/// - `paths`는 최초 등장 경로 순서를 유지하고, 중복 `(path, lowercase_method)`는 최초 항목만 남긴다.
+/// - `default_security`가 비어 있지 않을 때 `ep.is_public == true`인 오퍼레이션은 `"security": []`를 명시한다.
+pub fn build_openapi_31(config: OpenApiConfig, contracts: Vec<http.ApiContract>) -> str {
+    let groups: Vec<OpenApiPathEntry> = []
+    for ci in 0..contracts.len() {
+        let contract = contracts[ci]
+        for ei in 0..contract.endpoints.len() {
+            push_unique_endpoint(mut groups, move contract.name.clone(), move contract.endpoints[ei].clone())
+        }
+    }
+
+    let has_default_security = !config.default_security.is_empty()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("openapi", "3.1.0")
+
+    // info
+    w.key("info")
+    w.begin_object()
+    w.field_str("title", config.info.title)
+    w.field_str("version", config.info.version)
+    if !config.info.description.is_empty() {
+        w.field_str("description", config.info.description)
+    }
+    w.end_object()
+
+    // servers
+    if !config.servers.is_empty() {
+        w.key("servers")
+        w.begin_array()
+        for i in 0..config.servers.len() {
+            let srv = config.servers[i]
+            w.begin_object()
+            w.field_str("url", srv.url)
+            if !srv.description.is_empty() {
+                w.field_str("description", srv.description)
+            }
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    // security
+    if has_default_security {
+        w.key("security")
+        w.begin_array()
+        for i in 0..config.default_security.len() {
+            w.begin_object()
+            w.key(config.default_security[i])
+            w.begin_array()
+            w.end_array()
+            w.end_object()
+        }
+        w.end_array()
+    }
+
+    // paths
+    w.key("paths")
+    w.begin_object()
+    for gi in 0..groups.len() {
+        let group = groups[gi]
+        w.key(group.path)
+        w.begin_object()
+        for oi in 0..group.ops.len() {
+            write_operation(mut w, group.ops[oi], has_default_security)
+        }
+        w.end_object()
+    }
+    w.end_object()
+
+    // components
+    w.key("components")
+    w.begin_object()
+    write_component_schemas(mut w)
+    if !config.security_schemes.is_empty() {
+        write_security_schemes(mut w, config.security_schemes)
+    }
+    w.end_object()
+
+    w.end_object()
+    w.finish()
+}
+
+/// OpenAPI 3.1 명세 문서 엔드포인트에 예약된 라우트 식별자.
+pub const OPENAPI_ROUTE_ID: u32 = http.NO_ROUTE - 3u32
+
+/// 미리 생성된 OpenAPI 3.1 JSON 문서를 지정 경로의 `GET`(및 암묵적 `HEAD`)로 서빙하는 미들웨어 레이어.
+///
+/// 보안 및 운영 주의:
+/// - 프로덕션 환경에서는 내부 API 경로와 스키마가 외부에 공개되지 않도록 `OpenApiRoute`를
+///   `AuthGuard` 뒤에 배치하거나 해당 레이어를 비활성화해야 한다.
+/// - `path`는 비어 있지 않고 `'/'`로 시작해야 하며, 위반 시 `routes` 단계에서
+///   `http.RouteConflict.InvalidPattern`으로 실패한다.
+/// - 응답에는 항상 `Content-Type: application/json`과 `Cache-Control: no-store`를 부여한다.
+pub layer OpenApiRoute(spec_json: str, path: str): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        if path.is_empty() || path.byte(0u64) != '/' {
+            fail http.RouteConflict.InvalidPattern {
+                index: b.len()
+                path: path.clone()
+                reason: "OpenAPI path must start with '/'"
+            }
+        }
+        b.add(
+            http.Method.Get,
+            path,
+            OPENAPI_ROUTE_ID,
+            http.RoutePolicy { route_kind: http.RouteKind.Reply }
+        )?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let method = req.method()
+        if req.match_status == 200u16 && (method is .Get || method is .Head) {
+            if req.route_pattern() is .Some(pat) && pat == path {
+                return http.Response {
+                    status: 200u16
+                    content_type: "application/json"
+                    headers: ""
+                    body: http.Body.Text(spec_json.clone())
+                }
+                .with_header("Cache-Control", "no-store")
+            }
+        }
+        http.App.handle(mut req)
+    }
+}

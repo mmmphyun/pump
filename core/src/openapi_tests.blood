@@ -1,0 +1,472 @@
+/// `openapi.blood`의 OpenAPI 3.1 JSON 생성, 특수문자 이스케이프, 중복 제거,
+/// 보안 요구사항, 스키마 타입 매핑 및 `OpenApiRoute` 미들웨어 테스트.
+namespace pump
+
+/// 테스트용 JSON 문자열 파싱 헬퍼(실패 시 단언 실패 처리).
+priv fn parse_json_str(c: std.json.Cursor) -> str {
+    try {
+        c.as_str()?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            ""
+        }
+    }
+}
+
+/// 테스트용 JSON 필드 조회 헬퍼(필드 누락/파싱 실패 시 단언 실패 처리).
+priv fn get_json_field(c: std.json.Cursor, key: str) -> std.json.Cursor {
+    try {
+        c.field(key)?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            std.json.Cursor.new("null")
+        }
+    }
+}
+
+/// 테스트용 JSON 선택 필드 조회 헬퍼(파싱 실패 시 단언 실패 처리).
+priv fn opt_json_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try {
+        c.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => {
+            assert false
+            .None
+        }
+    }
+}
+
+/// 테스트용 JSON 배열 길이 계산 헬퍼.
+priv fn json_array_len(arr: std.json.Cursor) -> u64 {
+    let cur = arr
+    let count: u64 = 0u64
+    loop {
+        let next = try {
+            cur.next_elem()?
+        } catch {
+            std.json.Bad { .. } => {
+                assert false
+                return count
+            }
+        }
+        match next {
+            .Some(_) => count += 1u64
+            .None => return count
+        }
+    }
+}
+
+/// 테스트용 JSON 객체의 특정 키 등장 횟수 계산 헬퍼(중복 키 검사).
+priv fn json_object_key_count(obj: std.json.Cursor, target_key: str) -> u64 {
+    let cur = obj
+    let count: u64 = 0u64
+    loop {
+        let next = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => {
+                assert false
+                return count
+            }
+        }
+        match next {
+            .Some(field) => {
+                let key_text = try {
+                    std.text.from_utf8_slice(field.key_raw)?
+                } catch {
+                    std.Malformed { .. } => {
+                        assert false
+                        ""
+                    }
+                }
+                if key_text == target_key {
+                    count += 1u64
+                }
+            }
+            .None => return count
+        }
+    }
+}
+
+/// 테스트용 `http.TestRes` 본문 UTF-8 디코딩 헬퍼.
+priv fn expect_openapi_body_text(res: http.TestRes) -> str {
+    try {
+        res.body_text()?
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            ""
+        }
+    }
+}
+
+test "build_openapi_31 emits valid OpenAPI 3.1.0 with info, servers, paths, components, and securitySchemes" {
+    let config = OpenApiConfig {
+        info: OpenApiInfo {
+            title: "Pump API"
+            version: "1.2.3"
+            description: "Service spec"
+        }
+        servers: [
+            OpenApiServer { url: "https://api.example.com", description: "prod" }
+        ]
+        security_schemes: [
+            SecurityScheme.Bearer { name: "bearerAuth", bearer_format: "JWT", description: "JWT token" }
+            SecurityScheme.ApiKeyHeader { name: "apiKeyAuth", header_name: "X-API-Key", description: "API key" }
+        ]
+        default_security: ["bearerAuth"]
+    }
+    let contracts: Vec<http.ApiContract> = [
+        http.ApiContract {
+            name: "users"
+            prefix: "/users"
+            endpoints: [
+                http.EndpointContract {
+                    operation: "users.create"
+                    method: http.Method.Post
+                    path: "/users"
+                    status: 201u16
+                    summary: "Create user"
+                    params: [
+                        http.ParamContract {
+                            name: "body"
+                            wire_name: "body"
+                            location: .Body
+                            type_name: "CreateUserReq"
+                            required: true
+                        }
+                    ]
+                }
+            ]
+        }
+    ]
+    let json = build_openapi_31(config, contracts)
+    let root = std.json.Cursor.new(json)
+
+    assert parse_json_str(get_json_field(root, "openapi")) == "3.1.0"
+
+    let info = get_json_field(root, "info")
+    assert parse_json_str(get_json_field(info, "title")) == "Pump API"
+    assert parse_json_str(get_json_field(info, "version")) == "1.2.3"
+    assert parse_json_str(get_json_field(info, "description")) == "Service spec"
+
+    let servers = get_json_field(root, "servers")
+    assert json_array_len(servers) == 1u64
+    let srv0 = try { servers.index(0u64)? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert parse_json_str(get_json_field(srv0, "url")) == "https://api.example.com"
+    assert parse_json_str(get_json_field(srv0, "description")) == "prod"
+
+    let sec = get_json_field(root, "security")
+    assert json_array_len(sec) == 1u64
+    let sec0 = try { sec.index(0u64)? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert json_array_len(get_json_field(sec0, "bearerAuth")) == 0u64
+
+    let paths = get_json_field(root, "paths")
+    let users_path = get_json_field(paths, "/users")
+    let post_op = get_json_field(users_path, "post")
+    assert parse_json_str(get_json_field(post_op, "operationId")) == "users.create"
+    assert parse_json_str(get_json_field(post_op, "summary")) == "Create user"
+    let tags = get_json_field(post_op, "tags")
+    assert json_array_len(tags) == 1u64
+    let tag0 = try { tags.index(0u64)? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert parse_json_str(tag0) == "users"
+
+    let req_body = get_json_field(post_op, "requestBody")
+    assert try { get_json_field(req_body, "required").as_bool()? } catch { std.json.Bad { .. } => { assert false; false } }
+    let content = get_json_field(req_body, "content")
+    let app_json = get_json_field(content, "application/json")
+    assert parse_json_str(get_json_field(get_json_field(app_json, "schema"), "type")) == "object"
+
+    let responses = get_json_field(post_op, "responses")
+    assert parse_json_str(get_json_field(get_json_field(responses, "201"), "description")) == "Created"
+    let r400_ref = get_json_field(
+        get_json_field(get_json_field(get_json_field(get_json_field(responses, "400"), "content"), http.PROBLEM_MEDIA_TYPE), "schema"),
+        "$$ref"
+    )
+    assert parse_json_str(r400_ref) == "#/components/schemas/ProblemDetails"
+    let r422_ref = get_json_field(
+        get_json_field(get_json_field(get_json_field(get_json_field(responses, "422"), "content"), http.PROBLEM_MEDIA_TYPE), "schema"),
+        "$$ref"
+    )
+    assert parse_json_str(r422_ref) == "#/components/schemas/ValidationProblem"
+
+    let components = get_json_field(root, "components")
+    let schemas = get_json_field(components, "schemas")
+    assert opt_json_field(schemas, "ProblemDetails").is_some()
+    assert opt_json_field(schemas, "FieldIssue").is_some()
+    assert opt_json_field(schemas, "ValidationProblem").is_some()
+
+    let sec_schemes = get_json_field(components, "securitySchemes")
+    let bearer = get_json_field(sec_schemes, "bearerAuth")
+    assert parse_json_str(get_json_field(bearer, "type")) == "http"
+    assert parse_json_str(get_json_field(bearer, "scheme")) == "bearer"
+    assert parse_json_str(get_json_field(bearer, "bearerFormat")) == "JWT"
+    let api_key = get_json_field(sec_schemes, "apiKeyAuth")
+    assert parse_json_str(get_json_field(api_key, "type")) == "apiKey"
+    assert parse_json_str(get_json_field(api_key, "in")) == "header"
+    assert parse_json_str(get_json_field(api_key, "name")) == "X-API-Key"
+}
+
+test "build_openapi_31 escapes quotes, backslashes, newlines, and CRLF in title, description, summary, and path" {
+    let tricky_title = "API \"v1\" \\ core\nline2\r\nend"
+    let tricky_desc = "desc with \"quotes\", \\slash\\, and\r\nctrl"
+    let tricky_summary = "sum \"quoted\" \\path\nnext\r\ndone"
+    let tricky_path = "/weird/\"quoted\"\\seg\nline\r\n"
+
+    let config = OpenApiConfig {
+        info: OpenApiInfo {
+            title: tricky_title.clone()
+            version: "0.1.0"
+            description: tricky_desc.clone()
+        }
+    }
+    let contracts: Vec<http.ApiContract> = [
+        http.ApiContract {
+            name: "edge"
+            endpoints: [
+                http.EndpointContract {
+                    operation: "edge.op"
+                    method: http.Method.Get
+                    path: tricky_path.clone()
+                    summary: tricky_summary.clone()
+                }
+            ]
+        }
+    ]
+    let json = build_openapi_31(config, contracts)
+    let root = std.json.Cursor.new(json)
+
+    let info = get_json_field(root, "info")
+    assert parse_json_str(get_json_field(info, "title")) == tricky_title
+    assert parse_json_str(get_json_field(info, "description")) == tricky_desc
+
+    let paths = get_json_field(root, "paths")
+    let path_obj = get_json_field(paths, tricky_path)
+    let get_op = get_json_field(path_obj, "get")
+    assert parse_json_str(get_json_field(get_op, "summary")) == tricky_summary
+}
+
+test "build_openapi_31 groups shared paths and deduplicates duplicate (path, method) keeping first entry" {
+    let config = OpenApiConfig {
+        info: OpenApiInfo { title: "Dedup", version: "1.0.0" }
+    }
+    let contracts: Vec<http.ApiContract> = [
+        http.ApiContract {
+            name: "first"
+            endpoints: [
+                http.EndpointContract {
+                    operation: "items.list.first"
+                    method: http.Method.Get
+                    path: "/items"
+                    summary: "first list"
+                }
+                http.EndpointContract {
+                    operation: "items.create"
+                    method: http.Method.Post
+                    path: "/items"
+                    summary: "create item"
+                }
+            ]
+        }
+        http.ApiContract {
+            name: "second"
+            endpoints: [
+                http.EndpointContract {
+                    operation: "items.list.dup"
+                    method: http.Method.Get
+                    path: "/items"
+                    summary: "duplicate list"
+                }
+            ]
+        }
+    ]
+    let json = build_openapi_31(config, contracts)
+    let root = std.json.Cursor.new(json)
+    let paths = get_json_field(root, "paths")
+    assert json_object_key_count(paths, "/items") == 1u64
+
+    let items_obj = get_json_field(paths, "/items")
+    assert json_object_key_count(items_obj, "get") == 1u64
+    assert json_object_key_count(items_obj, "post") == 1u64
+    assert parse_json_str(get_json_field(get_json_field(items_obj, "get"), "operationId")) == "items.list.first"
+    assert parse_json_str(get_json_field(get_json_field(items_obj, "post"), "operationId")) == "items.create"
+}
+
+test "build_openapi_31 sets security [] on public endpoints and maps parameter required/types and body media types" {
+    let config = OpenApiConfig {
+        info: OpenApiInfo { title: "Types", version: "1.0.0" }
+        security_schemes: [
+            SecurityScheme.Bearer {}
+        ]
+        default_security: ["bearerAuth"]
+    }
+    let contracts: Vec<http.ApiContract> = [
+        http.ApiContract {
+            name: "pub"
+            endpoints: [
+                http.EndpointContract {
+                    operation: "pub.get"
+                    method: http.Method.Get
+                    path: "/pub/{id}"
+                    is_public: true
+                    params: [
+                        http.ParamContract {
+                            name: "id"
+                            wire_name: "id"
+                            location: .Path
+                            type_name: "i64"
+                            required: false
+                        }
+                        http.ParamContract {
+                            name: "limit"
+                            wire_name: "limit"
+                            location: .Query
+                            type_name: "u64"
+                            required: false
+                        }
+                        http.ParamContract {
+                            name: "ratio"
+                            wire_name: "ratio"
+                            location: .Query
+                            type_name: "f64"
+                            required: false
+                        }
+                        http.ParamContract {
+                            name: "active"
+                            wire_name: "active"
+                            location: .Header
+                            type_name: "bool"
+                            required: true
+                        }
+                        http.ParamContract {
+                            name: "session"
+                            wire_name: "session"
+                            location: .Cookie
+                            type_name: "str"
+                            required: false
+                        }
+                    ]
+                }
+                http.EndpointContract {
+                    operation: "priv.form"
+                    method: http.Method.Post
+                    path: "/priv/form"
+                    is_public: false
+                    params: [
+                        http.ParamContract {
+                            name: "form"
+                            wire_name: "form"
+                            location: .Form
+                            type_name: "LoginForm"
+                            required: true
+                        }
+                    ]
+                }
+                http.EndpointContract {
+                    operation: "priv.raw"
+                    method: http.Method.Put
+                    path: "/priv/raw"
+                    is_public: false
+                    params: [
+                        http.ParamContract {
+                            name: "blob"
+                            wire_name: "blob"
+                            location: .RawBody
+                            type_name: "[u8]"
+                            required: false
+                        }
+                    ]
+                }
+            ]
+        }
+    ]
+    let json = build_openapi_31(config, contracts)
+    let root = std.json.Cursor.new(json)
+    let paths = get_json_field(root, "paths")
+
+    let pub_op = get_json_field(get_json_field(paths, "/pub/{id}"), "get")
+    let pub_sec = get_json_field(pub_op, "security")
+    assert json_array_len(pub_sec) == 0u64
+
+    let params = get_json_field(pub_op, "parameters")
+    assert json_array_len(params) == 5u64
+    let p0 = try { params.index(0u64)? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert parse_json_str(get_json_field(p0, "in")) == "path"
+    assert try { get_json_field(p0, "required").as_bool()? } catch { std.json.Bad { .. } => { assert false; false } }
+    assert parse_json_str(get_json_field(get_json_field(p0, "schema"), "type")) == "integer"
+
+    let p1 = try { params.index(1u64)? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert parse_json_str(get_json_field(p1, "in")) == "query"
+    assert !(try { get_json_field(p1, "required").as_bool()? } catch { std.json.Bad { .. } => { assert false; true } })
+    assert parse_json_str(get_json_field(get_json_field(p1, "schema"), "type")) == "integer"
+
+    let p2 = try { params.index(2u64)? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert parse_json_str(get_json_field(get_json_field(p2, "schema"), "type")) == "number"
+
+    let p3 = try { params.index(3u64)? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert parse_json_str(get_json_field(p3, "in")) == "header"
+    assert parse_json_str(get_json_field(get_json_field(p3, "schema"), "type")) == "boolean"
+
+    let p4 = try { params.index(4u64)? } catch { std.json.Bad { .. } => { assert false; return } }
+    assert parse_json_str(get_json_field(p4, "in")) == "cookie"
+    assert parse_json_str(get_json_field(get_json_field(p4, "schema"), "type")) == "string"
+
+    let form_op = get_json_field(get_json_field(paths, "/priv/form"), "post")
+    assert opt_json_field(form_op, "security").is_none()
+    let form_content = get_json_field(get_json_field(form_op, "requestBody"), "content")
+    assert opt_json_field(form_content, "application/x-www-form-urlencoded").is_some()
+
+    let raw_op = get_json_field(get_json_field(paths, "/priv/raw"), "put")
+    assert opt_json_field(raw_op, "security").is_none()
+    let raw_content = get_json_field(get_json_field(raw_op, "requestBody"), "content")
+    let raw_schema = get_json_field(get_json_field(raw_content, "application/octet-stream"), "schema")
+    assert parse_json_str(get_json_field(raw_schema, "type")) == "string"
+    assert parse_json_str(get_json_field(raw_schema, "format")) == "binary"
+}
+
+/// `OpenApiRoute` 하위에 배치하는 테스트용 더미 앱.
+priv layer OpenApiDummyApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/hello", 1u32)?
+    }
+
+    fn handle(mut _req: http.Request) -> http.Response {
+        http.Response.ok("hello")
+    }
+}
+
+test "OpenApiRoute serves spec JSON with no-store, supports HEAD, delegates other routes, and rejects invalid path" {
+    let spec = build_openapi_31(
+        OpenApiConfig { info: OpenApiInfo { title: "Serve Test", version: "1.0.0" } },
+        []
+    )
+
+    provide { OpenApiDummyApp, OpenApiRoute(spec, "/openapi.json") } {
+        let res = http.call_req(http.TestReq.get("/openapi.json"))
+        assert res.status == 200u16
+        assert res.header("Content-Type") == .Some("application/json")
+        assert res.header("Cache-Control") == .Some("no-store")
+        assert expect_openapi_body_text(res) == spec
+
+        let head_res = http.call_req(http.TestReq.head("/openapi.json"))
+        assert head_res.status == 200u16
+        assert head_res.header("Cache-Control") == .Some("no-store")
+
+        let biz = http.call_req(http.TestReq.get("/hello"))
+        assert biz.status == 200u16
+        assert expect_openapi_body_text(biz) == "hello"
+    }
+
+    provide { OpenApiDummyApp, OpenApiRoute(spec, "openapi.json") } {
+        let rb = http.RouterBuilder.new()
+        let conflict_err: Option<http.RouteConflict> = try {
+            http.App.routes(mut rb)?
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        assert conflict_err is .Some(http.RouteConflict.InvalidPattern { path, .. }) && path == "openapi.json"
+    }
+}
