@@ -1,9 +1,10 @@
-/// `pump.DrainState` 수명주기와 `http.serve_on_signals`를 결합한 서버 실행기.
+/// `pump.DrainState` 수명주기와 `http.SignalCycle`을 결합한 실시간 드레인 서버 실행기.
 ///
 /// 왜 필요한가:
-/// 서버가 리스너를 열기 전에는 `Starting`, 요청 수락 직전에 `Ready`,
-/// 종료·실패로 루프를 벗어날 때는 반드시 `Draining -> Stopped` 단조 전이를 강제해
-/// `/readyz` 프로브와 프로세스 종료 시퀀스 사이의 레이스를 제거하기 위함.
+/// `http.serve_on_signals`는 루프가 끝난 뒤에만 반환되므로 종료 시그널 수신 직후에도
+/// `/readyz`가 `200`으로 남는 문제가 있었다. `SignalCycle.begin` 직후 `reactor.is_draining()`을
+/// 즉시 확인해 요청 디스패치 전에 `DrainState`를 `Draining`으로 전환함으로써,
+/// 처리 중(in-flight) 요청이 완료되는 동안에도 `/readyz`가 `503`을 반환하도록 보장한다.
 namespace pump.ops
 
 /// `DrainState`를 `Draining`을 거쳐 `Stopped`로 멱등하게 종료 전이한다.
@@ -29,12 +30,32 @@ pub fn run_drain_lifecycle(
     run()?
 }
 
-/// `drain` 상태를 `Ready`로 전환한 뒤 `http.serve_on_signals`를 실행하고 종료 시 `Stopped`로 마감한다.
+/// 리액터 드레인 여부와 `DrainState`를 단조 동기화하고 다음 턴의 `http.TickAction`을 결정한다.
+///
+/// - 리액터가 이미 드레인 중이면 `DrainState`를 즉시 `Draining`으로 전환하고 `Stop`을 반환한다.
+/// - 외부에서 `DrainState`가 `Ready` 이외의 상태로 전환됐으면 `Stop`을 반환해 리액터도 드레인을 시작한다.
+priv fn sync_drain_and_action(drain: pump.DrainState, reactor_draining: bool) -> http.TickAction {
+    if reactor_draining {
+        let _ = drain.mark_draining()
+        return http.TickAction.Stop
+    }
+    if !drain.is_ready() {
+        http.TickAction.Stop
+    } else {
+        http.TickAction.Continue
+    }
+}
+
+/// `drain` 상태를 `Ready`로 전환한 뒤 `http.SignalCycle` 루프를 실행하고 종료 시 `Stopped`로 마감한다.
 ///
 /// 부작용 및 주의사항:
 /// - `Starting` 이외의 상태(예: 이미 `Draining`·`Stopped`)라면 서버 루프를 시작하지 않고 즉시 반환한다.
+/// - `cycle.begin`이 시그널을 감지해 리액터를 드레인으로 전환하면 요청 디스패치 직전에
+///   `sync_drain_and_action`이 `drain.mark_draining()`을 호출해 같은 턴의 `/readyz` 응답부터 `503`을 반환한다.
+/// - 외부에서 `drain`이 `Draining` 또는 `Stopped`로 바뀌면 `TickAction.Stop`을 전달해 리액터도 드레인을 시작한다.
 /// - `listener`와 `signals`의 소유권은 호출자가 유지하며 반환 후 호출자가 해제한다.
-/// - `RouteConflict` 또는 `IoError`로 조기 실패해도 `defer finish_drain(drain)`가 `Draining -> Stopped`를 보장한다.
+/// - `RouteConflict` 또는 `IoError`로 조기 실패해도 LIFO `defer` 순서상 리액터 해제 후
+///   `finish_drain(drain)`이 `Draining -> Stopped`를 보장한다.
 pub fn serve_with_drain(
     drain: pump.DrainState,
     listener: std.os.Fd,
@@ -45,5 +66,18 @@ pub fn serve_with_drain(
         return
     }
     defer finish_drain(drain)
-    http.serve_on_signals(listener, signals, options) { _ms: u64 => http.TickAction.Continue }?
+    let router: http.Router = http.compile_app()?
+    let (cycle, reactor, transport) = http.SignalCycle.open(listener, signals, options)?
+    defer {
+        cycle.close(mut reactor)
+        reactor.close_sockets(transport)
+    }
+    while !reactor.is_drained() && !std.tasks.scope_cancelled() {
+        let now: http.Now = cycle.begin(mut reactor, mut transport, signals)?
+        let _ = sync_drain_and_action(drain, reactor.is_draining())
+        http.Reactor.dispatch_service_sockets(mut reactor, transport, router, now)?
+        let action: http.TickAction = sync_drain_and_action(drain, reactor.is_draining())
+        cycle.end(mut reactor, mut transport, now, action)
+        let _ = sync_drain_and_action(drain, reactor.is_draining())
+    }
 }

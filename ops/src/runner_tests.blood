@@ -75,3 +75,23 @@ test "run_drain_lifecycle skips callback without mutating non-Starting Draining 
     assert !called
     assert drain.phase() is .Draining
 }
+
+test "sync_drain_and_action propagates reactor draining immediately and stops on non-Ready state" {
+    let drain = pump.DrainState.new()
+    defer drain.release()
+    assert drain.mark_ready()
+
+    assert sync_drain_and_action(drain, false) is http.TickAction.Continue
+    assert drain.phase() is .Ready
+
+    assert sync_drain_and_action(drain, true) is http.TickAction.Stop
+    assert drain.phase() is .Draining
+    assert !drain.is_ready()
+
+    assert sync_drain_and_action(drain, false) is http.TickAction.Stop
+    assert drain.phase() is .Draining
+
+    assert drain.mark_stopped()
+    assert sync_drain_and_action(drain, false) is http.TickAction.Stop
+    assert drain.phase() is .Stopped
+}
