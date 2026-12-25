@@ -119,16 +119,30 @@ pub fn SecurityHeadersConfig.production() -> SecurityHeadersConfig {
     }
 }
 
-/// `value`가 `.Some`이고 응답에 동일 이름 헤더가 없거나 빈 문자열(`""`)일 때만 헤더를 기록한다.
+/// 헤더 값이 비어 있거나 공백(`' '`)·탭(`'\t'`)만으로 이루어졌는지 힙 할당 없이 검사한다.
+///
+/// RFC 9110 §5.5의 선택적 공백(OWS)만 담은 값으로 보안 헤더를 무력화하는 우회를 차단하기 위함.
+priv fn is_blank_header_value(s: str) -> bool {
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i)
+        if b != ' ' && b != '\t' {
+            return false
+        }
+    }
+    true
+}
+
+/// `value`가 `.Some`이고 응답에 동일 이름 헤더가 없거나 공백(OWS)·빈 문자열일 때만 헤더를 기록한다.
 ///
 /// 핸들러가 명시한 더 엄격한 헤더(예: 라우트별 CSP)를 덮어쓰지 않으면서,
-/// 빈 값으로 보안 헤더를 실수로 무력화하는 경우를 차단한다.
+/// 빈 값이나 공백만 담긴 값으로 보안 헤더를 무력화하는 경우를 차단한다.
 priv fn set_header_if_absent(move res: http.Response, name: str, value: Option<str>) -> http.Response {
     match value {
         .Some(v) => {
             let should_set = match res.header(name) {
                 .None => true
-                .Some(existing) => existing.is_empty()
+                .Some(existing) => is_blank_header_value(existing)
             }
             if should_set {
                 res.with_header(name, v)
@@ -191,6 +205,8 @@ pub struct BodyLimitConfig {
 /// 원시 `req.head.headers` 구간을 힙 할당 없이 줄 단위로 스캔해 프레이밍 헤더 모호성을 검사한다.
 ///
 /// - `off`/`len`이 `raw.len()`을 벗어나면 트랩 없이 `400` Problem Details로 거부한다.
+/// - 라인 내부의 단독 CR, 선행 공백·탭(obs-fold), 콜론 직전 공백·탭은 RFC 9112 §5.1/§5.2
+///   요청 스머글링 방어를 위해 `400`으로 거부한다.
 /// - `Content-Length`가 2개 이상이거나 `Transfer-Encoding`(또는 `req.head.chunked`)과
 ///   동시에 존재하면 RFC 9112 §6.3 요청 스머글링 방어를 위해 `400`으로 거부한다.
 priv fn scan_framing_headers(req: http.Request) -> Option<http.Response> {
@@ -215,8 +231,20 @@ priv fn scan_framing_headers(req: http.Request) -> Option<http.Response> {
         }
         let next_at: u64 = if lf < end { lf + 1u64 } else { end }
         if line_end > at {
+            // CRLF에서 이미 제거된 종단 CR을 제외한 나머지 CR은 단독 CR로 간주해 거부한다.
+            if std.bytes.find_byte(raw, at, line_end, 13u8) < line_end {
+                return .Some(http.Response.status_problem(400u16))
+            }
+            // obs-fold(행 연속 공백·탭)는 구형 프록시와의 해석 불일치를 유발하므로 거부한다.
+            if raw[at] == ' ' || raw[at] == '\t' {
+                return .Some(http.Response.status_problem(400u16))
+            }
             let colon: u64 = std.bytes.find_byte(raw, at, line_end, 58u8)
             if colon > at && colon < line_end {
+                // 헤더 이름과 콜론 사이의 공백·탭은 RFC 9112 §5.1 위반 및 스머글링 벡터이므로 거부한다.
+                if raw[colon - 1u64] == ' ' || raw[colon - 1u64] == '\t' {
+                    return .Some(http.Response.status_problem(400u16))
+                }
                 if std.bytes.eq_ignore_ascii_case(raw, at, colon, "content-length") {
                     cl_count += 1u64
                 } else if std.bytes.eq_ignore_ascii_case(raw, at, colon, "transfer-encoding") {

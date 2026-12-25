@@ -93,6 +93,7 @@ priv layer EchoReqIdApp: http.App needs { RequestCtx, HitCounter } {
         b.add(http.Method.Get, "/notfound", 5u32)?
         b.add(http.Method.Get, "/empty-sec", 6u32)?
         b.add(http.Method.Get, "/spoof-id", 7u32)?
+        b.add(http.Method.Get, "/blank-sec", 8u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -113,6 +114,10 @@ priv layer EchoReqIdApp: http.App needs { RequestCtx, HitCounter } {
             return http.Response.ok("empty-sec-ok")
                 .with_header("X-Frame-Options", "")
                 .with_header("Strict-Transport-Security", "")
+        }
+        if std.bytes.eq(path, b"/blank-sec") {
+            return http.Response.ok("blank-sec-ok")
+                .with_header("X-Frame-Options", "  \t ")
         }
         if std.bytes.eq(path, b"/spoof-id") {
             return http.Response.ok("spoof-ok")
@@ -145,10 +150,18 @@ priv fn scan_framing_headers_zero_alloc(req: http.Request) -> bool {
     scan_framing_headers(req) is .None
 }
 
+/// `is_blank_header_value`가 힙 할당 0회임을 검증하는 비공개 래퍼.
+@budget(max_heap_allocs: 0)
+priv fn is_blank_header_value_zero_alloc(s: str) -> bool {
+    is_blank_header_value(s)
+}
+
 test "is_valid_request_id performs zero heap allocations on valid input" {
     assert check_valid_request_id_zero_alloc("req_abc-123.XYZ", 128)
     assert !check_valid_request_id_zero_alloc("bad id", 128)
     assert !check_valid_request_id_zero_alloc("req-1", 0)
+    assert is_blank_header_value_zero_alloc("  \t ")
+    assert !is_blank_header_value_zero_alloc("DENY")
 
     let clean_req = build_raw_request(
         http.Method.Post,
@@ -337,6 +350,13 @@ test "SecurityHeaders production preset, None disable, and empty handler value o
         assert empty_res.header("Strict-Transport-Security") == .Some("max-age=31536000; includeSubDomains")
         assert !empty_res.headers.contains("X-Frame-Options: \r\n")
         assert !empty_res.headers.contains("Strict-Transport-Security: \r\n")
+
+        // 핸들러가 공백·탭만 담은 값으로 덮어쓴 보안 헤더도 기본값으로 복원되어야 함
+        let blank_req = build_raw_request(http.Method.Get, "/blank-sec", "", "", 0u64, false)
+        let blank_res = http.App.handle(mut blank_req)
+        assert blank_res.status == 200u16
+        assert blank_res.header("X-Frame-Options") == .Some("DENY")
+        assert !blank_res.headers.contains("X-Frame-Options:   \t \r\n")
     }
 
     let disabled_cfg = SecurityHeadersConfig {
@@ -598,6 +618,81 @@ test "BodyLimit rejects duplicate Content-Length, CL+TE smuggling, and out-of-bo
         let cl_te_res = http.App.handle(mut cl_te)
         assert cl_te_res.status == 400u16
         assert cl_te_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        // 단독 CR이 포함된 헤더 줄은 Transfer-Encoding/Content-Length 스캔 시 400으로 거부
+        let bare_cr_te = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "X-Evil: a\rb\r\nTransfer-Encoding: chunked\r\n",
+            "5",
+            0u64,
+            true
+        )
+        let bare_cr_te_res = http.App.handle(mut bare_cr_te)
+        assert bare_cr_te_res.status == 400u16
+        assert bare_cr_te_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        let bare_cr_cl = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "X-Evil: a\rContent-Length: 5\r\n",
+            "12345",
+            5u64,
+            false
+        )
+        let bare_cr_cl_res = http.App.handle(mut bare_cr_cl)
+        assert bare_cr_cl_res.status == 400u16
+        assert bare_cr_cl_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        // obs-fold(선행 공백/탭) 헤더 줄은 400으로 거부
+        let obs_fold_sp = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            " Content-Length: 5\r\n",
+            "12345",
+            5u64,
+            false
+        )
+        let obs_fold_sp_res = http.App.handle(mut obs_fold_sp)
+        assert obs_fold_sp_res.status == 400u16
+        assert obs_fold_sp_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        let obs_fold_tab = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "\tContent-Length: 5\r\n",
+            "12345",
+            5u64,
+            false
+        )
+        let obs_fold_tab_res = http.App.handle(mut obs_fold_tab)
+        assert obs_fold_tab_res.status == 400u16
+        assert obs_fold_tab_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        // 콜론 직전 공백/탭이 있는 헤더 줄은 400으로 거부
+        let sp_before_colon = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content-Length : 5\r\n",
+            "12345",
+            5u64,
+            false
+        )
+        let sp_before_colon_res = http.App.handle(mut sp_before_colon)
+        assert sp_before_colon_res.status == 400u16
+        assert sp_before_colon_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        let tab_before_colon = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content-Length\t: 5\r\n",
+            "12345",
+            5u64,
+            false
+        )
+        let tab_before_colon_res = http.App.handle(mut tab_before_colon)
+        assert tab_before_colon_res.status == 400u16
+        assert tab_before_colon_res.content_type == http.PROBLEM_MEDIA_TYPE
 
         // 헤더 스팬이 rx 경계를 벗어난 합성 요청도 트랩 없이 400으로 거부
         let oob_buf = std.bytes.Bytes.new()
