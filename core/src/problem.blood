@@ -134,11 +134,26 @@ priv fn keep_header(move res: http.Response, name: str, value: Option<str>) -> h
     }
 }
 
+/// `Cache-Control` 값이 OWS 제거 후 ASCII 대소문자 무시로 `"no-store"`와 정확 일치하는지 검사한다.
+///
+/// 임의 `Cache-Control`(예: `public, max-age=...`)은 보존하지 않고 `no-store`만 허용해
+/// `/readyz` 503 프로브 응답의 프록시 캐싱을 막으면서 오류 응답 캐시 오염을 차단한다.
+priv fn is_no_store_cache_control(res: http.Response) -> bool {
+    match res.header("cache-control") {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            trimmed.eq_ignore_ascii_case("no-store")
+        }
+        .None => false
+    }
+}
+
 /// 4xx/5xx 응답을 RFC 9457 `application/problem+json` 형식으로 정규화하는 `http.App` 미들웨어 레이어.
 ///
 /// 동작 규칙:
 /// - `2xx`/`3xx` 응답과 이미 `application/problem+json`인 `4xx` 응답은 변경 없이 통과시킨다.
-/// - `405`는 `Allow`, `401`은 `WWW-Authenticate`, `429`/`503`은 `Retry-After` 헤더를 보존한다.
+/// - `405`는 `Allow`, `401`은 `WWW-Authenticate`, `429`/`503`은 `Retry-After`,
+///   `Cache-Control: no-store`는 모든 정규화 대상 `4xx`/`5xx`에서 보존한다.
 /// - `5xx`는 `Content-Type`이 `application/problem+json`이어도 항상 원본 본문을 폐기하고
 ///   원래 상태 코드를 유지한 `http.ProblemPolicy.production().status(res.status, "")` 응답으로 대체한다.
 ///
@@ -167,6 +182,7 @@ pub layer ProblemErrors: http.App needs { http.App } {
         } else {
             .None
         }
+        let keep_no_store: bool = is_no_store_cache_control(res)
         let base = if status >= 500u16 {
             http.ProblemPolicy.production().status(status, "")
         } else {
@@ -174,6 +190,11 @@ pub layer ProblemErrors: http.App needs { http.App } {
         }
         let out = keep_header(move base, "Allow", allow)
         let out = keep_header(move out, "WWW-Authenticate", www_auth)
-        keep_header(move out, "Retry-After", retry_after)
+        let out = keep_header(move out, "Retry-After", retry_after)
+        if keep_no_store {
+            out.with_header("Cache-Control", "no-store")
+        } else {
+            out
+        }
     }
 }

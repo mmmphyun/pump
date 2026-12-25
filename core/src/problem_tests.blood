@@ -338,3 +338,26 @@ test "ProblemErrors handles OWS and trailing garbage on 404 and strips 400 bare 
     assert details400.status is .Some(400u16)
     assert details400.title == "Bad Request"
 }
+
+test "ProblemErrors preserves Cache-Control no-store on 503 and strips arbitrary Cache-Control on 500" {
+    let probe_503 = call_with_problem_errors(
+        http.Response.text(503u16, "{\"status\":\"not_ready\"}")
+            .with_header("Cache-Control", " NO-STORE ")
+    )
+    assert probe_503.status == 503u16
+    assert probe_503.content_type == http.PROBLEM_MEDIA_TYPE
+    assert probe_503.header("cache-control") == .Some("no-store")
+    let body503 = response_body_text(probe_503.body)
+    assert !body503.contains("not_ready")
+    let details503 = decode_problem_details(body503)
+    assert details503.status is .Some(503u16)
+
+    let cached_500 = call_with_problem_errors(
+        http.Response.text(500u16, "internal stack")
+            .with_header("Cache-Control", "public, max-age=86400")
+    )
+    assert cached_500.status == 500u16
+    assert cached_500.content_type == http.PROBLEM_MEDIA_TYPE
+    assert cached_500.header("cache-control").is_none()
+    assert !response_body_text(cached_500.body).contains("internal stack")
+}
