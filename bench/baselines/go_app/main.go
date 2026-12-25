@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -250,8 +251,13 @@ func main() {
 			writeProblem(w, http.StatusBadRequest, "Bad Request", "malformed json body", nil)
 			return
 		}
-		// 본문 뒤에 잔여 JSON 토큰이 붙은 입력도 거부한다.
+		// 본문 뒤에 잔여 JSON 토큰이 붙은 입력(과대 본문 포함)도 거부한다.
 		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeProblem(w, http.StatusRequestEntityTooLarge, "Payload Too Large", "request body too large", nil)
+				return
+			}
 			writeProblem(w, http.StatusBadRequest, "Bad Request", "malformed json body", nil)
 			return
 		}
@@ -259,7 +265,7 @@ func main() {
 		errs := make([]validationItem, 0, 2)
 		if strings.TrimSpace(input.Title) == "" {
 			errs = append(errs, validationItem{Field: "title", Code: "required", Message: "title must be non-empty"})
-		} else if len(input.Title) > 120 {
+		} else if utf8.RuneCountInString(input.Title) > 120 {
 			errs = append(errs, validationItem{Field: "title", Code: "max_len", Message: "title must be <= 120 chars"})
 		}
 		if input.Priority == nil || *input.Priority < 1 || *input.Priority > 5 {
@@ -304,8 +310,9 @@ func main() {
 			hdr.Set("Vary", "Origin")
 		}
 
-		// 헬스 프로브만 인증과 레이트리밋을 우회한다.
-		if r.URL.Path != "/healthz" && r.URL.Path != "/readyz" {
+		// GET/HEAD 헬스 프로브만 인증과 레이트리밋을 우회해 pump 401 -> 404/405 순서를 맞춘다.
+		isHealth := (r.Method == http.MethodGet || r.Method == http.MethodHead) && (r.URL.Path == "/healthz" || r.URL.Path == "/readyz")
+		if !isHealth {
 			if !checkBearer(r.Header.Get("Authorization")) {
 				writeProblem(w, http.StatusUnauthorized, "Unauthorized", "authentication required", map[string]string{
 					"WWW-Authenticate": `Bearer realm="bench"`,
