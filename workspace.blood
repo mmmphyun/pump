@@ -1,5 +1,10 @@
-/// Workspace root for `pump` and its optional extension packages.
+/// Workspace root for `pump` (`core`), optional `pump.ops` (`ops`), examples, and benchmarks.
 Workspace {
     toolchain: "0.0.22"
-    members: [".", "ops"]
+    members: ["core", "ops"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
 }

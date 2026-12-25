@@ -1,8 +1,20 @@
 /// `pump.ops`: optional structured access logging, Prometheus metrics, and graceful runner.
+///
+/// `caps` covers `http`, `log`, and `pump`'s manifest ceilings so callers using only core `pump`
+/// avoid `.Env` and `.Stdio` dependencies.
 Package {
     name: "pump.ops"
     src: "src"
     version: "0.1.0"
-    caps: [.Clock, .Stdio]
-    test_caps: [.Clock, .Scheduler, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "pump", source: .Path { path: "../core" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "metrics", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
 }

@@ -1,0 +1,19 @@
+/// `pump`: zero-allocation hybrid backend library layered on `pkg/http`.
+///
+/// `caps` mirrors `http`'s required manifest ceiling (`.Clock`, `.Fs`, `.Net`, `.Process`,
+/// `.Random`, `.Scheduler`). `pump`'s own source code never spawns processes or opens files directly;
+/// `RateLimit` uses `.Clock` only.
+Package {
+    name: "pump"
+    src: "src"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ratelimit", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

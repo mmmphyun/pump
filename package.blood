@@ -1,8 +1,0 @@
-/// `pump`: zero-allocation hybrid backend library layered on `pkg/http`.
-Package {
-    name: "pump"
-    src: "src"
-    version: "0.1.0"
-    caps: []
-    test_caps: [.Clock, .Scheduler]
-}
