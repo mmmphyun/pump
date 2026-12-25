@@ -1,0 +1,566 @@
+/// `module.blood`의 `DrainState`, `HealthRoutes`, 정적 `mount_table` 및 계약 병합 테스트.
+namespace pump
+
+/// `LifecyclePhase` 전이 모델의 상태(`phase_code`는 `0..=3`, `last_from`은 직전 상태).
+@derive(Copy, Eq, Hash, Show)
+priv struct DrainModelState {
+    phase_code: u8
+    last_from: u8
+    has_step: bool
+}
+
+/// `DrainState` 목표 단계로의 전이 시도 액션.
+@derive(Copy, Eq, Show)
+priv struct DrainModelAction {
+    target_code: u8
+}
+
+/// `verify.Model` 기반의 `DrainState` 단조성·전이 규칙 검증 모델.
+@derive(Copy)
+priv struct DrainModel {}
+
+/// `u8` 코드가 허용된 `(from, to)` 엣지 집합 `{0->1, 0->2, 1->2, 2->3}`에 속하는지 반환한다.
+priv fn is_expected_drain_edge(from_code: u8, to_code: u8) -> bool {
+    (from_code == 0u8 && to_code == 1u8)
+        || (from_code == 0u8 && to_code == 2u8)
+        || (from_code == 1u8 && to_code == 2u8)
+        || (from_code == 2u8 && to_code == 3u8)
+}
+
+impl verify.Model<DrainModelState, DrainModelAction> for DrainModel {
+    fn init(_m: DrainModel, mut out: Vec<DrainModelState>) {
+        out.push(DrainModelState {
+            phase_code: drain_phase_code(.Starting)
+            last_from: drain_phase_code(.Starting)
+            has_step: false
+        })
+    }
+
+    fn actions(_m: DrainModel, s: DrainModelState, mut out: Vec<DrainModelAction>) {
+        let from_phase = match drain_phase_from_code(s.phase_code) {
+            .Some(p) => p
+            .None => return
+        }
+        for target_code in 0u8..4u8 {
+            if drain_phase_from_code(target_code) is .Some(to_phase) {
+                if can_transition_drain(from_phase, to_phase) {
+                    out.push(DrainModelAction { target_code })
+                }
+            }
+        }
+    }
+
+    fn step(_m: DrainModel, s: DrainModelState, a: DrainModelAction) -> Option<DrainModelState> {
+        let from_phase = drain_phase_from_code(s.phase_code)?
+        let to_phase = drain_phase_from_code(a.target_code)?
+        if !can_transition_drain(from_phase, to_phase) {
+            return .None
+        }
+        .Some(DrainModelState {
+            phase_code: a.target_code
+            last_from: s.phase_code
+            has_step: true
+        })
+    }
+
+    fn check(_m: DrainModel, s: DrainModelState, mut broken: Vec<verify.FailureId>) {
+        if s.phase_code > 3u8 {
+            broken.push(verify.FailureId.invariant("drain_model", .Custom("invalid phase code")))
+        }
+        if s.has_step {
+            if s.phase_code <= s.last_from {
+                broken.push(verify.FailureId.invariant("drain_model", .Custom("non-monotonic transition")))
+            }
+            if !is_expected_drain_edge(s.last_from, s.phase_code) {
+                broken.push(verify.FailureId.invariant("drain_model", .Custom("unexpected transition edge")))
+            }
+        }
+    }
+}
+
+impl verify.Named<DrainModelAction> for DrainModel {
+    fn action_name(_m: DrainModel, a: DrainModelAction) -> str {
+        match a.target_code {
+            0u8 => "to_starting"
+            1u8 => "to_ready"
+            2u8 => "to_draining"
+            3u8 => "to_stopped"
+            _ => "to_unknown"
+        }
+    }
+}
+
+/// `can_transition_drain`이 힙 할당 0회임을 검증하는 비공개 래퍼.
+@budget(max_heap_allocs: 0)
+priv fn check_can_transition_zero_alloc(from: LifecyclePhase, to: LifecyclePhase) -> bool {
+    can_transition_drain(from, to)
+}
+
+/// `MountRange.contains`가 힙 할당 0회임을 검증하는 비공개 래퍼.
+@budget(max_heap_allocs: 0)
+priv fn check_mount_contains_zero_alloc(r: MountRange, id: u32) -> bool {
+    MountRange.contains(r, id)
+}
+
+test "verify.Model proves DrainState transitions are strictly monotonic over all 16 edges" {
+    let space = verify.spec(DrainModel {}).explore(verify.ExploreOptions {
+        name: "drain_state_monotonic"
+        deadlock: false
+    })
+    assert space.is_exhausted()
+    // 도달 가능한 (from, to) 상태 조합:
+    // (0,0,init), (1,0), (2,0), (2,1), (3,2) -> 정확히 5개
+    assert space.states_len() == 5u64
+    // 모든 4x4=16 전이 조합이 기대 허용 집합과 정확히 일치해야 함
+    let allowed_count: u64 = 0u64
+    for from_code in 0u8..4u8 {
+        let .Some(from_phase) = drain_phase_from_code(from_code) else {
+            assert false
+            return
+        }
+        assert drain_phase_code(from_phase) == from_code
+        for to_code in 0u8..4u8 {
+            let .Some(to_phase) = drain_phase_from_code(to_code) else {
+                assert false
+                return
+            }
+            let got = check_can_transition_zero_alloc(from_phase, to_phase)
+            let expected = is_expected_drain_edge(from_code, to_code)
+            assert got == expected
+            if got {
+                allowed_count += 1u64
+            }
+        }
+    }
+    assert allowed_count == 4u64
+    assert drain_phase_from_code(4u8).is_none()
+    assert drain_phase_from_code(255u8).is_none()
+}
+
+test "DrainState enforces valid forward transitions and rejects backward, self, and skip transitions" {
+    let d = DrainState.new()
+    let observer = d.share()
+    defer d.release()
+    defer observer.release()
+
+    assert d.phase() is .Starting
+    assert d.is_live()
+    assert !d.is_ready()
+    assert !d.is_draining()
+    // Starting -> Starting 및 Starting -> Stopped 거부
+    assert !d.transition(.Starting)
+    assert !d.mark_stopped()
+    assert d.phase() is .Starting
+
+    // 정상 경로: Starting -> Ready -> Draining -> Stopped
+    assert d.mark_ready()
+    assert observer.phase() is .Ready
+    assert observer.is_ready()
+    assert observer.is_live()
+    assert !d.mark_ready()
+    assert !d.transition(.Starting)
+    assert !d.mark_stopped()
+
+    assert d.mark_draining()
+    assert observer.phase() is .Draining
+    assert observer.is_draining()
+    assert observer.is_live()
+    // Draining -> Ready 역행 및 자기 전이 거부
+    assert !d.mark_ready()
+    assert !d.mark_draining()
+    assert !d.transition(.Starting)
+
+    assert d.mark_stopped()
+    assert observer.phase() is .Stopped
+    assert !observer.is_live()
+    // Stopped 이후 모든 전이 거부
+    assert !d.mark_ready()
+    assert !d.mark_draining()
+    assert !d.mark_stopped()
+    assert !d.transition(.Starting)
+
+    // 기동 실패 직행 경로: Starting -> Draining -> Stopped
+    let fail_boot = DrainState.new()
+    defer fail_boot.release()
+    assert fail_boot.mark_draining()
+    assert !fail_boot.mark_ready()
+    assert fail_boot.mark_stopped()
+    assert !fail_boot.is_live()
+}
+
+/// 테스트용 프로브 호출 횟수 및 반환 결과를 제어하는 상태.
+priv struct ProbeControl {
+    calls: u64
+    fail_reason: Option<str>
+}
+
+/// `HealthProbe` 호출 횟수를 관측하기 위한 테스트 전용 서비스.
+priv service ProbeSpy {
+    fn set_ok()
+    fn set_err(reason: str)
+    fn reset_calls()
+    fn calls() -> u64
+}
+
+/// `Shared<Mutex<ProbeControl>>`를 공유하는 `HealthProbe` + `ProbeSpy` 테스트 레이어.
+priv layer ControlledProbe: HealthProbe, ProbeSpy {
+    let ctrl: std.sync.Shared<std.sync.Mutex<ProbeControl>> =
+        std.sync.Shared.new_mutex(ProbeControl { calls: 0u64, fail_reason: .None })
+
+    fn check_ready() -> Result<(), str> {
+        std.sync.Shared.with_mutex(ctrl) { mut s =>
+            s.calls += 1u64
+            match s.fail_reason {
+                .Some(r) => .Err(r.clone())
+                .None => .Ok(())
+            }
+        }
+    }
+
+    fn set_ok() {
+        std.sync.Shared.with_mutex(ctrl) { mut s =>
+            s.fail_reason = .None
+        }
+    }
+
+    fn set_err(reason: str) {
+        let next = reason.clone()
+        std.sync.Shared.with_mutex(ctrl) { mut s =>
+            s.fail_reason = .Some(move next)
+        }
+    }
+
+    fn reset_calls() {
+        std.sync.Shared.with_mutex(ctrl) { mut s =>
+            s.calls = 0u64
+        }
+    }
+
+    fn calls() -> u64 {
+        std.sync.Shared.with_mutex(ctrl) { mut s =>
+            s.calls
+        }
+    }
+}
+
+/// `HealthRoutes` 하위에 배치하는 단순 비즈니스 앱.
+priv layer DummyBizApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/ping", 1u32)?
+    }
+
+    fn handle(mut _req: http.Request) -> http.Response {
+        http.Response.ok("pong")
+    }
+}
+
+/// `http.TestRes` 본문 UTF-8 디코딩 단언 헬퍼.
+priv fn expect_mod_body_text(res: http.TestRes) -> str {
+    try {
+        res.body_text()?
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            ""
+        }
+    }
+}
+
+test "HealthRoutes enforces lifecycle gating, no-store, HEAD fallback, and hides probe error details" {
+    let drain = DrainState.new()
+    defer drain.release()
+    let ctrl = drain.share()
+    defer ctrl.release()
+
+    provide { ControlledProbe, DummyBizApp, HealthRoutes(drain) } {
+        // 1. Starting: /healthz=200, /readyz=503 (프로브 미호출)
+        let h_start = http.call_req(http.TestReq.get("/healthz"))
+        assert h_start.status == 200u16
+        assert h_start.header("Cache-Control") == .Some("no-store")
+        assert expect_mod_body_text(h_start) == "{\"status\":\"ok\"}"
+
+        let r_start = http.call_req(http.TestReq.get("/readyz"))
+        assert r_start.status == 503u16
+        assert r_start.header("Cache-Control") == .Some("no-store")
+        assert expect_mod_body_text(r_start) == "{\"status\":\"not_ready\"}"
+        assert ProbeSpy.calls() == 0u64
+
+        // 2. Ready + Ok probe: /readyz=200 (프로브 1회 호출)
+        assert ctrl.mark_ready()
+        let r_ok = http.call_req(http.TestReq.get("/readyz"))
+        assert r_ok.status == 200u16
+        assert r_ok.header("Cache-Control") == .Some("no-store")
+        assert expect_mod_body_text(r_ok) == "{\"status\":\"ready\"}"
+        assert ProbeSpy.calls() == 1u64
+
+        // 3. Ready + Err probe: 내부 비밀값 미노출 및 503 반환
+        ProbeSpy.set_err("pg password=xyz")
+        let r_err = http.call_req(http.TestReq.get("/readyz"))
+        assert r_err.status == 503u16
+        assert r_err.header("Cache-Control") == .Some("no-store")
+        let err_body = expect_mod_body_text(r_err)
+        assert err_body == "{\"status\":\"not_ready\"}"
+        assert !err_body.contains("pg password=xyz")
+        assert !err_body.contains("xyz")
+        assert ProbeSpy.calls() == 2u64
+
+        // 4. HEAD fallback: /healthz와 /readyz 모두 암묵적 HEAD 응답 반환
+        ProbeSpy.set_ok()
+        let head_h = http.call_req(http.TestReq.head("/healthz"))
+        assert head_h.status == 200u16
+        assert head_h.header("Cache-Control") == .Some("no-store")
+        let head_r = http.call_req(http.TestReq.head("/readyz"))
+        assert head_r.status == 200u16
+        assert head_r.header("Cache-Control") == .Some("no-store")
+        assert ProbeSpy.calls() == 3u64
+
+        // 5. Draining: /healthz=200, /readyz=503 (프로브 미호출)
+        ProbeSpy.reset_calls()
+        assert ctrl.mark_draining()
+        let h_drain = http.call_req(http.TestReq.get("/healthz"))
+        assert h_drain.status == 200u16
+        assert h_drain.header("Cache-Control") == .Some("no-store")
+        let r_drain = http.call_req(http.TestReq.get("/readyz"))
+        assert r_drain.status == 503u16
+        assert r_drain.header("Cache-Control") == .Some("no-store")
+        assert ProbeSpy.calls() == 0u64
+
+        // 6. Stopped: /healthz=503, /readyz=503 (프로브 미호출)
+        assert ctrl.mark_stopped()
+        let h_stop = http.call_req(http.TestReq.get("/healthz"))
+        assert h_stop.status == 503u16
+        assert h_stop.header("Cache-Control") == .Some("no-store")
+        assert expect_mod_body_text(h_stop) == "{\"status\":\"stopped\"}"
+        let r_stop = http.call_req(http.TestReq.get("/readyz"))
+        assert r_stop.status == 503u16
+        assert r_stop.header("Cache-Control") == .Some("no-store")
+        assert ProbeSpy.calls() == 0u64
+
+        // 7. 일반 비즈니스 라우트는 그대로 하위 앱으로 전달됨
+        let biz = http.call_req(http.TestReq.get("/ping"))
+        assert biz.status == 200u16
+        assert expect_mod_body_text(biz) == "pong"
+    }
+}
+
+/// 첫 번째 테스트 모듈 라우트 테이블(`/items` 하위 2개 라우트).
+@derive(Copy)
+priv struct UsersTable {
+    list_id: u32
+    get_id: u32
+    param_offset: u8
+}
+
+impl http.ApiTable for UsersTable {
+    fn layout(base_id: u32, param_offset: u8) -> (UsersTable, u32) {
+        (UsersTable { list_id: base_id, get_id: base_id + 1u32, param_offset }, base_id + 2u32)
+    }
+
+    fn register(mut b: http.RouterBuilder, base_id: u32) -> (UsersTable, u32) fails { http.RouteConflict } {
+        let param_offset: u8 = b.current_param_count()?
+        b.add(http.Method.Get, "/", base_id)?
+        b.add(http.Method.Get, "/{id}", base_id + 1u32)?
+        (UsersTable { list_id: base_id, get_id: base_id + 1u32, param_offset }, base_id + 2u32)
+    }
+
+    fn push_endpoints(prefix: str, mut out: Vec<http.EndpointContract>) {
+        out.push(http.EndpointContract {
+            operation: "users.list"
+            method: http.Method.Get
+            path: prefix.clone()
+            summary: "List users"
+        })
+        out.push(http.EndpointContract {
+            operation: "users.get"
+            method: http.Method.Get
+            path: "${prefix}/{id}"
+            summary: "Get user"
+        })
+    }
+}
+
+/// 두 번째 테스트 모듈 라우트 테이블(`/items` 하위 1개 라우트).
+@derive(Copy)
+priv struct OrdersTable {
+    create_id: u32
+    param_offset: u8
+}
+
+impl http.ApiTable for OrdersTable {
+    fn layout(base_id: u32, param_offset: u8) -> (OrdersTable, u32) {
+        (OrdersTable { create_id: base_id, param_offset }, base_id + 1u32)
+    }
+
+    fn register(mut b: http.RouterBuilder, base_id: u32) -> (OrdersTable, u32) fails { http.RouteConflict } {
+        let param_offset: u8 = b.current_param_count()?
+        b.add(http.Method.Post, "/", base_id)?
+        (OrdersTable { create_id: base_id, param_offset }, base_id + 1u32)
+    }
+
+    fn push_endpoints(prefix: str, mut out: Vec<http.EndpointContract>) {
+        out.push(http.EndpointContract {
+            operation: "orders.create"
+            method: http.Method.Post
+            path: prefix.clone()
+            summary: "Create order"
+        })
+    }
+}
+
+/// 잘못된 라우트 패턴 등록 시 실패하고 `pop_prefix` 복구를 검증하기 위한 테스트 테이블.
+@derive(Copy)
+priv struct FailingTable {}
+
+impl http.ApiTable for FailingTable {
+    fn layout(base_id: u32, _param_offset: u8) -> (FailingTable, u32) {
+        (FailingTable {}, base_id)
+    }
+
+    fn register(mut b: http.RouterBuilder, base_id: u32) -> (FailingTable, u32) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "missing-leading-slash", base_id)?
+        (FailingTable {}, base_id + 1u32)
+    }
+
+    fn push_endpoints(_prefix: str, mut _out: Vec<http.EndpointContract>) {}
+}
+
+test "mount_table composes disjoint modules, merges contracts, and restores prefix on failure" {
+    // 1. 정상 다중 모듈 마운트 + 파라미터 오프셋/라우트 ID 범위 검증
+    let b = http.RouterBuilder.new()
+    let (users, users_range) = try {
+        mount_table<UsersTable>(mut b, "/tenants/{tid}/users", 10u32)?
+    } catch {
+        err => {
+            assert false
+            (UsersTable { list_id: 0u32, get_id: 0u32, param_offset: 0u8 }, MountRange { base_id: 0u32, next_id: 0u32, param_offset: 0u8 })
+        }
+    }
+    assert users_range == MountRange { base_id: 10u32, next_id: 12u32, param_offset: 1u8 }
+    assert users.list_id == 10u32 && users.get_id == 11u32 && users.param_offset == 1u8
+    assert check_mount_contains_zero_alloc(users_range, 10u32)
+    assert check_mount_contains_zero_alloc(users_range, 11u32)
+    assert !check_mount_contains_zero_alloc(users_range, 12u32)
+    assert MountRange.local_id(users_range, 11u32) == .Some(1u32)
+    assert MountRange.local_id(users_range, 12u32).is_none()
+
+    let (orders, orders_range) = try {
+        mount_table<OrdersTable>(mut b, "/orders", users_range.next_id)?
+    } catch {
+        err => {
+            assert false
+            (OrdersTable { create_id: 0u32, param_offset: 0u8 }, MountRange { base_id: 0u32, next_id: 0u32, param_offset: 0u8 })
+        }
+    }
+    assert orders_range == MountRange { base_id: 12u32, next_id: 13u32, param_offset: 0u8 }
+    assert orders.create_id == 12u32
+    assert b.current_prefix() == ""
+
+    let router = try {
+        b.compile()?
+    } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let spans1: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+    let m1 = router.match_bytes(http.Method.Get, b"/tenants/acme/users/42", mut spans1)
+    match m1 {
+        http.MatchResult.Found { index, param_count } => {
+            assert index == 11u64
+            assert param_count == 2u8
+            let p1 = b"/tenants/acme/users/42"
+            let s0_off = spans1[0].off.to_u64()
+            let s0_len = spans1[0].len.to_u64()
+            let s1_off = spans1[1].off.to_u64()
+            let s1_len = spans1[1].len.to_u64()
+            assert std.bytes.eq(p1[s0_off..s0_off + s0_len], b"acme")
+            assert std.bytes.eq(p1[s1_off..s1_off + s1_len], b"42")
+        }
+        _ => assert false
+    }
+    let spans2: [http.ParamSpan; 16] = [http.ParamSpan { off: 0u32, len: 0u32 }; 16]
+    let m2 = router.match_bytes(http.Method.Post, b"/orders", mut spans2)
+    match m2 {
+        http.MatchResult.Found { index, param_count } => {
+            assert index == 12u64
+            assert param_count == 0u8
+        }
+        _ => assert false
+    }
+
+    // 2. 예약된 NO_ROUTE base_id 거부
+    let b_bad_id = http.RouterBuilder.new()
+    let rejected_id: bool = try {
+        let _ = mount_table<OrdersTable>(mut b_bad_id, "/orders", http.NO_ROUTE)?
+        false
+    } catch {
+        http.RouteConflict.InvalidPattern { .. } => true
+        err => {
+            assert false
+            false
+        }
+    }
+    assert rejected_id
+    assert b_bad_id.current_prefix() == ""
+
+    // 3. 충돌 경로 등록 시 RouteConflict 실패
+    let b_conflict = http.RouterBuilder.new()
+    let _ = try {
+        mount_table<OrdersTable>(mut b_conflict, "/dup", 1u32)?
+    } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let got_conflict: bool = try {
+        let _ = mount_table<OrdersTable>(mut b_conflict, "/dup", 2u32)?
+        assert b_conflict.current_prefix() == ""
+        let _ = b_conflict.compile()?
+        false
+    } catch {
+        http.RouteConflict.Duplicate { .. } => true
+        err => {
+            assert false
+            false
+        }
+    }
+    assert got_conflict
+
+    // 4. FailingTable 등록 실패 시 pop_prefix 복구 확인
+    let b_restore = http.RouterBuilder.new()
+    let got_invalid: bool = try {
+        let _ = mount_table<FailingTable>(mut b_restore, "/broken", 50u32)?
+        false
+    } catch {
+        http.RouteConflict.InvalidPattern { .. } => true
+        err => {
+            assert false
+            false
+        }
+    }
+    assert got_invalid
+    assert b_restore.current_prefix() == ""
+
+    // 5. 계약 수집 및 병합 검증
+    let user_eps: Vec<http.EndpointContract> = []
+    collect_table_contracts<UsersTable>("/v1/users", mut user_eps)
+    let order_eps: Vec<http.EndpointContract> = []
+    collect_table_contracts<OrdersTable>("/v1/orders", mut order_eps)
+
+    let specs = [
+        ModuleSpec { name: "users", prefix: "/v1/users", endpoints: user_eps }
+        ModuleSpec { name: "orders", prefix: "/v1/orders", endpoints: order_eps }
+    ]
+    let contracts = merge_module_contracts(specs)
+    assert contracts.len() == 2u64
+    assert contracts[0].name == "users" && contracts[0].endpoints.len() == 2u64
+    assert contracts[1].name == "orders" && contracts[1].endpoints.len() == 1u64
+
+    let flat = merge_module_endpoints(specs)
+    assert flat.len() == 3u64
+    assert flat[0].operation == "users.list"
+    assert flat[1].operation == "users.get"
+    assert flat[2].operation == "orders.create"
+}

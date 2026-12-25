@@ -1,0 +1,349 @@
+/// 무락(lock-free) 단조 생명주기 상태 머신(`DrainState`), 헬스·준비 프로브(`HealthRoutes`),
+/// 정적 다중 모듈 합성(`MountRange`, `ModuleSpec`, `mount_table`) 유틸리티.
+///
+/// 왜 필요한가:
+/// 서버 기동·준비·드레인·종료 전이를 락 없이 원자적으로 강제해 종료 중 요청 유입과 상태 역행을 막고,
+/// 동적 런타임 DI 없이 `http.ApiTable` 기반 다중 모듈을 컴파일 타임 계약으로 합성하기 위함.
+namespace pump
+
+/// 서버 생명주기 단계.
+///
+/// 전이 방향은 `Starting(0) -> Ready(1) -> Draining(2) -> Stopped(3)` 및
+/// 기동 실패 시 `Starting(0) -> Draining(2) -> Stopped(3)`만 허용한다.
+@derive(Copy, Eq, Show)
+pub enum LifecyclePhase {
+    Starting,
+    Ready,
+    Draining,
+    Stopped,
+}
+
+/// `LifecyclePhase`를 원자적 저장용 `u8` 코드(`0..=3`)로 변환한다.
+pub fn drain_phase_code(phase: LifecyclePhase) -> u8 {
+    match phase {
+        .Starting => 0u8
+        .Ready => 1u8
+        .Draining => 2u8
+        .Stopped => 3u8
+    }
+}
+
+/// `u8` 상태 코드를 `LifecyclePhase`로 복원한다. 범위 밖 값은 `.None`을 반환한다.
+pub fn drain_phase_from_code(code: u8) -> Option<LifecyclePhase> {
+    match code {
+        0u8 => .Some(.Starting)
+        1u8 => .Some(.Ready)
+        2u8 => .Some(.Draining)
+        3u8 => .Some(.Stopped)
+        _ => .None
+    }
+}
+
+/// `from -> to` 생명주기 전이가 단조 규칙상 허용되는지 검사한다.
+///
+/// 허용 전이:
+/// - `Starting -> Ready`
+/// - `Starting -> Draining`
+/// - `Ready -> Draining`
+/// - `Draining -> Stopped`
+///
+/// 자기 전이, `Starting -> Stopped`, `Ready -> Stopped`, 모든 역방향 전이는 거부한다.
+pub fn can_transition_drain(from: LifecyclePhase, to: LifecyclePhase) -> bool {
+    match (from, to) {
+        (.Starting, .Ready) => true
+        (.Starting, .Draining) => true
+        (.Ready, .Draining) => true
+        (.Draining, .Stopped) => true
+        _ => false
+    }
+}
+
+/// `Atomic<u8>` 기반의 무락·단조 서버 드레인 상태 핸들.
+///
+/// 부작용 및 수명 제약:
+/// - 내부 `std.sync.Shared<std.sync.Atomic<u8>>`는 선형(linear) 자원이므로
+///   복제 시 [[DrainState.share]]를 호출하고, 모든 소유 핸들은 [[DrainState.release]]로 해제해야 한다.
+/// - 태스크 간 공유 시 `fork { ... }` 내부에서 `share()`를 호출해 참조 카운트를 증가시킨다.
+pub linear struct DrainState {
+    priv state: std.sync.Shared<std.sync.Atomic<u8>>
+}
+
+/// 초기 상태가 `Starting(0)`인 새 `DrainState`를 생성한다.
+pub fn DrainState.new() -> DrainState {
+    DrainState {
+        state: std.sync.Shared.new_atomic(drain_phase_code(.Starting))
+    }
+}
+
+/// 동일 원자 셀을 가리키는 추가 `DrainState` 핸들을 반환한다.
+pub fn DrainState.share(d: DrainState) -> DrainState {
+    DrainState {
+        state: std.sync.Shared.share(d.state)
+    }
+}
+
+/// `DrainState` 핸들을 소비하고 원자 참조 카운트를 감소시킨다.
+pub fn DrainState.release(move d: DrainState) {
+    let DrainState { state } = move d
+    std.sync.Shared.release_atomic(move state)
+}
+
+/// 현재 생명주기 단계를 `Acquire` 순서로 읽는다.
+///
+/// 예상 밖 상태 코드는 fail-closed 원칙에 따라 `Stopped`로 취급한다.
+pub fn DrainState.phase(d: DrainState) -> LifecyclePhase {
+    let code: u8 = std.sync.Shared.with(d.state) { atom =>
+        std.sync.Atomic.load(atom, std.sync.Ordering.Acquire)
+    }
+    match drain_phase_from_code(code) {
+        .Some(p) => p
+        .None => .Stopped
+    }
+}
+
+/// 현재 단계가 `Ready`인지 확인한다.
+pub fn DrainState.is_ready(d: DrainState) -> bool {
+    d.phase() is .Ready
+}
+
+/// 현재 단계가 `Draining`인지 확인한다.
+pub fn DrainState.is_draining(d: DrainState) -> bool {
+    d.phase() is .Draining
+}
+
+/// 서버 프로세스가 종료 전(`Starting`, `Ready`, `Draining`) 상태인지 확인한다.
+pub fn DrainState.is_live(d: DrainState) -> bool {
+    !(d.phase() is .Stopped)
+}
+
+/// `target`으로의 단조 전이를 `AcqRel`/`Acquire` CAS 루프로 원자적으로 시도한다.
+///
+/// 허용되지 않은 전이이거나 손상된 상태 코드를 관측하면 상태를 변경하지 않고 `false`를 반환한다.
+pub fn DrainState.transition(d: DrainState, target: LifecyclePhase) -> bool {
+    let desired: u8 = drain_phase_code(target)
+    std.sync.Shared.with(d.state) { atom =>
+        let init_cur: u8 = std.sync.Atomic.load(atom, std.sync.Ordering.Acquire)
+        loop (cur: u8 = init_cur) {
+            let current = match drain_phase_from_code(cur) {
+                .Some(p) => p
+                // 예상 밖 상태 코드는 Stopped 취급(fail-closed)해 추가 전이를 막는다.
+                .None => return false
+            }
+            if !can_transition_drain(current, target) {
+                return false
+            }
+            let (observed, ok) = std.sync.Atomic.compare_exchange(
+                atom,
+                cur,
+                desired,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Acquire
+            )
+            if ok {
+                return true
+            }
+            continue(observed)
+        }
+    }
+}
+
+/// 상태를 `Ready`로 원자 전이한다.
+pub fn DrainState.mark_ready(d: DrainState) -> bool {
+    d.transition(.Ready)
+}
+
+/// 상태를 `Draining`으로 원자 전이한다.
+pub fn DrainState.mark_draining(d: DrainState) -> bool {
+    d.transition(.Draining)
+}
+
+/// 상태를 `Stopped`로 원자 전이한다.
+pub fn DrainState.mark_stopped(d: DrainState) -> bool {
+    d.transition(.Stopped)
+}
+
+/// `/healthz` 엔드포인트에 예약된 라우트 식별자.
+pub const HEALTHZ_ROUTE_ID: u32 = http.NO_ROUTE - 2u32
+
+/// `/readyz` 엔드포인트에 예약된 라우트 식별자.
+pub const READYZ_ROUTE_ID: u32 = http.NO_ROUTE - 1u32
+
+/// 준비성(`/readyz`) 검사에 사용하는 외부 의존성 프로브 서비스.
+///
+/// `shareable`이므로 여러 워커 태스크에서 안전하게 호출할 수 있어야 한다.
+pub shareable service HealthProbe default HealthProbe.AlwaysOk {
+    /// 의존성이 요청을 처리할 준비가 되었는지 검사한다.
+    ///
+    /// 주의: `.Err(reason)`의 `reason`은 내부 로그용이며 `/readyz` 응답 본문에 절대 노출되지 않는다.
+    fn check_ready() -> Result<(), str>
+}
+
+/// 항상 준비 완료(`.Ok(())`)를 반환하는 기본 `HealthProbe` 구현.
+pub layer HealthProbe.AlwaysOk: HealthProbe {
+    fn check_ready() -> Result<(), str> {
+        .Ok(())
+    }
+}
+
+/// 헬스·준비 응답에 `Cache-Control: no-store`와 `application/json`을 부여해 생성한다.
+///
+/// 정적 리터럴 본문(23B 이하 inline SSO)만 전달하므로 힙 할당 없이 직렬화된다.
+priv fn health_json_response(status: u16, move body: str) -> http.Response {
+    http.Response {
+        status
+        content_type: "application/json"
+        headers: ""
+        body: http.Body.Text(body)
+    }
+    .with_header("Cache-Control", "no-store")
+}
+
+/// `/healthz`와 `/readyz`를 `http.App`에 등록하고 가로채는 미들웨어 레이어.
+///
+/// 동작 및 보안 제약:
+/// - `req.match_status == 200u16`이고 메서드가 `GET` 또는 `HEAD`이며
+///   라우트 패턴이 `"/healthz"` 또는 `"/readyz"`일 때만 가로챈다.
+/// - `/healthz`: `Starting`/`Ready`/`Draining`이면 `200`, `Stopped`이면 `503`을 반환한다.
+/// - `/readyz`: `Ready`일 때만 `HealthProbe.check_ready()`를 호출하고,
+///   실패 시 프로브 오류 문자열을 숨긴 채 고정 본문 `{"status":"not_ready"}`를 반환한다.
+/// - 모든 헬스·준비 응답에는 프록시 캐시 오작동 방지를 위해 `Cache-Control: no-store`를 부여한다.
+pub layer HealthRoutes(drain: DrainState): http.App needs { http.App, HealthProbe } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add(
+            http.Method.Get,
+            "/healthz",
+            HEALTHZ_ROUTE_ID,
+            http.RoutePolicy { route_kind: http.RouteKind.Reply }
+        )?
+        b.add(
+            http.Method.Get,
+            "/readyz",
+            READYZ_ROUTE_ID,
+            http.RoutePolicy { route_kind: http.RouteKind.Reply }
+        )?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let method = req.method()
+        if req.match_status == 200u16 && (method is .Get || method is .Head) {
+            let pat: view str = match req.route_pattern() {
+                .Some(p) => p
+                .None => return http.App.handle(mut req)
+            }
+            if pat == "/healthz" {
+                return if drain.is_live() {
+                    health_json_response(200u16, "{\"status\":\"ok\"}")
+                } else {
+                    health_json_response(503u16, "{\"status\":\"stopped\"}")
+                }
+            }
+            if pat == "/readyz" {
+                if !(drain.phase() is .Ready) {
+                    return health_json_response(503u16, "{\"status\":\"not_ready\"}")
+                }
+                return match HealthProbe.check_ready() {
+                    .Ok(_) => health_json_response(200u16, "{\"status\":\"ready\"}")
+                    // 프로브 실패 사유(접속 문자열·비밀값 등)가 외부에 유출되지 않도록 고정 본문을 반환한다.
+                    .Err(_) => health_json_response(503u16, "{\"status\":\"not_ready\"}")
+                }
+            }
+        }
+        http.App.handle(mut req)
+    }
+}
+
+/// 마운트된 `http.ApiTable`이 점유한 라우트 ID 구간과 경로 파라미터 오프셋.
+@derive(Copy, Eq, Show)
+pub struct MountRange {
+    /// 할당 시작 라우트 ID(포함).
+    pub base_id: u32
+    /// 할당 종료 라우트 ID(미포함).
+    pub next_id: u32
+    /// 마운트 접두사가 소비한 경로 파라미터 슬롯 수.
+    pub param_offset: u8
+}
+
+/// 전역 라우트 `id`가 `r`의 `[base_id, next_id)` 범위에 속하는지 확인한다.
+pub fn MountRange.contains(r: MountRange, id: u32) -> bool {
+    id >= r.base_id && id < r.next_id
+}
+
+/// 전역 라우트 `id`가 `r`에 속하면 `id - base_id` 로컬 ID를 반환한다.
+pub fn MountRange.local_id(r: MountRange, id: u32) -> Option<u32> {
+    if MountRange.contains(r, id) {
+        .Some(id - r.base_id)
+    } else {
+        .None
+    }
+}
+
+/// 정적 모듈 합성 및 OpenAPI 계약 병합에 사용하는 모듈 메타데이터.
+pub struct ModuleSpec {
+    /// 모듈 식별 이름.
+    pub name: str
+    /// 모듈 마운트 접두사(예: `"/v1/users"`).
+    pub prefix: str
+    /// 모듈이 평탄화해 수집한 엔드포인트 계약 목록.
+    pub endpoints: Vec<http.EndpointContract> = []
+}
+
+/// `http.ApiTable` 구현체를 `prefix`와 `base_id` 아래 정적으로 마운트한다.
+///
+/// 제약 및 부작용:
+/// - `base_id == http.NO_ROUTE`이면 즉시 `http.RouteConflict.InvalidPattern`으로 실패한다.
+///   (`HEALTHZ_ROUTE_ID`/`READYZ_ROUTE_ID` 등 예약 ID와의 충돌은 `RouterBuilder.compile`이 `DuplicateRouteId`로 차단한다.)
+/// - `push_prefix` 성공 이후 어느 단계에서 실패하더라도 `defer`로 `pop_prefix()`를 수행해
+///   호출자 `RouterBuilder`의 접두사 스택 오염을 방지한다.
+pub fn mount_table<R: http.ApiTable>(
+    mut b: http.RouterBuilder,
+    prefix: str,
+    base_id: u32
+) -> (R, MountRange) fails { http.RouteConflict } {
+    if base_id == http.NO_ROUTE {
+        fail http.RouteConflict.InvalidPattern {
+            index: b.len()
+            path: prefix.clone()
+            reason: "reserved base_id"
+        }
+    }
+    b.push_prefix(prefix)?
+    defer { let _ = b.pop_prefix() }
+    let param_offset: u8 = b.current_param_count()?
+    let (table, next_id): (R, u32) = R.register(mut b, base_id)?
+    let range = MountRange { base_id, next_id, param_offset }
+    (move table, range)
+}
+
+/// `http.ApiTable`의 평탄화된 엔드포인트 계약을 `prefix` 아래 `out`에 추가한다.
+pub fn collect_table_contracts<R: http.ApiTable>(prefix: str, mut out: Vec<http.EndpointContract>) {
+    R.push_endpoints(prefix, mut out)
+}
+
+/// 여러 `ModuleSpec`을 모듈별 `http.ApiContract` 목록으로 병합한다.
+pub fn merge_module_contracts(modules: [ModuleSpec]) -> Vec<http.ApiContract> {
+    let out: Vec<http.ApiContract> = Vec.with_capacity(modules.len())
+    for m in modules {
+        out.push(http.ApiContract {
+            name: m.name.clone()
+            prefix: m.prefix.clone()
+            endpoints: m.endpoints.clone()
+        })
+    }
+    out
+}
+
+/// 여러 `ModuleSpec`의 엔드포인트 계약을 단일 평탄화 목록으로 병합한다.
+pub fn merge_module_endpoints(modules: [ModuleSpec]) -> Vec<http.EndpointContract> {
+    let total: u64 = 0u64
+    for m in modules {
+        total += m.endpoints.len()
+    }
+    let out: Vec<http.EndpointContract> = Vec.with_capacity(total)
+    for m in modules {
+        for ep in m.endpoints {
+            out.push(ep.clone())
+        }
+    }
+    out
+}
