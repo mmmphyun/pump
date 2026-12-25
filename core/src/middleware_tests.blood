@@ -1204,5 +1204,39 @@ test "Single-pass check_body_limit accepts OWS Content-Length and rejects bad/ov
         }
         let over_cap_res = http.App.handle(mut over_cap)
         assert over_cap_res.status == 413u16
+
+        let bad_cases = [
+            "Content-Length: \r\n",
+            "Content-Length:  \t \r\n",
+            "Content-Length: +5\r\n",
+            "Content-Length: -5\r\n",
+            "Content-Length: 5, 5\r\n",
+            "Content-Length: 5",
+        ]
+        for raw_hdr in bad_cases {
+            let bad_req = build_raw_request(http.Method.Post, "/echo", raw_hdr, "", 0u64, false)
+            assert match move http.HeadGate.check_head(bad_req) {
+                http.HeadVerdict.Reply(res) => res.status == 400u16 && res.content_type == http.PROBLEM_MEDIA_TYPE
+                _ => false
+            }
+            let r = http.App.handle(mut bad_req)
+            assert r.status == 400u16
+        }
+
+        // 헤더 파싱값(5)과 req.head.content_length(3) 불일치 시 프레이밍 위변조로 400 거부
+        let mismatch = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content-Length: 5\r\n",
+            "12345",
+            3u64,
+            false
+        )
+        assert match move http.HeadGate.check_head(mismatch) {
+            http.HeadVerdict.Reply(res) => res.status == 400u16 && res.content_type == http.PROBLEM_MEDIA_TYPE
+            _ => false
+        }
+        let mismatch_res = http.App.handle(mut mismatch)
+        assert mismatch_res.status == 400u16
     }
 }

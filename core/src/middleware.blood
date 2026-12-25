@@ -249,16 +249,13 @@ priv fn next_raw_header_line(raw: [u8], at: u64, end: u64) -> RawHeaderStep {
         return RawHeaderStep.Done
     }
     let lf: u64 = std.bytes.find_byte(raw, cur, end, 10u8)
-    // RFC 9112 §2.2/§5: LF가 있으면 반드시 직전 바이트가 CR이어야 하며 단독 LF를 거부한다.
-    let line_end: u64 = if lf < end {
-        if lf == cur || raw[lf - 1u64] != 13u8 {
-            return RawHeaderStep.Malformed
-        }
-        lf - 1u64
-    } else {
-        lf
+    // RFC 9112 §2.2/§5 및 `pkg/http` 헤더 스팬 계약상 모든 헤더 줄은 CRLF로 끝나야 하므로
+    // 미종단 마지막 줄(`lf >= end`)과 단독 LF(`raw[lf - 1] != CR`)를 모두 거부한다.
+    if lf >= end || lf == cur || raw[lf - 1u64] != 13u8 {
+        return RawHeaderStep.Malformed
     }
-    let next_at: u64 = if lf < end { lf + 1u64 } else { end }
+    let line_end: u64 = lf - 1u64
+    let next_at: u64 = lf + 1u64
     // 빈 CRLF 줄은 헤더 섹션의 최종 종단 줄일 때만 허용하고 내부 빈 줄은 스머글링으로 거부한다.
     if line_end == cur {
         return if next_at == end { RawHeaderStep.Done } else { RawHeaderStep.Malformed }
@@ -310,17 +307,20 @@ priv fn check_body_limit(req: http.Request, max_bytes: u64) -> Option<http.Respo
             .Line(line) => {
                 if std.bytes.eq_ignore_ascii_case(raw, line.name_start, line.name_end, "content-length") {
                     cl_count += 1u64
+                    if cl_count > 1u64 || has_te || req.head.chunked {
+                        return .Some(http.Response.status_problem(400u16))
+                    }
                     cl_val_start = line.val_start
                     cl_val_end = line.val_end
                 } else if std.bytes.eq_ignore_ascii_case(raw, line.name_start, line.name_end, "transfer-encoding") {
                     has_te = true
+                    if cl_count >= 1u64 {
+                        return .Some(http.Response.status_problem(400u16))
+                    }
                 }
                 continue(line.next_at)
             }
         }
-    }
-    if cl_count > 1u64 || (cl_count >= 1u64 && (has_te || req.head.chunked)) {
-        return .Some(http.Response.status_problem(400u16))
     }
     if cl_count == 1u64 {
         let vs: u64 = cl_val_start
@@ -331,6 +331,9 @@ priv fn check_body_limit(req: http.Request, max_bytes: u64) -> Option<http.Respo
         while ve > vs && (raw[ve - 1u64] == ' ' || raw[ve - 1u64] == '\t') {
             ve -= 1u64
         }
+        if vs == ve {
+            return .Some(http.Response.status_problem(400u16))
+        }
         let parsed = try {
             http.content_length(raw, vs, ve)?
         } catch {
@@ -339,6 +342,9 @@ priv fn check_body_limit(req: http.Request, max_bytes: u64) -> Option<http.Respo
         }
         if parsed > max_bytes {
             return .Some(http.Response.status_problem(413u16))
+        }
+        if parsed != req.head.content_length {
+            return .Some(http.Response.status_problem(400u16))
         }
     }
     if req.head.content_length > max_bytes {
