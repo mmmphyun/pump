@@ -1,0 +1,61 @@
+/// `runner.blood`의 `run_drain_lifecycle` 단조 전이 및 실패 정리 테스트.
+namespace pump.ops
+
+/// 실패 경로 수명주기 정리 검증용 테스트 에러.
+@derive(Copy)
+priv struct RunnerBoom {}
+
+test "run_drain_lifecycle transitions Starting -> Ready -> Stopped on normal return" {
+    let drain = pump.DrainState.new()
+    defer drain.release()
+    assert drain.phase() is .Starting
+
+    let saw_ready: bool = false
+    run_drain_lifecycle(drain) {
+        saw_ready = drain.phase() is .Ready
+    }
+
+    assert saw_ready
+    assert drain.phase() is .Stopped
+    assert !drain.is_ready()
+    assert !drain.is_live()
+}
+
+test "run_drain_lifecycle transitions Starting -> Ready -> Stopped when callback fails" {
+    let drain = pump.DrainState.new()
+    defer drain.release()
+    assert drain.phase() is .Starting
+
+    let saw_ready: bool = false
+    let failed: bool = try {
+        run_drain_lifecycle(drain) {
+            saw_ready = drain.phase() is .Ready
+            fail RunnerBoom {}
+        }?
+        false
+    } catch {
+        RunnerBoom {} => true
+    }
+
+    assert saw_ready
+    assert failed
+    assert drain.phase() is .Stopped
+    assert !drain.is_ready()
+    assert !drain.is_live()
+}
+
+test "run_drain_lifecycle cannot regress out of Stopped on subsequent run" {
+    let drain = pump.DrainState.new()
+    defer drain.release()
+
+    run_drain_lifecycle(drain) {}
+    assert drain.phase() is .Stopped
+
+    let saw_ready_second: bool = false
+    run_drain_lifecycle(drain) {
+        saw_ready_second = drain.phase() is .Ready
+    }
+
+    assert !saw_ready_second
+    assert drain.phase() is .Stopped
+}
