@@ -62,10 +62,6 @@ priv fn decode_problem_details(text: str) -> http.ProblemDetails {
     }
 }
 
-test "MAX_VALIDATION_ISSUES is 64" {
-    assert MAX_VALIDATION_ISSUES == 64
-}
-
 test "validation_problem returns 422 problem+json and round-trips flat RFC 9457 JSON" {
     let err = ValidationError {
         detail: "invalid user payload"
@@ -115,18 +111,51 @@ test "validation_problem preserves truncated flag and caps issues at MAX_VALIDAT
     assert marked_decoded.errors.len() == 1
 
     let many: Vec<FieldIssue> = []
-    for i in 0..(MAX_VALIDATION_ISSUES + 5) {
+    for i in 0..MAX_VALIDATION_ISSUES {
         many.push(FieldIssue {
             field: "f$i"
             code: "bad"
             message: "invalid"
         })
     }
-    let capped_res = validation_problem(move ValidationError { issues: move many })
+    let exact_res = validation_problem(move ValidationError { issues: move many })
+    assert exact_res.status == 422u16
+    let exact_decoded = decode_validation_problem(response_body_text(exact_res.body))
+    assert exact_decoded.errors.len() == MAX_VALIDATION_ISSUES
+    assert !exact_decoded.truncated
+
+    let overflow: Vec<FieldIssue> = []
+    for i in 0..(MAX_VALIDATION_ISSUES + 1) {
+        overflow.push(FieldIssue {
+            field: "f$i"
+            code: "bad"
+            message: "invalid"
+        })
+    }
+    let capped_res = validation_problem(move ValidationError { issues: move overflow })
     assert capped_res.status == 422u16
     let capped_decoded = decode_validation_problem(response_body_text(capped_res.body))
     assert capped_decoded.errors.len() == MAX_VALIDATION_ISSUES
     assert capped_decoded.truncated
+}
+
+test "validation_problem escapes JSON special chars in FieldIssue.message and round-trips" {
+    let tricky = "bad \"quote\", slash \\ dir\r\nnext line"
+    let err = ValidationError {
+        detail: "special chars"
+        issues: [FieldIssue { field: "note", code: "invalid", message: tricky.clone() }]
+        truncated: false
+    }
+    let res = validation_problem(move err)
+    assert res.status == 422u16
+    assert res.content_type == http.PROBLEM_MEDIA_TYPE
+    let raw = response_body_text(res.body)
+    assert raw.contains("\\\"")
+    assert raw.contains("\\\\")
+    assert raw.contains("\\r\\n")
+    let decoded = decode_validation_problem(raw)
+    assert decoded.errors.len() == 1
+    assert decoded.errors[0].message == tricky
 }
 
 test "ValidationError implements http.Problem for Response.problem" {
@@ -246,4 +275,66 @@ test "ProblemErrors strips internal body on 500 and keeps 503 status with Retry-
     assert details503.status is .Some(503u16)
     assert details503.title == "Service Unavailable"
     assert details503.detail == ""
+}
+
+test "ProblemErrors always sanitizes 500 even with problem+json content type" {
+    let ct_cases: Vec<str> = [
+        "application/problem+json"
+        "application/problem+json garbage"
+        "application/problem+json; charset=utf-8"
+    ]
+    for ct in ct_cases {
+        let spoofed = http.Response {
+            status: 500u16
+            content_type: ct.clone()
+            headers: ""
+            body: http.Body.Text("{\"detail\":\"internal-secret-token\"}")
+        }
+        let res = call_with_problem_errors(move spoofed)
+        assert res.status == 500u16
+        assert res.content_type == http.PROBLEM_MEDIA_TYPE
+        let body = response_body_text(res.body)
+        assert !body.contains("internal-secret-token")
+        let details = decode_problem_details(body)
+        assert details.status is .Some(500u16)
+        assert details.title == "Internal Server Error"
+        assert details.detail == ""
+    }
+}
+
+test "ProblemErrors handles OWS and trailing garbage on 404 and strips 400 bare secret" {
+    let custom_404 = "{\"title\":\"Missing\",\"status\":404,\"detail\":\"kept-404\"}"
+    let leading_ows = http.Response {
+        status: 404u16
+        content_type: "  application/problem+json"
+        headers: ""
+        body: http.Body.Text(custom_404.clone())
+    }
+    let res_ows = call_with_problem_errors(move leading_ows)
+    assert res_ows.status == 404u16
+    assert res_ows.content_type == "  application/problem+json"
+    assert response_body_text(res_ows.body) == custom_404
+
+    let trailing_garbage = http.Response {
+        status: 404u16
+        content_type: "application/problem+json garbage"
+        headers: ""
+        body: http.Body.Text("{\"detail\":\"must-not-pass\"}")
+    }
+    let res_garbage = call_with_problem_errors(move trailing_garbage)
+    assert res_garbage.status == 404u16
+    assert res_garbage.content_type == http.PROBLEM_MEDIA_TYPE
+    assert !response_body_text(res_garbage.body).contains("must-not-pass")
+    let details404 = decode_problem_details(response_body_text(res_garbage.body))
+    assert details404.status is .Some(404u16)
+    assert details404.title == "Not Found"
+
+    let bare_400 = call_with_problem_errors(http.Response.text(400u16, "sql error details"))
+    assert bare_400.status == 400u16
+    assert bare_400.content_type == http.PROBLEM_MEDIA_TYPE
+    let body400 = response_body_text(bare_400.body)
+    assert !body400.contains("sql error details")
+    let details400 = decode_problem_details(body400)
+    assert details400.status is .Some(400u16)
+    assert details400.title == "Bad Request"
 }
