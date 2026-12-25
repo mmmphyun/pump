@@ -2,7 +2,8 @@
 ///
 /// 파이프라인 순서(요청 진입 -> 핸들러, `provide` 블록에서는 오른쪽 -> 왼쪽으로 실행):
 /// `RequestId` -> `AccessLog` -> `Metrics` -> `SecurityHeaders` -> `Cors` -> `ProblemErrors`
-/// -> `BodyLimit` -> `HealthRoutes` -> `AuthGuard` -> `RateLimit` -> `OpenApiRoute` -> `ModularApp`.
+/// -> `BodyLimit` -> `HealthRoutes` -> `AuthGuard` -> `RateLimit` -> `Idempotency`
+/// -> `OpenApiRoute` -> `ModularApp`.
 ///
 /// `HealthRoutes`만 `AuthGuard` 바깥에 두어 `/healthz`·`/readyz` 프로브를 공개하고,
 /// `/openapi.json`을 포함한 나머지 모든 요청은 `AuthGuard`에서 `401 -> 404/405 -> 403` 우선순위로 차단한다.
@@ -314,20 +315,31 @@ priv layer ModularApp: http.App needs { pump.RequestCtx } {
 /// 환경 변수에서 정적 인증 토큰 목록을 구성한다.
 ///
 /// 보안 제약:
-/// - `PUMP_USER_TOKEN`과 `PUMP_ADMIN_TOKEN` 중 하나라도 없거나 공백뿐이면 fail-closed로 `.None`을 반환한다.
-/// - `PUMP_ALLOW_DEMO_TOKENS=1`이 명시된 경우에만 로컬 예제 전용 기본 토큰으로 폴백한다.
+/// - 데모 모드는 두 환경 변수가 모두 미설정이고 `PUMP_ALLOW_DEMO_TOKENS=1`일 때만 허용한다.
+/// - 한쪽 환경 변수만 설정되면 데모 폴백과 혼합하지 않고 fail-closed로 `.None`을 반환한다.
+/// - 환경 변수 모드에서는 두 값이 모두 비공백이어야 하며 동일 값 충돌(`user == admin`)도 거부한다.
 priv fn build_runtime_tokens() -> Option<Vec<pump.StaticTokenEntry>> needs { std.sys.Env } {
     let allow_demo: bool = match std.sys.Env.var("PUMP_ALLOW_DEMO_TOKENS") {
         .Some(v) => v == "1"
         .None => false
     }
-    let user_tok: str = match std.sys.Env.var("PUMP_USER_TOKEN") {
-        .Some(v) if !v.trim().is_empty() => v
-        _ => if allow_demo { "demo-user-token" } else { return .None }
-    }
-    let admin_tok: str = match std.sys.Env.var("PUMP_ADMIN_TOKEN") {
-        .Some(v) if !v.trim().is_empty() => v
-        _ => if allow_demo { "demo-admin-token" } else { return .None }
+    let raw_user = std.sys.Env.var("PUMP_USER_TOKEN")
+    let raw_admin = std.sys.Env.var("PUMP_ADMIN_TOKEN")
+    let (user_tok, admin_tok): (str, str) = match (raw_user, raw_admin) {
+        (.None, .None) => {
+            if allow_demo {
+                ("demo-user-token", "demo-admin-token")
+            } else {
+                return .None
+            }
+        }
+        (.Some(u), .Some(a)) => {
+            if u.trim().is_empty() || a.trim().is_empty() || u == a {
+                return .None
+            }
+            (u, a)
+        }
+        _ => return .None
     }
     .Some([
         pump.StaticTokenEntry {
@@ -364,7 +376,7 @@ pub fn main() -> u8 needs {
     ratelimit.Error,
 } {
     let .Some(tokens) = build_runtime_tokens() else {
-        std.sys.Stdio.eprintln("error: PUMP_USER_TOKEN and PUMP_ADMIN_TOKEN must be set and non-empty (set PUMP_ALLOW_DEMO_TOKENS=1 only for local demo)")
+        std.sys.Stdio.eprintln("error: PUMP_USER_TOKEN and PUMP_ADMIN_TOKEN must be set, non-empty, and distinct (set PUMP_ALLOW_DEMO_TOKENS=1 with neither token set only for local demo)")
         return 1u8
     }
 
@@ -391,26 +403,40 @@ pub fn main() -> u8 needs {
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _ = try signals.close() }
 
-    provide {
-        std.Log.Null,
-        log.Stderr(log.Stderr.Config {}),
-        pump.RequestCtx.Slot,
-        pump.Authenticator.StaticTokens(move tokens),
-        pump.HealthProbe.AlwaysOk,
-        ModularApp,
-        pump.OpenApiRoute(spec, "/openapi.json"),
-        pump.RateLimit(rl_cfg),
-        pump.AuthGuard(auth_policy),
-        pump.HealthRoutes(drain_routes),
-        pump.BodyLimit(pump.BodyLimitConfig {}),
-        pump.ProblemErrors,
-        pump.Cors(http.CorsConfig {}),
-        pump.SecurityHeaders(pump.SecurityHeadersConfig {}),
-        pump.ops.Metrics(metrics_layer),
-        pump.ops.AccessLog,
-        pump.RequestId(pump.RequestIdConfig {}),
-    } {
-        pump.ops.serve_with_drain(drain, listener, signals, http.ServeOptions {})?
+    try {
+        provide {
+            std.Log.Null,
+            log.Stderr(log.Stderr.Config {}),
+            pump.RequestCtx.Slot,
+            pump.Authenticator.StaticTokens(move tokens),
+            pump.HealthProbe.AlwaysOk,
+            ModularApp,
+            pump.OpenApiRoute(spec, "/openapi.json"),
+            pump.Idempotency(pump.IdempotencyConfig {}),
+            pump.RateLimit(rl_cfg),
+            pump.AuthGuard(auth_policy),
+            pump.HealthRoutes(drain_routes),
+            pump.BodyLimit(pump.BodyLimitConfig {}),
+            pump.ProblemErrors,
+            pump.Cors(http.CorsConfig {}),
+            pump.SecurityHeaders(pump.SecurityHeadersConfig {}),
+            pump.ops.Metrics(metrics_layer),
+            pump.ops.AccessLog,
+            pump.RequestId(pump.RequestIdConfig {}),
+        } {
+            pump.ops.serve_with_drain(drain, listener, signals, http.ServeOptions {})?
+        }
+        0u8
+    } catch {
+        pump.IdempotencyConfigError.InvalidHeaderName
+        | pump.IdempotencyConfigError.ZeroMaxKeyLen
+        | pump.IdempotencyConfigError.ZeroTtl
+        | pump.IdempotencyConfigError.ZeroMaxEntries
+        | pump.IdempotencyConfigError.ZeroMaxPerPrincipal
+        | pump.IdempotencyConfigError.ZeroMaxTotalBytes => {
+            std.sys.Stdio.eprintln("error: invalid idempotency configuration")
+            1u8
+        }
+        _ => ?
     }
-    0u8
 }

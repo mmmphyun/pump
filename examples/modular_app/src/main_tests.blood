@@ -1,4 +1,4 @@
-/// `modular_app` 종단 간 통합 테스트: 정적 모듈 합성, 헬스·드레인, OpenAPI, RBAC,
+/// `modular_app` 종단 간 통합 테스트: 정적 모듈 합성, 헬스·드레인, OpenAPI, RBAC, 멱등성,
 /// 미인증 무소모 레이트리밋, 구조화 접근 로그 비밀 미노출, 고정 카디널리티 메트릭을 검증한다.
 namespace modular
 
@@ -96,6 +96,7 @@ test "modular pipeline covers health, drain, openapi, 401/403/404, 201/422/429, 
         pump.HealthProbe.AlwaysOk,
         ModularApp,
         pump.OpenApiRoute(spec, "/openapi.json"),
+        pump.Idempotency(pump.IdempotencyConfig {}),
         pump.RateLimit(rl_cfg),
         pump.AuthGuard(auth_policy),
         pump.HealthRoutes(drain_routes),
@@ -277,6 +278,7 @@ test "tasks list and get enforce BOLA ownership isolation for non-admin users" {
         pump.HealthProbe.AlwaysOk,
         ModularApp,
         pump.OpenApiRoute(spec, "/openapi.json"),
+        pump.Idempotency(pump.IdempotencyConfig {}),
         pump.RateLimit(rl_cfg),
         pump.AuthGuard(auth_policy),
         pump.HealthRoutes(drain_routes),
@@ -409,6 +411,30 @@ test "build_runtime_tokens fails closed unless env tokens are set or demo opt-in
         assert build_runtime_tokens().is_none()
     }
 
+    let duplicate = try {
+        std.sys.EnvMap.from([("PUMP_USER_TOKEN", "same-tok"), ("PUMP_ADMIN_TOKEN", "same-tok")])?
+    } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    provide { std.sys.Env.Fixed(move duplicate) } {
+        assert build_runtime_tokens().is_none()
+    }
+
+    let demo_mixed = try {
+        std.sys.EnvMap.from([("PUMP_ALLOW_DEMO_TOKENS", "1"), ("PUMP_USER_TOKEN", "u-tok")])?
+    } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    provide { std.sys.Env.Fixed(move demo_mixed) } {
+        assert build_runtime_tokens().is_none()
+    }
+
     let demo_on = try {
         std.sys.EnvMap.from([("PUMP_ALLOW_DEMO_TOKENS", "1")])?
     } catch {
@@ -443,5 +469,122 @@ test "build_runtime_tokens fails closed unless env tokens are set or demo opt-in
         assert entries.len() == 2u64
         assert entries[0].token == "real-user-tok"
         assert entries[1].token == "real-admin-tok"
+    }
+}
+
+test "idempotency replays identical POST, rejects payload mismatch with 422, and isolates users" {
+    let drain = pump.DrainState.new()
+    defer drain.release()
+    let drain_routes = drain.share()
+    defer drain_routes.release()
+
+    let spec = build_spec()
+    let auth_policy = build_auth_policy()
+    let rl_cfg = pump.RateLimitConfig {
+        key: pump.RateLimitKey.PrincipalSub
+        rate: ratelimit.Rate.per_second(10u64)
+        burst: 16u64
+    }
+
+    provide {
+        std.sys.Clock.Test,
+        std.Log.Null,
+        pump.RequestCtx.Slot,
+        pump.Authenticator.StaticTokens(move test_tokens()),
+        pump.HealthProbe.AlwaysOk,
+        ModularApp,
+        pump.OpenApiRoute(spec, "/openapi.json"),
+        pump.Idempotency(pump.IdempotencyConfig {}),
+        pump.RateLimit(rl_cfg),
+        pump.AuthGuard(auth_policy),
+        pump.HealthRoutes(drain_routes),
+    } {
+        std.sys.Clock.Test.set_step(std.time.nanos(0u64))
+        let client = try {
+            pump.TestClient.new()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+
+        // alice 최초 POST는 201을 반환하고 Idempotent-Replayed 헤더 없이 작업 ID 1을 생성한다.
+        let r_alice_1 = client.send(
+            pump.TestRequest.post_json("/v1/tasks", NewTask { title: "idem task" })
+                .with_bearer("test-admin-secret-tok")
+                .with_header("Idempotency-Key", "task-key-1")
+        )
+        assert r_alice_1.status() == 201u16
+        assert r_alice_1.header(pump.IDEMPOTENCY_REPLAYED_HEADER).is_none()
+        let alice_task_1 = try {
+            r_alice_1.json<TaskItem>()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert alice_task_1 == TaskItem { id: 1u64, owner: "alice", title: "idem task" }
+
+        // 동일 키·동일 본문 재전송은 중복 생성 없이 Idempotent-Replayed: true와 작업 ID 1을 반환한다.
+        let r_alice_replay = client.send(
+            pump.TestRequest.post_json("/v1/tasks", NewTask { title: "idem task" })
+                .with_bearer("test-admin-secret-tok")
+                .with_header("Idempotency-Key", "task-key-1")
+        )
+        assert r_alice_replay.status() == 201u16
+        assert r_alice_replay.header(pump.IDEMPOTENCY_REPLAYED_HEADER) == .Some("true")
+        let alice_task_replay = try {
+            r_alice_replay.json<TaskItem>()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert alice_task_replay == TaskItem { id: 1u64, owner: "alice", title: "idem task" }
+
+        // 동일 키에 다른 본문을 보내면 422 RFC 9457 ProblemDetails로 거부한다.
+        let r_alice_mismatch = client.send(
+            pump.TestRequest.post_json("/v1/tasks", NewTask { title: "different title" })
+                .with_bearer("test-admin-secret-tok")
+                .with_header("Idempotency-Key", "task-key-1")
+        )
+        assert r_alice_mismatch.status() == 422u16
+        assert r_alice_mismatch.header("content-type") == .Some(http.PROBLEM_MEDIA_TYPE)
+
+        // 다른 사용자 bob은 동일한 키를 써도 독립적으로 작업 ID 2를 생성한다.
+        let r_bob_1 = client.send(
+            pump.TestRequest.post_json("/v1/tasks", NewTask { title: "idem task" })
+                .with_bearer("test-user-secret-tok")
+                .with_header("Idempotency-Key", "task-key-1")
+        )
+        assert r_bob_1.status() == 201u16
+        assert r_bob_1.header(pump.IDEMPOTENCY_REPLAYED_HEADER).is_none()
+        let bob_task_1 = try {
+            r_bob_1.json<TaskItem>()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert bob_task_1 == TaskItem { id: 2u64, owner: "bob", title: "idem task" }
+
+        let r_all = client.send(
+            pump.TestRequest.get("/v1/tasks")
+                .with_bearer("test-admin-secret-tok")
+        )
+        assert r_all.status() == 200u16
+        let all_items: Vec<TaskItem> = try {
+            r_all.json<Vec<TaskItem>>()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert all_items.len() == 2u64
     }
 }

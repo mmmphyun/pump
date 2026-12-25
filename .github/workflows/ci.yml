@@ -76,7 +76,7 @@ jobs:
 
       - name: Run tests (release engine, excluding VM-only std.Tape fuzz test)
         # `std.Tape` property test lives in `validate_fuzz_tests.blood` and runs in `blood test`.
-        run: blood test --release core/src/ctx_tests.blood core/src/problem_tests.blood core/src/validate_tests.blood core/src/middleware_tests.blood core/src/auth_tests.blood core/src/ratelimit_tests.blood core/src/module_tests.blood core/src/openapi_tests.blood core/src/testkit_tests.blood ops/ examples/
+        run: blood test --release core/src/ctx_tests.blood core/src/problem_tests.blood core/src/validate_tests.blood core/src/middleware_tests.blood core/src/auth_tests.blood core/src/ratelimit_tests.blood core/src/module_tests.blood core/src/openapi_tests.blood core/src/testkit_tests.blood core/src/idempotency_tests.blood ops/ examples/
 
       - name: Build release examples and benchmark servers
         shell: bash
