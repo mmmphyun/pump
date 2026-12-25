@@ -1,4 +1,4 @@
-"""Smoke and graceful SIGTERM drain verification script for modular_app."""
+"""Startup gate, live endpoint, and idle SIGTERM exit verification script for modular_app."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Dict, Optional, Tuple
 
@@ -72,13 +73,23 @@ def assert_exits_one(binary: str, extra_env: Dict[str, str], label: str) -> None
     print(f"PASS {label}: exit=1")
 
 
-def wait_ready(port: int, proc: subprocess.Popen[bytes], deadline_sec: float = 5.0) -> Tuple[int, http.client.HTTPMessage, bytes]:
+def read_tmp_stderr(err_tmp) -> str:
+    err_tmp.flush()
+    err_tmp.seek(0)
+    return err_tmp.read().decode("utf-8", "replace")
+
+
+def wait_ready(
+    port: int,
+    proc: subprocess.Popen[bytes],
+    err_tmp,
+    deadline_sec: float = 5.0,
+) -> Tuple[int, http.client.HTTPMessage, bytes]:
     deadline = time.monotonic() + deadline_sec
     last_err: Optional[Exception] = None
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            _, stderr = proc.communicate(timeout=2)
-            raise AssertionError(f"server exited early with code {proc.returncode}: {stderr.decode('utf-8', 'replace')}")
+            raise AssertionError(f"server exited early with code {proc.returncode}: {read_tmp_stderr(err_tmp)}")
         try:
             status, headers, body = http_req(port, "GET", "/readyz")
             if status == 200:
@@ -166,7 +177,7 @@ def verify_live_endpoints(port: int) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify modular_app startup gates, endpoints, and SIGTERM drain.")
+    parser = argparse.ArgumentParser(description="Verify modular_app startup gates, endpoints, and idle SIGTERM exit.")
     parser.add_argument("--binary", default="target/modular_app", help="Path to modular_app executable")
     parser.add_argument("--port", type=int, default=0, help="Loopback port (0 selects a free port)")
     args = parser.parse_args()
@@ -175,18 +186,19 @@ def main() -> int:
     if not os.path.isfile(binary):
         raise SystemExit(f"binary not found: {binary}")
 
-    # Test 1-3: fail-closed startup validation
+    # Startup fail-closed validation
     assert_exits_one(binary, {}, "missing tokens")
     assert_exits_one(
         binary,
         {"PUMP_USER_TOKEN": "same-tok", "PUMP_ADMIN_TOKEN": "same-tok"},
         "identical tokens",
     )
-    assert_exits_one(
-        binary,
-        {"PUMP_USER_TOKEN": USER_TOKEN, "PUMP_ADMIN_TOKEN": ADMIN_TOKEN, "PORT": "invalid"},
-        "invalid PORT",
-    )
+    for bad_port in ("invalid", "0", "65536", "+8080"):
+        assert_exits_one(
+            binary,
+            {"PUMP_USER_TOKEN": USER_TOKEN, "PUMP_ADMIN_TOKEN": ADMIN_TOKEN, "PORT": bad_port},
+            f"PORT={bad_port}",
+        )
 
     port = args.port if args.port > 0 else pick_free_port()
     env = base_env()
@@ -194,35 +206,35 @@ def main() -> int:
     env["PUMP_ADMIN_TOKEN"] = ADMIN_TOKEN
     env["PORT"] = str(port)
 
+    # Use temp files instead of OS pipes to avoid 64 KiB buffer deadlocks from AccessLog output.
+    out_tmp = tempfile.TemporaryFile()
+    err_tmp = tempfile.TemporaryFile()
     proc = subprocess.Popen(
         [binary],
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=out_tmp,
+        stderr=err_tmp,
     )
     try:
-        wait_ready(port, proc, deadline_sec=5.0)
+        wait_ready(port, proc, err_tmp, deadline_sec=5.0)
         verify_live_endpoints(port)
 
         if os.name == "nt":
-            print("SKIP SIGTERM graceful drain: POSIX signal test runs on Linux CI")
+            print("SKIP idle SIGTERM graceful exit: POSIX signal test runs on Linux CI")
             proc.terminate()
             proc.wait(timeout=5)
         else:
             proc.send_signal(signal.SIGTERM)
             rc = proc.wait(timeout=5)
             if rc != 0:
-                stderr = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
-                raise AssertionError(f"SIGTERM drain expected exit 0, got {rc} (stderr={stderr!r})")
-            print("PASS SIGTERM graceful drain: exit=0")
+                raise AssertionError(f"idle SIGTERM expected exit 0, got {rc} (stderr={read_tmp_stderr(err_tmp)!r})")
+            print("PASS idle SIGTERM graceful exit: exit=0")
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
-        if proc.stdout:
-            proc.stdout.close()
-        if proc.stderr:
-            proc.stderr.close()
+        out_tmp.close()
+        err_tmp.close()
 
     return 0
 
