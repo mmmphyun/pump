@@ -1,0 +1,16 @@
+/// FastAPI 스타일의 최소 `pump` HTTP API 예제 패키지.
+///
+/// `caps`는 `http` 및 `pump` 코어가 요구하는 최소 권한만 선언하며
+/// `pump.ops`의 `.Env`·`.Stdio` 권한을 끌어오지 않는다.
+Package {
+    name: "example.minimal"
+    src: "src"
+    version: "0.1.0"
+    entry: "minimal.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "pump", source: .Path { path: "../../core" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

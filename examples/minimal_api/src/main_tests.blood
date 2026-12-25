@@ -1,0 +1,148 @@
+/// `minimal_api` 통합 테스트: `pump.TestClient`로 전체 미들웨어 체인과 OpenAPI·RFC 9457 응답을 검증한다.
+namespace minimal
+
+/// `pump.TestResponse` UTF-8 본문 디코딩 단언 헬퍼.
+priv fn expect_text(res: pump.TestResponse) -> str {
+    try {
+        res.body_text()?
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            ""
+        }
+    }
+}
+
+test "GET /notes, POST /notes valid (201), and GET /notes/{id} round-trip" {
+    let spec = build_spec()
+    provide {
+        NotesInMemory,
+        Notes.App,
+        pump.OpenApiRoute(spec, "/openapi.json"),
+        pump.ProblemErrors,
+    } {
+        let client = try {
+            pump.TestClient.new()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+
+        let empty_res = client.send(pump.TestRequest.get("/notes"))
+        assert empty_res.status() == 200u16
+        assert expect_text(empty_res) == "[]"
+
+        let created_res = client.send(
+            pump.TestRequest.post_json("/notes", NewNote {
+                title: "first"
+                body: "hello pump"
+            })
+        )
+        assert created_res.status() == 201u16
+        let created = try {
+            created_res.json<Note>()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert created == Note { id: 1u64, title: "first", body: "hello pump" }
+
+        let get_res = client.send(pump.TestRequest.get("/notes/1"))
+        assert get_res.status() == 200u16
+        let fetched = try {
+            get_res.json<Note>()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert fetched == created
+    }
+}
+
+test "POST /notes invalid payload returns 422 RFC 9457 ValidationProblem" {
+    let spec = build_spec()
+    provide {
+        NotesInMemory,
+        Notes.App,
+        pump.OpenApiRoute(spec, "/openapi.json"),
+        pump.ProblemErrors,
+    } {
+        let client = try {
+            pump.TestClient.new()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let res = client.send(
+            pump.TestRequest.post_json("/notes", NewNote {
+                title: "   "
+                body: "blank title"
+            })
+        )
+        assert res.status() == 422u16
+        assert res.header("content-type") == .Some(http.PROBLEM_MEDIA_TYPE)
+        let prob = try {
+            res.validation_problem()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert prob.details.status == .Some(422u16)
+        assert prob.details.kind == pump.VALIDATION_PROBLEM_TYPE
+        assert !prob.truncated
+        assert prob.errors.len() == 1u64
+        assert prob.errors[0].field == "title"
+        assert prob.errors[0].code == "required"
+    }
+}
+
+test "GET /openapi.json returns OpenAPI 3.1.0 spec and GET /missing returns 404 RFC 9457" {
+    let spec = build_spec()
+    provide {
+        NotesInMemory,
+        Notes.App,
+        pump.OpenApiRoute(spec, "/openapi.json"),
+        pump.ProblemErrors,
+    } {
+        let client = try {
+            pump.TestClient.new()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+
+        let doc_res = client.send(pump.TestRequest.get("/openapi.json"))
+        assert doc_res.status() == 200u16
+        assert doc_res.header("content-type") == .Some("application/json")
+        assert doc_res.header("cache-control") == .Some("no-store")
+        let doc_text = expect_text(doc_res)
+        assert doc_text.contains("\"openapi\":\"3.1.0\"")
+        assert doc_text.contains("\"/notes\"")
+        assert doc_text.contains("\"/notes/{id}\"")
+
+        let miss_res = client.send(pump.TestRequest.get("/missing"))
+        assert miss_res.status() == 404u16
+        assert miss_res.header("content-type") == .Some(http.PROBLEM_MEDIA_TYPE)
+        let miss_prob = try {
+            miss_res.problem()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert miss_prob.status == .Some(404u16)
+    }
+}
