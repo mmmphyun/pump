@@ -144,10 +144,10 @@ priv fn check_valid_request_id_zero_alloc(id: str, max_len: u64) -> bool {
     is_valid_request_id(id, max_len)
 }
 
-/// `scan_framing_headers`가 정상 헤더 경로에서 힙 할당 0회임을 검증하는 비공개 래퍼.
+/// `check_body_limit`이 정상 헤더 경로에서 힙 할당 0회임을 검증하는 비공개 래퍼.
 @budget(max_heap_allocs: 0)
-priv fn scan_framing_headers_zero_alloc(req: http.Request) -> bool {
-    scan_framing_headers(req) is .None
+priv fn check_body_limit_zero_alloc(req: http.Request) -> bool {
+    check_body_limit(req, 1024u64) is .None
 }
 
 /// `is_blank_header_value`가 힙 할당 0회임을 검증하는 비공개 래퍼.
@@ -171,7 +171,7 @@ test "is_valid_request_id performs zero heap allocations on valid input" {
         5u64,
         false
     )
-    assert scan_framing_headers_zero_alloc(clean_req)
+    assert check_body_limit_zero_alloc(clean_req)
 }
 
 test "RequestId echoes valid client header, propagates RequestCtx, and clears after exit" {
@@ -1136,5 +1136,73 @@ test "Full Phase 1 middleware stack enforces ingress/egress order and isolates r
         assert ok_res.header("X-Content-Type-Options") == .Some("nosniff")
         assert HitCounter.count() == 2
         assert RequestCtx.request_id() == ""
+    }
+}
+
+test "Single-pass check_body_limit accepts OWS Content-Length and rejects bad/overflow/excess in BodyLimit and HeadGate" {
+    let body_cfg = BodyLimitConfig { max_bytes: 8 }
+    provide {
+        RequestCtx.Slot
+        HitCounter.Slot
+        EchoReqIdApp
+        BodyLimit(body_cfg)
+        BodyLimitHeadGate(body_cfg)
+    } {
+        let ok_ows = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content-Length: \t 5 \t\r\n",
+            "hello",
+            5u64,
+            false
+        )
+        assert http.HeadGate.check_head(ok_ows) is http.HeadVerdict.Proceed
+        let ok_res = http.App.handle(mut ok_ows)
+        assert ok_res.status == 200u16
+
+        let bad_cl = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content-Length: \t12abc \r\n",
+            "",
+            0u64,
+            false
+        )
+        assert match move http.HeadGate.check_head(bad_cl) {
+            http.HeadVerdict.Reply(res) => res.status == 400u16 && res.content_type == http.PROBLEM_MEDIA_TYPE
+            _ => false
+        }
+        let bad_res = http.App.handle(mut bad_cl)
+        assert bad_res.status == 400u16
+
+        let over_u64 = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content-Length:  99999999999999999999999 \r\n",
+            "",
+            0u64,
+            false
+        )
+        assert match move http.HeadGate.check_head(over_u64) {
+            http.HeadVerdict.Reply(res) => res.status == 413u16 && res.content_type == http.PROBLEM_MEDIA_TYPE
+            _ => false
+        }
+        let over_u64_res = http.App.handle(mut over_u64)
+        assert over_u64_res.status == 413u16
+
+        let over_cap = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content-Length:  9 \r\n",
+            "123456789",
+            9u64,
+            false
+        )
+        assert match move http.HeadGate.check_head(over_cap) {
+            http.HeadVerdict.Reply(res) => res.status == 413u16 && res.content_type == http.PROBLEM_MEDIA_TYPE
+            _ => false
+        }
+        let over_cap_res = http.App.handle(mut over_cap)
+        assert over_cap_res.status == 413u16
     }
 }

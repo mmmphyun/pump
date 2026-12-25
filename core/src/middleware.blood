@@ -284,15 +284,15 @@ priv fn next_raw_header_line(raw: [u8], at: u64, end: u64) -> RawHeaderStep {
     })
 }
 
-/// 원시 `req.head.headers` 구간을 힙 할당 없이 줄 단위로 스캔해 프레이밍 헤더 모호성을 검사한다.
+/// 원시 `req.head.headers` 구간을 힙 할당 없이 단일 패스로 스캔해 프레이밍 모호성과 `Content-Length`를 검사한다.
 ///
 /// - `off`/`len`이 `raw.len()`을 벗어나면 트랩 없이 `400` Problem Details로 거부한다.
 /// - 단독 LF, 줄 내부 단독 CR, 헤더 내부 빈 줄, 콜론 누락·선두 콜론, 비-`tchar` 헤더 이름
 ///   (obs-fold, 공백·탭·제어문자 등)은 RFC 9112 §2.2/§5.1/§5.2 및 RFC 9110 방어 규칙으로
 ///   `400`으로 거부한다.
-/// - `Content-Length`가 2개 이상이거나 `Transfer-Encoding`(또는 `req.head.chunked`)과
-///   동시에 존재하면 RFC 9112 §6.3 요청 스머글링 방어를 위해 `400`으로 거부한다.
-priv fn scan_framing_headers(req: http.Request) -> Option<http.Response> {
+/// - 중복 `Content-Length` 또는 `Content-Length`+`Transfer-Encoding`(또는 `req.head.chunked`) 공존은 `400`으로 거부한다.
+/// - `Content-Length` 파싱 실패(`std.Malformed`)는 `400`, 오버플로(`std.Overflow`) 또는 `max_bytes` 초과는 `413`으로 거부한다.
+priv fn check_body_limit(req: http.Request, max_bytes: u64) -> Option<http.Response> {
     let raw: [u8] = req.rx.view_of()
     let bounds = match raw_header_bounds(raw, req.head.headers) {
         .Some(b) => b
@@ -300,6 +300,8 @@ priv fn scan_framing_headers(req: http.Request) -> Option<http.Response> {
     }
     let (start, end) = bounds
     let cl_count: u64 = 0u64
+    let cl_val_start: u64 = 0u64
+    let cl_val_end: u64 = 0u64
     let has_te: bool = false
     loop (at: u64 = start) {
         match next_raw_header_line(raw, at, end) {
@@ -308,6 +310,8 @@ priv fn scan_framing_headers(req: http.Request) -> Option<http.Response> {
             .Line(line) => {
                 if std.bytes.eq_ignore_ascii_case(raw, line.name_start, line.name_end, "content-length") {
                     cl_count += 1u64
+                    cl_val_start = line.val_start
+                    cl_val_end = line.val_end
                 } else if std.bytes.eq_ignore_ascii_case(raw, line.name_start, line.name_end, "transfer-encoding") {
                     has_te = true
                 }
@@ -318,23 +322,17 @@ priv fn scan_framing_headers(req: http.Request) -> Option<http.Response> {
     if cl_count > 1u64 || (cl_count >= 1u64 && (has_te || req.head.chunked)) {
         return .Some(http.Response.status_problem(400u16))
     }
-    .None
-}
-
-/// 헤더의 원시 `Content-Length`와 파싱된 `req.head.content_length`를 트랩 없이 검사한다.
-///
-/// - 중복 `Content-Length` 또는 `Content-Length`+`Transfer-Encoding` 공존은 `400`으로 거부한다.
-/// - `Content-Length` 파싱 실패(`std.Malformed`)는 `400` Problem Details로 거부한다.
-/// - `u64` 오버플로(`std.Overflow`) 또는 `max_bytes` 초과는 `413` Problem Details로 거부한다.
-priv fn check_body_limit(req: http.Request, max_bytes: u64) -> Option<http.Response> {
-    if scan_framing_headers(req) is .Some(res) {
-        return .Some(res)
-    }
-    if req.header("content-length") is .Some(raw_cl) {
-        let raw_bytes = std.bytes.of_str(raw_cl)
-        let raw_view: [u8] = raw_bytes.view_of()
+    if cl_count == 1u64 {
+        let vs: u64 = cl_val_start
+        while vs < cl_val_end && (raw[vs] == ' ' || raw[vs] == '\t') {
+            vs += 1u64
+        }
+        let ve: u64 = cl_val_end
+        while ve > vs && (raw[ve - 1u64] == ' ' || raw[ve - 1u64] == '\t') {
+            ve -= 1u64
+        }
         let parsed = try {
-            http.content_length(raw_view, 0, raw_view.len())?
+            http.content_length(raw, vs, ve)?
         } catch {
             std.Malformed { .. } => return .Some(http.Response.status_problem(400u16))
             std.Overflow {} => return .Some(http.Response.status_problem(413u16))
