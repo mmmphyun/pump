@@ -236,57 +236,60 @@ priv fn raw_header_bounds(raw: [u8], span: std.bytes.Span) -> Option<(u64, u64)>
     .Some((off, off + span_len))
 }
 
-/// `raw[at..end]` 구간에서 빈 줄을 건너뛰고 다음 HTTP/1.1 헤더 줄을 힙 할당 없이 추출한다.
+/// `raw[at..end]` 구간에서 다음 HTTP/1.1 헤더 줄을 힙 할당 없이 추출한다.
 ///
-/// RFC 9112 §5.1/§5.2 요청 스머글링 방어를 위해 단독 CR, obs-fold(행 선행 공백·탭),
-/// 콜론 누락·선두 콜론, 콜론 직전 공백·탭이 발견되면 `RawHeaderStep.Malformed`를 반환한다.
+/// RFC 9112 §2.2/§5.1/§5.2 및 RFC 9110 `tchar` 규칙에 따라 다음 입력은
+/// `RawHeaderStep.Malformed`로 거부한다:
+/// - 단독 LF(`\n`) 또는 줄 내부 단독 CR(`\r`)
+/// - 헤더 영역 내부의 빈 줄(최종 종단 빈 CRLF 줄만 `Done`으로 허용)
+/// - 콜론 누락·선두 콜론 및 비-`tchar` 바이트가 포함된 헤더 이름(obs-fold, 공백·탭·제어문자 포함)
 priv fn next_raw_header_line(raw: [u8], at: u64, end: u64) -> RawHeaderStep {
-    loop (cur: u64 = at) {
-        if cur >= end {
-            return RawHeaderStep.Done
-        }
-        let lf: u64 = std.bytes.find_byte(raw, cur, end, 10u8)
-        let line_end: u64 = if lf < end && lf > cur && raw[lf - 1u64] == 13u8 {
-            lf - 1u64
-        } else {
-            lf
-        }
-        let next_at: u64 = if lf < end { lf + 1u64 } else { end }
-        if line_end == cur {
-            continue(next_at)
-        }
-        // CRLF에서 제거된 종단 CR을 제외한 나머지 CR은 단독 CR로 간주해 거부한다.
-        if std.bytes.find_byte(raw, cur, line_end, 13u8) < line_end {
-            return RawHeaderStep.Malformed
-        }
-        // obs-fold(행 연속 공백·탭)는 구형 프록시와의 해석 불일치를 유발하므로 거부한다.
-        if raw[cur] == ' ' || raw[cur] == '\t' {
-            return RawHeaderStep.Malformed
-        }
-        let colon: u64 = std.bytes.find_byte(raw, cur, line_end, 58u8)
-        if colon == cur || colon >= line_end {
-            return RawHeaderStep.Malformed
-        }
-        // 헤더 이름과 콜론 사이의 공백·탭은 RFC 9112 §5.1 위반 및 스머글링 벡터이므로 거부한다.
-        if raw[colon - 1u64] == ' ' || raw[colon - 1u64] == '\t' {
-            return RawHeaderStep.Malformed
-        }
-        return RawHeaderStep.Line(RawHeaderLine {
-            name_start: cur
-            name_end: colon
-            val_start: colon + 1u64
-            val_end: line_end
-            next_at
-        })
+    let cur: u64 = at
+    if cur >= end {
+        return RawHeaderStep.Done
     }
-    RawHeaderStep.Done
+    let lf: u64 = std.bytes.find_byte(raw, cur, end, 10u8)
+    // RFC 9112 §2.2/§5: LF가 있으면 반드시 직전 바이트가 CR이어야 하며 단독 LF를 거부한다.
+    let line_end: u64 = if lf < end {
+        if lf == cur || raw[lf - 1u64] != 13u8 {
+            return RawHeaderStep.Malformed
+        }
+        lf - 1u64
+    } else {
+        lf
+    }
+    let next_at: u64 = if lf < end { lf + 1u64 } else { end }
+    // 빈 CRLF 줄은 헤더 섹션의 최종 종단 줄일 때만 허용하고 내부 빈 줄은 스머글링으로 거부한다.
+    if line_end == cur {
+        return if next_at == end { RawHeaderStep.Done } else { RawHeaderStep.Malformed }
+    }
+    // CRLF에서 제거된 종단 CR을 제외한 나머지 CR은 단독 CR로 간주해 거부한다.
+    if std.bytes.find_byte(raw, cur, line_end, 13u8) < line_end {
+        return RawHeaderStep.Malformed
+    }
+    let colon: u64 = std.bytes.find_byte(raw, cur, line_end, 58u8)
+    if colon == cur || colon >= line_end {
+        return RawHeaderStep.Malformed
+    }
+    // RFC 9110 tchar 검증으로 obs-fold·콜론 직전 공백·제어문자·구분자가 섞인 헤더 이름을 일괄 거부한다.
+    if http.token_end(raw, cur, colon) != colon {
+        return RawHeaderStep.Malformed
+    }
+    RawHeaderStep.Line(RawHeaderLine {
+        name_start: cur
+        name_end: colon
+        val_start: colon + 1u64
+        val_end: line_end
+        next_at
+    })
 }
 
 /// 원시 `req.head.headers` 구간을 힙 할당 없이 줄 단위로 스캔해 프레이밍 헤더 모호성을 검사한다.
 ///
 /// - `off`/`len`이 `raw.len()`을 벗어나면 트랩 없이 `400` Problem Details로 거부한다.
-/// - 라인 내부의 단독 CR, 선행 공백·탭(obs-fold), 콜론 누락·선두 콜론, 콜론 직전 공백·탭은
-///   RFC 9112 §5.1/§5.2 요청 스머글링 방어를 위해 `400`으로 거부한다.
+/// - 단독 LF, 줄 내부 단독 CR, 헤더 내부 빈 줄, 콜론 누락·선두 콜론, 비-`tchar` 헤더 이름
+///   (obs-fold, 공백·탭·제어문자 등)은 RFC 9112 §2.2/§5.1/§5.2 및 RFC 9110 방어 규칙으로
+///   `400`으로 거부한다.
 /// - `Content-Length`가 2개 이상이거나 `Transfer-Encoding`(또는 `req.head.chunked`)과
 ///   동시에 존재하면 RFC 9112 §6.3 요청 스머글링 방어를 위해 `400`으로 거부한다.
 priv fn scan_framing_headers(req: http.Request) -> Option<http.Response> {

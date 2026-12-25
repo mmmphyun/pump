@@ -744,6 +744,73 @@ test "BodyLimit rejects duplicate Content-Length, CL+TE smuggling, and out-of-bo
     }
 }
 
+test "BodyLimit rejects bare LF, non-tchar header names, and interior blank lines with 400" {
+    let cfg = BodyLimitConfig { max_bytes: 1024 }
+    provide { RequestCtx.Slot, HitCounter.Slot, EchoReqIdApp, BodyLimit(cfg) } {
+        let bare_lf = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "X-Foo: bar\nTransfer-Encoding: chunked\r\n",
+            "12345",
+            0u64,
+            true
+        )
+        let bare_lf_res = http.App.handle(mut bare_lf)
+        assert bare_lf_res.status == 400u16
+        assert bare_lf_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        let vtab_before_colon = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content-Length\x0b: 5\r\n",
+            "12345",
+            5u64,
+            false
+        )
+        let vtab_res = http.App.handle(mut vtab_before_colon)
+        assert vtab_res.status == 400u16
+        assert vtab_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        let space_in_name = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content Length: 5\r\n",
+            "12345",
+            5u64,
+            false
+        )
+        let space_res = http.App.handle(mut space_in_name)
+        assert space_res.status == 400u16
+        assert space_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        let nul_prefix = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "\x00X-A: 1\r\n",
+            "12345",
+            5u64,
+            false
+        )
+        let nul_res = http.App.handle(mut nul_prefix)
+        assert nul_res.status == 400u16
+        assert nul_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        let interior_blank = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "X-Foo: bar\r\n\r\nContent-Length: 5\r\n",
+            "12345",
+            5u64,
+            false
+        )
+        let blank_res = http.App.handle(mut interior_blank)
+        assert blank_res.status == 400u16
+        assert blank_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        assert HitCounter.count() == 0
+    }
+}
+
 test "BodyLimit with max_bytes 0 allows empty body and rejects 1-byte body" {
     let cfg = BodyLimitConfig { max_bytes: 0 }
     provide { RequestCtx.Slot, HitCounter.Slot, EchoReqIdApp, BodyLimit(cfg) } {
@@ -910,6 +977,86 @@ test "BodyLimitHeadGate rejects colon-less and leading-colon header lines with 4
             false
         )
         match move http.HeadGate.check_head(leading_colon) {
+            http.HeadVerdict.Reply(res) => {
+                assert res.status == 400u16
+                assert res.content_type == http.PROBLEM_MEDIA_TYPE
+            }
+            _ => assert false
+        }
+
+        let bare_lf = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "X-Foo: bar\nTransfer-Encoding: chunked\r\n",
+            "",
+            0u64,
+            true
+        )
+        match move http.HeadGate.check_head(bare_lf) {
+            http.HeadVerdict.Reply(res) => {
+                assert res.status == 400u16
+                assert res.content_type == http.PROBLEM_MEDIA_TYPE
+            }
+            _ => assert false
+        }
+
+        let non_token = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content-Length\x0b: 5\r\n",
+            "",
+            5u64,
+            false
+        )
+        match move http.HeadGate.check_head(non_token) {
+            http.HeadVerdict.Reply(res) => {
+                assert res.status == 400u16
+                assert res.content_type == http.PROBLEM_MEDIA_TYPE
+            }
+            _ => assert false
+        }
+
+        let space_in_name = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content Length: 5\r\n",
+            "",
+            5u64,
+            false
+        )
+        match move http.HeadGate.check_head(space_in_name) {
+            http.HeadVerdict.Reply(res) => {
+                assert res.status == 400u16
+                assert res.content_type == http.PROBLEM_MEDIA_TYPE
+            }
+            _ => assert false
+        }
+
+        let nul_prefix = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "\x00X-A: 1\r\n",
+            "",
+            5u64,
+            false
+        )
+        match move http.HeadGate.check_head(nul_prefix) {
+            http.HeadVerdict.Reply(res) => {
+                assert res.status == 400u16
+                assert res.content_type == http.PROBLEM_MEDIA_TYPE
+            }
+            _ => assert false
+        }
+
+        let interior_blank = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "X-Foo: bar\r\n\r\nContent-Length: 5\r\n",
+            "",
+            5u64,
+            false
+        )
+        match move http.HeadGate.check_head(interior_blank) {
             http.HeadVerdict.Reply(res) => {
                 assert res.status == 400u16
                 assert res.content_type == http.PROBLEM_MEDIA_TYPE
