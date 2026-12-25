@@ -1,0 +1,1011 @@
+/// `idempotency.blood`의 순수 상태 머신 전수 검증(`pkg/verify`), `@budget(0)` 키 검증,
+/// 15개 신뢰 경계·엣지 케이스 및 전체 미들웨어 체인 통합 테스트.
+namespace pump
+
+/// `decide_idempotency_step` 전수 검증 모델 상태: `IdempotencyStepState`(11) * `can_allocate_slot`(2) = 22 조합.
+@derive(Copy, Eq, Hash, Show)
+priv struct IdemModelState {
+    initialized: bool
+    state_idx: u8
+    can_alloc: bool
+}
+
+/// 22개 조합 중 하나를 선택하는 모델 전이 액션.
+@derive(Copy, Eq, Show)
+priv struct IdemModelAction {
+    index: u8
+}
+
+/// `decide_idempotency_step`의 모든 상태·할당 가능 여부 조합을 탐색하는 `pkg/verify` 모델.
+@derive(Copy)
+priv struct IdemDecisionModel {}
+
+/// `0..11` 인덱스를 `IdempotencyStepState`의 모든 변형으로 매핑한다.
+priv fn idx_to_idem_step_state(idx: u8) -> IdempotencyStepState {
+    match idx {
+        0u8 => IdempotencyStepState.Absent
+        1u8 => IdempotencyStepState.InFlight { expired: false }
+        2u8 => IdempotencyStepState.InFlight { expired: true }
+        3u8 => IdempotencyStepState.Completed { expired: false, fingerprint_match: false, too_large: false }
+        4u8 => IdempotencyStepState.Completed { expired: false, fingerprint_match: false, too_large: true }
+        5u8 => IdempotencyStepState.Completed { expired: false, fingerprint_match: true, too_large: false }
+        6u8 => IdempotencyStepState.Completed { expired: false, fingerprint_match: true, too_large: true }
+        7u8 => IdempotencyStepState.Completed { expired: true, fingerprint_match: false, too_large: false }
+        8u8 => IdempotencyStepState.Completed { expired: true, fingerprint_match: false, too_large: true }
+        9u8 => IdempotencyStepState.Completed { expired: true, fingerprint_match: true, too_large: false }
+        _ => IdempotencyStepState.Completed { expired: true, fingerprint_match: true, too_large: true }
+    }
+}
+
+impl verify.Model<IdemModelState, IdemModelAction> for IdemDecisionModel {
+    fn init(_m: Self, mut out: Vec<IdemModelState>) {
+        out.push(IdemModelState {
+            initialized: false
+            state_idx: 0u8
+            can_alloc: false
+        })
+    }
+
+    fn actions(_m: Self, _s: IdemModelState, mut out: Vec<IdemModelAction>) {
+        for i in 0u8..22u8 {
+            out.push(IdemModelAction { index: i })
+        }
+    }
+
+    fn step(_m: Self, _s: IdemModelState, a: IdemModelAction) -> Option<IdemModelState> {
+        if a.index < 22u8 {
+            let can_alloc = a.index >= 11u8
+            let state_idx = if can_alloc { a.index - 11u8 } else { a.index }
+            .Some(IdemModelState {
+                initialized: true
+                state_idx
+                can_alloc
+            })
+        } else {
+            .None
+        }
+    }
+
+    fn check(_m: Self, s: IdemModelState, mut broken: Vec<verify.FailureId>) {
+        if !s.initialized {
+            return
+        }
+        let st = idx_to_idem_step_state(s.state_idx)
+        let dec = decide_idempotency_step(st, s.can_alloc)
+        match st {
+            .Absent => {
+                if s.can_alloc && !(dec is .ProceedNew) {
+                    broken.push(verify.FailureId.invariant("absent_alloc", verify.FailureKind.Custom("expected_proceed")))
+                }
+                if !s.can_alloc && !(dec is .ServiceUnavailable503) {
+                    broken.push(verify.FailureId.invariant("absent_full", verify.FailureKind.Custom("expected_503")))
+                }
+            }
+            .InFlight { expired } => {
+                if expired && !(dec is .ProceedNew) {
+                    broken.push(verify.FailureId.invariant("inflight_expired", verify.FailureKind.Custom("expected_proceed")))
+                }
+                if !expired && !(dec is .Conflict409) {
+                    broken.push(verify.FailureId.invariant("inflight_active", verify.FailureKind.Custom("expected_409")))
+                }
+            }
+            .Completed { expired, fingerprint_match, too_large } => {
+                if expired && !(dec is .ProceedNew) {
+                    broken.push(verify.FailureId.invariant("completed_expired", verify.FailureKind.Custom("expected_proceed")))
+                }
+                if !expired && !fingerprint_match && !(dec is .Mismatch422) {
+                    broken.push(verify.FailureId.invariant("completed_mismatch", verify.FailureKind.Custom("expected_422")))
+                }
+                if !expired && fingerprint_match && too_large && !(dec is .Conflict409) {
+                    broken.push(verify.FailureId.invariant("completed_tombstone", verify.FailureKind.Custom("expected_409")))
+                }
+                if !expired && fingerprint_match && !too_large && !(dec is .Replay) {
+                    broken.push(verify.FailureId.invariant("completed_replay", verify.FailureKind.Custom("expected_replay")))
+                }
+            }
+        }
+    }
+}
+
+/// `is_valid_idempotency_key`가 힙 할당 0회로 동작함을 검증하는 비공개 래퍼.
+@budget(max_heap_allocs: 0)
+priv fn check_idem_key_zero_alloc(key: str, max_len: u64) -> bool {
+    is_valid_idempotency_key(key, max_len)
+}
+
+/// 테스트용 가상 시계 제어 서비스.
+priv service IdemClockCtl {
+    fn set(ns: u64)
+    fn advance(ns: u64)
+}
+
+/// 임의의 `u64` 나노초 설정(역행·`u64.MAX` 포함)을 지원하는 테스트 전용 시계 레이어.
+priv layer IdemTestClock: std.sys.Clock, IdemClockCtl {
+    let ticks: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(1000u64)
+
+    fn now() -> u64 {
+        std.sync.Shared.with(ticks) { a =>
+            std.sync.Atomic.load<u64>(a, std.sync.Ordering.Acquire)
+        }
+    }
+
+    fn wall() -> std.time.Timestamp {
+        let cur = std.sync.Shared.with(ticks) { a =>
+            std.sync.Atomic.load<u64>(a, std.sync.Ordering.Acquire)
+        }
+        std.time.Timestamp { ns: cur.to_i64() }
+    }
+
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } {
+        0i64
+    }
+
+    fn sleep(d: std.time.Duration) {
+        if d.ns > 0i64 {
+            let delta = d.ns.to_u64()
+            std.sync.Shared.with(ticks) { a =>
+                let _ = std.sync.Atomic.fetch_add<u64>(a, delta, std.sync.Ordering.AcqRel)
+            }
+        }
+    }
+
+    fn set(ns: u64) {
+        std.sync.Shared.with(ticks) { a =>
+            std.sync.Atomic.store<u64>(a, ns, std.sync.Ordering.Release)
+        }
+    }
+
+    fn advance(ns: u64) {
+        std.sync.Shared.with(ticks) { a =>
+            let _ = std.sync.Atomic.fetch_add<u64>(a, ns, std.sync.Ordering.AcqRel)
+        }
+    }
+}
+
+/// 하위 핸들러 실행 횟수와 반환 상태 코드를 제어하는 테스트 전용 서비스.
+priv service IdemAppCtl {
+    fn bump() -> u64
+    fn count() -> u64
+    fn set_next_status(status: u16)
+    fn next_status() -> u16
+    fn set_next_body_mode(mode: u8)
+    fn next_body_mode() -> u8
+    fn set_next_extra_headers(hdrs: str)
+    fn next_extra_headers() -> str
+}
+
+/// `IdemAppCtl`의 뮤텍스 보호 상태.
+priv struct IdemAppCtlState {
+    calls: u64 = 0u64
+    status: u16 = 201u16
+    body_mode: u8 = 0u8
+    extra_headers: str = ""
+}
+
+/// `IdemAppCtl` 테스트 전용 레이어.
+priv layer IdemAppCtl.Slot: IdemAppCtl {
+    let slot: std.sync.Shared<std.sync.Mutex<IdemAppCtlState>> =
+        std.sync.Shared.new_mutex(IdemAppCtlState {})
+
+    fn bump() -> u64 {
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.calls += 1u64
+            s.calls
+        }
+    }
+
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.calls
+        }
+    }
+
+    fn set_next_status(status: u16) {
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.status = status
+        }
+    }
+
+    fn next_status() -> u16 {
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.status
+        }
+    }
+
+    fn set_next_body_mode(mode: u8) {
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.body_mode = mode
+        }
+    }
+
+    fn next_body_mode() -> u8 {
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.body_mode
+        }
+    }
+
+    fn set_next_extra_headers(hdrs: str) {
+        let copy = hdrs.clone()
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.extra_headers = move copy
+        }
+    }
+
+    fn next_extra_headers() -> str {
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.extra_headers.clone()
+        }
+    }
+}
+
+/// `IdemAppCtl` 설정에 따라 `Body.Text`/`Body.Empty`/`Body.Bytes`/`Body.SizedEmpty` 응답을 반환하는 테스트 앱.
+priv layer IdemTestApp: http.App needs { IdemAppCtl } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/orders", 1u32)?
+        b.add(http.Method.Post, "/orders/{id}", 2u32)?
+        b.add(http.Method.Put, "/orders/{id}", 3u32)?
+        b.add(http.Method.Patch, "/orders/{id}", 4u32)?
+        b.add(http.Method.Delete, "/orders/{id}", 5u32)?
+        b.add(http.Method.Get, "/orders/{id}", 6u32)?
+    }
+
+    fn handle(mut _req: http.Request) -> http.Response {
+        let n = IdemAppCtl.bump()
+        let status = IdemAppCtl.next_status()
+        let mode = IdemAppCtl.next_body_mode()
+        let extra = IdemAppCtl.next_extra_headers()
+        let body: http.Body = match mode {
+            0u8 => http.Body.Text("created-$n")
+            1u8 => http.Body.Empty
+            2u8 => {
+                let v: Vec<u8> = [0x00u8, 0xFFu8, 0x42u8, n.to_u8()]
+                http.Body.Bytes(move v)
+            }
+            _ => http.Body.SizedEmpty(512u64)
+        }
+        let ct: str = match mode {
+            1u8 => ""
+            2u8 => "application/octet-stream"
+            _ => "text/plain; charset=utf-8"
+        }
+        http.Response {
+            status
+            content_type: ct
+            headers: extra
+            body
+        }
+    }
+}
+
+/// 원시 바이트 헤더 라인과 본문을 지정해 합성 `http.Request`를 생성한다.
+priv fn idem_build_raw_req(
+    method: http.Method,
+    path: str,
+    query: str,
+    header_bytes: [u8],
+    body_bytes: [u8],
+    matched: bool,
+    route_pattern: str
+) -> http.Request {
+    let target = if query.is_empty() { path.clone() } else { "$path?$query" }
+    let buf = std.bytes.Bytes.new()
+    let target_len = target.len()
+    let path_len = path.len()
+    buf.push_str(target)
+    let headers_off = buf.len()
+    buf.push_bytes(header_bytes)
+    let headers_len = buf.len() - headers_off
+    let body_off = buf.len()
+    buf.push_bytes(body_bytes)
+    let body_len = buf.len() - body_off
+    let head = http.RequestHead {
+        method
+        target: std.bytes.Span { off: 0u32, len: target_len.to_u32() }
+        path_len: path_len.to_u32()
+        minor: 1u8
+        headers: std.bytes.Span { off: headers_off.to_u32(), len: headers_len.to_u32() }
+        header_count: 1u32
+        content_length: body_len
+        chunked: false
+        keep_alive: true
+    }
+    let req = http.Request {
+        head
+        body_span: std.bytes.Span { off: body_off.to_u32(), len: body_len.to_u32() }
+        rx: move buf
+    }
+    req.match_status = if matched { 200u16 } else { 404u16 }
+    if matched {
+        req.route_id = 1u32
+        req.pattern = route_pattern.clone()
+    }
+    req
+}
+
+/// UTF-8 문자열 헤더로 매칭된 `POST /orders` 합성 요청을 생성한다.
+priv fn idem_build_post(
+    path: str,
+    query: str,
+    headers: str,
+    body: str,
+    pattern: str
+) -> http.Request {
+    let hb = std.bytes.of_str(headers)
+    let bb = std.bytes.of_str(body)
+    idem_build_raw_req(
+        http.Method.Post,
+        path,
+        query,
+        hb.view_of(),
+        bb.view_of(),
+        true,
+        pattern
+    )
+}
+
+/// `Body.Text` 본문을 문자열로 꺼낸다.
+priv fn idem_body_str(res: http.Response) -> str {
+    match res.body {
+        .Text(s) => s.clone()
+        .Bytes(v) => (try std.bytes.to_str(v.view_of())).ok() ?? "<binary>"
+        .Empty => ""
+        .SizedEmpty(_) => "<sized-empty>"
+    }
+}
+
+/// 지정한 길이의 `'k'` 문자열을 생성한다.
+priv fn idem_repeat_k(len: u64) -> str {
+    let s: str = ""
+    for _ in 0..len {
+        s.push("k")
+    }
+    s
+}
+
+/// `IdempotencyConfig` 검증 오류를 반환하는지 검사한다.
+priv fn try_init_idem(cfg: IdempotencyConfig) -> Result<bool, IdempotencyConfigError> {
+    try {
+        let _ = validate_idempotency_config(cfg)?
+        .Ok(true)
+    } catch {
+        err => .Err(err)
+    }
+}
+
+test "verify decide_idempotency_step exhaustively covers all 22 state-action combinations" {
+    let sp = verify.spec<IdemDecisionModel, IdemModelState, IdemModelAction>(IdemDecisionModel {})
+    let space = sp.explore(verify.ExploreOptions {
+        name: "idempotency_step_decision"
+        deadlock: false
+    })
+    // 초기 상태 1개 + (11 * 2) = 23개 고유 상태가 전수 탐색되었는지 확인
+    assert space.is_exhausted()
+    assert space.states_len() == 23u64
+}
+
+test "is_valid_idempotency_key enforces charset and max_len clamp with zero heap alloc" {
+    assert check_idem_key_zero_alloc("req_123:abc-XYZ.9", 64u64)
+    assert !check_idem_key_zero_alloc("", 64u64)
+    assert !check_idem_key_zero_alloc("abc", 0u64)
+    assert !check_idem_key_zero_alloc("abc def", 64u64)
+    assert !check_idem_key_zero_alloc("abc\r\n", 64u64)
+    assert !check_idem_key_zero_alloc("abc/def", 64u64)
+    let at_128 = idem_repeat_k(MAX_IDEMPOTENCY_KEY_LEN)
+    let at_129 = idem_repeat_k(MAX_IDEMPOTENCY_KEY_LEN + 1u64)
+    assert check_idem_key_zero_alloc(at_128, 999u64)
+    assert !check_idem_key_zero_alloc(at_129, 999u64)
+}
+
+test "1. unauthenticated defaults to 401 and bypass_unauthenticated never caches" {
+    let fail_closed_cfg = IdempotencyConfig {}
+    provide { IdemTestClock, RequestCtx.Slot, IdemAppCtl.Slot, IdemTestApp, Idempotency(fail_closed_cfg) } {
+        let req = idem_build_post("/orders", "", "Idempotency-Key: k1\r\n", "{}", "/orders")
+        let res = http.App.handle(mut req)
+        assert res.status == 401u16
+        assert res.content_type == http.PROBLEM_MEDIA_TYPE
+        assert IdemAppCtl.count() == 0u64
+    }
+
+    let bypass_cfg = IdempotencyConfig { bypass_unauthenticated: true }
+    provide { IdemTestClock, RequestCtx.Slot, IdemAppCtl.Slot, IdemTestApp, Idempotency(bypass_cfg) } {
+        let r1 = idem_build_post("/orders", "", "Idempotency-Key: k1\r\n", "{}", "/orders")
+        let res1 = http.App.handle(mut r1)
+        assert res1.status == 201u16
+        assert idem_body_str(res1) == "created-1"
+        assert res1.header(IDEMPOTENCY_REPLAYED_HEADER).is_none()
+
+        let r2 = idem_build_post("/orders", "", "Idempotency-Key: k1\r\n", "{}", "/orders")
+        let res2 = http.App.handle(mut r2)
+        assert res2.status == 201u16
+        assert idem_body_str(res2) == "created-2"
+        assert res2.header(IDEMPOTENCY_REPLAYED_HEADER).is_none()
+        assert IdemAppCtl.count() == 2u64
+    }
+}
+
+test "2. tenant and subject isolation distinguishes delimiter collisions and None vs Some empty" {
+    let cfg = IdempotencyConfig {}
+    provide { IdemTestClock, RequestCtx.Slot, IdemAppCtl.Slot, IdemTestApp, Idempotency(cfg) } {
+        // (Some("a:b"), "c") vs (Some("a"), "b:c")
+        RequestCtx.set_principal(Principal { subject: "c", tenant_id: .Some("a:b") })
+        let r1 = idem_build_post("/orders", "", "Idempotency-Key: same\r\n", "{}", "/orders")
+        let res1 = http.App.handle(mut r1)
+        assert idem_body_str(res1) == "created-1"
+
+        RequestCtx.set_principal(Principal { subject: "b:c", tenant_id: .Some("a") })
+        let r2 = idem_build_post("/orders", "", "Idempotency-Key: same\r\n", "{}", "/orders")
+        let res2 = http.App.handle(mut r2)
+        assert idem_body_str(res2) == "created-2"
+
+        // None vs Some("")
+        RequestCtx.set_principal(Principal { subject: "u", tenant_id: .None })
+        let r3 = idem_build_post("/orders", "", "Idempotency-Key: same\r\n", "{}", "/orders")
+        let res3 = http.App.handle(mut r3)
+        assert idem_body_str(res3) == "created-3"
+
+        RequestCtx.set_principal(Principal { subject: "u", tenant_id: .Some("") })
+        let r4 = idem_build_post("/orders", "", "Idempotency-Key: same\r\n", "{}", "/orders")
+        let res4 = http.App.handle(mut r4)
+        assert idem_body_str(res4) == "created-4"
+        assert IdemAppCtl.count() == 4u64
+    }
+}
+
+test "3. same key and body with different Content-Type returns 422 while case and params match" {
+    let cfg = IdempotencyConfig {}
+    provide { IdemTestClock, RequestCtx.Slot, IdemAppCtl.Slot, IdemTestApp, Idempotency(cfg) } {
+        RequestCtx.set_principal(Principal { subject: "alice" })
+        let r1 = idem_build_post(
+            "/orders",
+            "",
+            "Idempotency-Key: ct1\r\nContent-Type: application/json; charset=utf-8\r\n",
+            "{\"x\":1}",
+            "/orders"
+        )
+        let res1 = http.App.handle(mut r1)
+        assert res1.status == 201u16
+        assert idem_body_str(res1) == "created-1"
+
+        // 미디어 타입 대소문자·OWS·파라미터 차이는 정규화되어 재사용된다.
+        let r2 = idem_build_post(
+            "/orders",
+            "",
+            "Idempotency-Key: ct1\r\nContent-Type:   APPLICATION/JSON ; charset=ascii\r\n",
+            "{\"x\":1}",
+            "/orders"
+        )
+        let res2 = http.App.handle(mut r2)
+        assert res2.status == 201u16
+        assert res2.header(IDEMPOTENCY_REPLAYED_HEADER) == .Some("true")
+        assert idem_body_str(res2) == "created-1"
+
+        // 다른 미디어 타입은 422로 거부된다.
+        let r3 = idem_build_post(
+            "/orders",
+            "",
+            "Idempotency-Key: ct1\r\nContent-Type: text/plain\r\n",
+            "{\"x\":1}",
+            "/orders"
+        )
+        let res3 = http.App.handle(mut r3)
+        assert res3.status == 422u16
+        assert res3.content_type == http.PROBLEM_MEDIA_TYPE
+        assert IdemAppCtl.count() == 1u64
+    }
+}
+
+test "4. same key and body with different query or path param returns 422" {
+    let cfg = IdempotencyConfig {}
+    provide { IdemTestClock, RequestCtx.Slot, IdemAppCtl.Slot, IdemTestApp, Idempotency(cfg) } {
+        RequestCtx.set_principal(Principal { subject: "alice" })
+        let r1 = idem_build_post("/orders/1", "dry=false", "Idempotency-Key: p1\r\n", "body", "/orders/{id}")
+        assert http.App.handle(mut r1).status == 201u16
+
+        let diff_q = idem_build_post("/orders/1", "dry=true", "Idempotency-Key: p1\r\n", "body", "/orders/{id}")
+        assert http.App.handle(mut diff_q).status == 422u16
+
+        let diff_p = idem_build_post("/orders/2", "dry=false", "Idempotency-Key: p1\r\n", "body", "/orders/{id}")
+        assert http.App.handle(mut diff_p).status == 422u16
+        assert IdemAppCtl.count() == 1u64
+    }
+}
+
+test "5. length-prefixed fingerprint distinguishes path='/a' body='bc' from path='/ab' body='c'" {
+    let r1 = idem_build_post("/a", "", "", "bc", "/x")
+    let r2 = idem_build_post("/ab", "", "", "c", "/x")
+    let fp1 = request_fingerprint(r1)
+    let fp2 = request_fingerprint(r2)
+    assert !fingerprint_matches(fp1, fp2)
+}
+
+test "6. duplicate, CRLF, control, non-UTF-8, oversized, obs-fold, and spaced-colon keys return 400" {
+    let cfg = IdempotencyConfig { max_key_len: 8u64 }
+    provide { IdemTestClock, RequestCtx.Slot, IdemAppCtl.Slot, IdemTestApp, Idempotency(cfg) } {
+        RequestCtx.set_principal(Principal { subject: "alice" })
+
+        let dup = idem_build_post("/orders", "", "Idempotency-Key: a\r\nIdempotency-Key: b\r\n", "", "/orders")
+        assert http.App.handle(mut dup).status == 400u16
+
+        let bare_cr = idem_build_post("/orders", "", "Idempotency-Key: ab\rcd\r\n", "", "/orders")
+        assert http.App.handle(mut bare_cr).status == 400u16
+
+        let obs_fold = idem_build_post("/orders", "", "X-A: 1\r\n Idempotency-Key: a\r\n", "", "/orders")
+        assert http.App.handle(mut obs_fold).status == 400u16
+
+        let spaced_colon = idem_build_post("/orders", "", "Idempotency-Key : a\r\n", "", "/orders")
+        assert http.App.handle(mut spaced_colon).status == 400u16
+
+        let oversized = idem_build_post("/orders", "", "Idempotency-Key: 123456789\r\n", "", "/orders")
+        assert http.App.handle(mut oversized).status == 400u16
+
+        let invalid_char = idem_build_post("/orders", "", "Idempotency-Key: bad/key\r\n", "", "/orders")
+        assert http.App.handle(mut invalid_char).status == 400u16
+
+        let non_utf8_hdr: Vec<u8> = [
+            'I', 'd', 'e', 'm', 'p', 'o', 't', 'e', 'n', 'c', 'y', '-', 'K', 'e', 'y', ':', ' ',
+            0xFFu8, 0xFEu8, '\r', '\n'
+        ]
+        let non_utf8_req = idem_build_raw_req(
+            http.Method.Post,
+            "/orders",
+            "",
+            non_utf8_hdr.view_of(),
+            [],
+            true,
+            "/orders"
+        )
+        assert http.App.handle(mut non_utf8_req).status == 400u16
+        assert IdemAppCtl.count() == 0u64
+    }
+}
+
+test "7. non-2xx responses (401, 403, 409, 429, 500, 503) are not cached and allow retry to 201" {
+    let cfg = IdempotencyConfig {}
+    let statuses: Vec<u16> = [401u16, 403u16, 409u16, 429u16, 500u16, 503u16]
+    provide { IdemTestClock, RequestCtx.Slot, IdemAppCtl.Slot, IdemTestApp, Idempotency(cfg) } {
+        RequestCtx.set_principal(Principal { subject: "alice" })
+        for st in statuses {
+            IdemAppCtl.set_next_status(st)
+            let r_fail = idem_build_post("/orders", "", "Idempotency-Key: retry-$st\r\n", "{}", "/orders")
+            assert http.App.handle(mut r_fail).status == st
+
+            IdemAppCtl.set_next_status(201u16)
+            let r_ok = idem_build_post("/orders", "", "Idempotency-Key: retry-$st\r\n", "{}", "/orders")
+            let res_ok = http.App.handle(mut r_ok)
+            assert res_ok.status == 201u16
+            assert res_ok.header(IDEMPOTENCY_REPLAYED_HEADER).is_none()
+        }
+        assert IdemAppCtl.count() == 12u64
+    }
+}
+
+test "8. replay copies only safe representation headers and strips sensitive/hop-by-hop headers" {
+    let cfg = IdempotencyConfig {}
+    provide { IdemTestClock, RequestCtx.Slot, IdemAppCtl.Slot, IdemTestApp, Idempotency(cfg) } {
+        RequestCtx.set_principal(Principal { subject: "alice" })
+        let hdrs = "Location: /orders/99\r\nETag: \"v1\"\r\nLast-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\nContent-Language: ko\r\nContent-Location: /orders/99\r\nContent-Encoding: identity\r\nSet-Cookie: sid=secret\r\nWWW-Authenticate: Bearer\r\nAuthorization: Bearer leak\r\nProxy-Authorization: Basic x\r\nX-Api-Key: k\r\nCookie: a=b\r\nDate: Tue, 02 Jan 2024 00:00:00 GMT\r\nX-Request-Id: orig-req\r\nConnection: close\r\nTransfer-Encoding: chunked\r\nContent-Length: 9\r\nRetry-After: 5\r\nClear-Site-Data: \"*\"\r\nAlt-Svc: h3=\":443\"\r\n"
+        IdemAppCtl.set_next_extra_headers(hdrs)
+
+        let r1 = idem_build_post("/orders", "", "Idempotency-Key: hdr1\r\n", "{}", "/orders")
+        let res1 = http.App.handle(mut r1)
+        assert res1.status == 201u16
+        assert res1.header(IDEMPOTENCY_REPLAYED_HEADER).is_none()
+
+        let r2 = idem_build_post("/orders", "", "Idempotency-Key: hdr1\r\n", "{}", "/orders")
+        let res2 = http.App.handle(mut r2)
+        assert res2.status == 201u16
+        assert res2.header(IDEMPOTENCY_REPLAYED_HEADER) == .Some("true")
+        assert res2.header("Location") == .Some("/orders/99")
+        assert res2.header("ETag") == .Some("\"v1\"")
+        assert res2.header("Last-Modified") == .Some("Mon, 01 Jan 2024 00:00:00 GMT")
+        assert res2.header("Content-Language") == .Some("ko")
+        assert res2.header("Content-Location") == .Some("/orders/99")
+        assert res2.header("Content-Encoding") == .Some("identity")
+        assert res2.content_type == "text/plain; charset=utf-8"
+
+        assert res2.header("Set-Cookie").is_none()
+        assert res2.header("WWW-Authenticate").is_none()
+        assert res2.header("Authorization").is_none()
+        assert res2.header("Proxy-Authorization").is_none()
+        assert res2.header("X-Api-Key").is_none()
+        assert res2.header("Cookie").is_none()
+        assert res2.header("Date").is_none()
+        assert res2.header("X-Request-Id").is_none()
+        assert res2.header("Connection").is_none()
+        assert res2.header("Transfer-Encoding").is_none()
+        assert res2.header("Content-Length").is_none()
+        assert res2.header("Retry-After").is_none()
+        assert res2.header("Clear-Site-Data").is_none()
+        assert res2.header("Alt-Svc").is_none()
+        assert IdemAppCtl.count() == 1u64
+    }
+}
+
+test "9. max_total_bytes and max_entries_per_principal return 503 and preserve other user cache" {
+    let cfg = IdempotencyConfig {
+        max_entries: 10u64
+        max_entries_per_principal: 1u64
+        max_total_bytes: 1024u64
+    }
+    let vcfg = validate_idempotency_config(cfg) catch { _ => {
+        assert false
+        return
+    } }
+    let store = init_idempotency_store()
+    defer std.sync.Shared.release_mutex(move store)
+    let alice_scope = IdempotencyScopeKey {
+        tenant_id: .None
+        subject: "alice"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "a1"
+    }
+    let fp = request_fingerprint(idem_build_post("/orders", "", "", "a", "/orders"))
+    let tok_a = std.sync.next_unique_id()
+    let acq_a = acquire_idempotency_slot(vcfg, store, move alice_scope, fp, tok_a, 1000u64)
+    assert acq_a is .Proceed
+    commit_idempotency_slot(
+        vcfg,
+        store,
+        tok_a,
+        fp,
+        CompletedEntry.Cached(CachedResponse {
+            status: 201u16
+            content_type: "text/plain"
+            headers: ""
+            body: CachedBody.Text("alice-ok")
+        }),
+        1000u64
+    )
+
+    // 공격자 bob이 본인 쿼터(1)를 활성 InFlight로 채우면 2번째 요청은 503이며 alice 캐시는 유지된다.
+    let bob_s1 = IdempotencyScopeKey {
+        tenant_id: .None
+        subject: "bob"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "b1"
+    }
+    let bob_s2 = IdempotencyScopeKey {
+        tenant_id: .None
+        subject: "bob"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "b2"
+    }
+    let tok_b1 = std.sync.next_unique_id()
+    assert (acquire_idempotency_slot(vcfg, store, move bob_s1, fp, tok_b1, 1000u64) is .Proceed)
+    let tok_b2 = std.sync.next_unique_id()
+    assert (acquire_idempotency_slot(vcfg, store, move bob_s2, fp, tok_b2, 1000u64) is .ServiceUnavailable503)
+
+    let alice_retry = IdempotencyScopeKey {
+        tenant_id: .None
+        subject: "alice"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "a1"
+    }
+    match acquire_idempotency_slot(vcfg, store, move alice_retry, fp, std.sync.next_unique_id(), 1001u64) {
+        .Replay(res) => assert idem_body_str(res) == "alice-ok"
+        _ => assert false
+    }
+
+    // max_total_bytes 포화 시에도 503을 반환한다.
+    let tiny_cfg = IdempotencyConfig {
+        max_entries: 10u64
+        max_entries_per_principal: 10u64
+        max_total_bytes: 90u64
+    }
+    provide { IdemTestClock, RequestCtx.Slot, IdemAppCtl.Slot, IdemTestApp, Idempotency(tiny_cfg) } {
+        RequestCtx.set_principal(Principal { subject: "alice" })
+        let big_key_req = idem_build_post("/orders", "", "Idempotency-Key: very-long-key-1234567890\r\n", "", "/orders")
+        let res = http.App.handle(mut big_key_req)
+        assert res.status == 503u16
+        assert res.header("Retry-After") == .Some("1")
+        assert res.content_type == http.PROBLEM_MEDIA_TYPE
+    }
+}
+
+test "10. oversized 201 body returns original 201 and stores tombstone (409 same fp, 422 diff fp)" {
+    let cfg = IdempotencyConfig { max_cached_body_bytes: 4u64 }
+    provide { IdemTestClock, RequestCtx.Slot, IdemAppCtl.Slot, IdemTestApp, Idempotency(cfg) } {
+        RequestCtx.set_principal(Principal { subject: "alice" })
+        let r1 = idem_build_post("/orders", "", "Idempotency-Key: big1\r\n", "payload", "/orders")
+        let res1 = http.App.handle(mut r1)
+        assert res1.status == 201u16
+        assert idem_body_str(res1) == "created-1"
+
+        // 동일 핑거프린트 재시도 -> 409 Conflict (이중 실행 없음).
+        let r2 = idem_build_post("/orders", "", "Idempotency-Key: big1\r\n", "payload", "/orders")
+        assert http.App.handle(mut r2).status == 409u16
+
+        // 다른 핑거프린트 재시도 -> 422 Mismatch (tombstone이어도 422 우선).
+        let r3 = idem_build_post("/orders", "", "Idempotency-Key: big1\r\n", "other", "/orders")
+        assert http.App.handle(mut r3).status == 422u16
+        assert IdemAppCtl.count() == 1u64
+    }
+}
+
+test "11. stale InFlight reclaim with ABA token guard blocks late commit and late release" {
+    let cfg = IdempotencyConfig { inflight_lease_ns: 100u64 }
+    let vcfg = validate_idempotency_config(cfg) catch { _ => {
+        assert false
+        return
+    } }
+    let store = init_idempotency_store()
+    defer std.sync.Shared.release_mutex(move store)
+    let fp = request_fingerprint(idem_build_post("/orders", "", "", "v", "/orders"))
+    let s1 = IdempotencyScopeKey {
+        tenant_id: .None
+        subject: "alice"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "aba"
+    }
+    let old_tok = std.sync.next_unique_id()
+    assert (acquire_idempotency_slot(vcfg, store, move s1, fp, old_tok, 1000u64) is .Proceed)
+
+    // 임대 만료 후 새 요청이 동일 키를 재할당한다.
+    let s2 = IdempotencyScopeKey {
+        tenant_id: .None
+        subject: "alice"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "aba"
+    }
+    let new_tok = std.sync.next_unique_id()
+    assert new_tok != old_tok
+    assert (acquire_idempotency_slot(vcfg, store, move s2, fp, new_tok, 1100u64) is .Proceed)
+
+    // 이전 토큰의 늦은 commit과 release는 새 InFlight 슬롯을 절대 훼손하지 않는다.
+    commit_idempotency_slot(
+        vcfg,
+        store,
+        old_tok,
+        fp,
+        CompletedEntry.Cached(CachedResponse {
+            status: 201u16
+            content_type: "text/plain"
+            headers: ""
+            body: CachedBody.Text("stale")
+        }),
+        1105u64
+    )
+    release_idempotency_slot(store, old_tok)
+
+    let s3 = IdempotencyScopeKey {
+        tenant_id: .None
+        subject: "alice"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "aba"
+    }
+    assert (acquire_idempotency_slot(vcfg, store, move s3, fp, std.sync.next_unique_id(), 1110u64) is .Conflict409)
+
+    // 새 토큰 커밋만 정상 반영된다.
+    commit_idempotency_slot(
+        vcfg,
+        store,
+        new_tok,
+        fp,
+        CompletedEntry.Cached(CachedResponse {
+            status: 201u16
+            content_type: "text/plain"
+            headers: ""
+            body: CachedBody.Text("fresh")
+        }),
+        1115u64
+    )
+    let s4 = IdempotencyScopeKey {
+        tenant_id: .None
+        subject: "alice"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "aba"
+    }
+    match acquire_idempotency_slot(vcfg, store, move s4, fp, std.sync.next_unique_id(), 1120u64) {
+        .Replay(res) => assert idem_body_str(res) == "fresh"
+        _ => assert false
+    }
+}
+
+test "12. 2-pass prune handles index 0 expired with target at end, last expired, and all expired" {
+    let cfg = IdempotencyConfig { ttl_ns: 100u64 }
+    let vcfg = validate_idempotency_config(cfg) catch { _ => {
+        assert false
+        return
+    } }
+    let store = init_idempotency_store()
+    defer std.sync.Shared.release_mutex(move store)
+    let fp = request_fingerprint(idem_build_post("/orders", "", "", "v", "/orders"))
+    // index 0: 만료(completed_ns=1000), index 1: 활성(completed_ns=1050)
+    let k0 = IdempotencyScopeKey { tenant_id: .None, subject: "u", method: http.Method.Post, route_pattern: "/orders", key: "k0" }
+    let k1 = IdempotencyScopeKey { tenant_id: .None, subject: "u", method: http.Method.Post, route_pattern: "/orders", key: "k1" }
+    let t0 = std.sync.next_unique_id()
+    let t1 = std.sync.next_unique_id()
+    assert (acquire_idempotency_slot(vcfg, store, move k0, fp, t0, 1000u64) is .Proceed)
+    commit_idempotency_slot(vcfg, store, t0, fp, CompletedEntry.Cached(CachedResponse { status: 200u16, content_type: "", headers: "", body: CachedBody.Text("old") }), 1000u64)
+    assert (acquire_idempotency_slot(vcfg, store, move k1, fp, t1, 1050u64) is .Proceed)
+    commit_idempotency_slot(vcfg, store, t1, fp, CompletedEntry.Cached(CachedResponse { status: 200u16, content_type: "", headers: "", body: CachedBody.Text("keep") }), 1050u64)
+
+    // now=1100 -> index 0 제거 후 swap_remove로 index 1이 index 0으로 이동해도 k1이 정확히 매칭된다.
+    let q1 = IdempotencyScopeKey { tenant_id: .None, subject: "u", method: http.Method.Post, route_pattern: "/orders", key: "k1" }
+    match acquire_idempotency_slot(vcfg, store, move q1, fp, std.sync.next_unique_id(), 1100u64) {
+        .Replay(res) => assert idem_body_str(res) == "keep"
+        _ => assert false
+    }
+
+    // 마지막 항목 만료 및 전체 만료 확인
+    let k2 = IdempotencyScopeKey { tenant_id: .None, subject: "u", method: http.Method.Post, route_pattern: "/orders", key: "k2" }
+    let t2 = std.sync.next_unique_id()
+    assert (acquire_idempotency_slot(vcfg, store, move k2, fp, t2, 1200u64) is .Proceed)
+    commit_idempotency_slot(vcfg, store, t2, fp, CompletedEntry.Cached(CachedResponse { status: 200u16, content_type: "", headers: "", body: CachedBody.Text("last") }), 1200u64)
+    let q_all = IdempotencyScopeKey { tenant_id: .None, subject: "u", method: http.Method.Post, route_pattern: "/orders", key: "k1" }
+    assert (acquire_idempotency_slot(vcfg, store, move q_all, fp, std.sync.next_unique_id(), 5000u64) is .Proceed)
+}
+
+test "13. clock regression and u64 MAX do not trap or underflow" {
+    assert !is_expired(1000u64, 500u64, 10u64)
+    assert is_expired(0u64, std.u64.MAX, std.u64.MAX)
+    assert !is_expired(1u64, std.u64.MAX, std.u64.MAX)
+
+    let cfg = IdempotencyConfig { ttl_ns: 100u64, inflight_lease_ns: 50u64 }
+    provide { IdemTestClock, RequestCtx.Slot, IdemAppCtl.Slot, IdemTestApp, Idempotency(cfg) } {
+        RequestCtx.set_principal(Principal { subject: "alice" })
+        IdemClockCtl.set(std.u64.MAX - 10u64)
+        let r1 = idem_build_post("/orders", "", "Idempotency-Key: clk1\r\n", "{}", "/orders")
+        assert http.App.handle(mut r1).status == 201u16
+
+        // 시계가 과거로 역행해도 트랩 없이 비만료 재생된다.
+        IdemClockCtl.set(10u64)
+        let r2 = idem_build_post("/orders", "", "Idempotency-Key: clk1\r\n", "{}", "/orders")
+        let res2 = http.App.handle(mut r2)
+        assert res2.status == 201u16
+        assert res2.header(IDEMPOTENCY_REPLAYED_HEADER) == .Some("true")
+    }
+}
+
+test "14. active InFlight with inflight_lease_ns == 0 always returns 409 Conflict" {
+    let cfg = IdempotencyConfig { inflight_lease_ns: 0u64 }
+    let vcfg = validate_idempotency_config(cfg) catch { _ => {
+        assert false
+        return
+    } }
+    let store = init_idempotency_store()
+    defer std.sync.Shared.release_mutex(move store)
+    let fp = request_fingerprint(idem_build_post("/orders", "", "", "{}", "/orders"))
+    let s1 = IdempotencyScopeKey { tenant_id: .None, subject: "alice", method: http.Method.Post, route_pattern: "/orders", key: "inf1" }
+    let tok = std.sync.next_unique_id()
+    assert (acquire_idempotency_slot(vcfg, store, move s1, fp, tok, 100u64) is .Proceed)
+
+    let s2 = IdempotencyScopeKey { tenant_id: .None, subject: "alice", method: http.Method.Post, route_pattern: "/orders", key: "inf1" }
+    assert (acquire_idempotency_slot(vcfg, store, move s2, fp, std.sync.next_unique_id(), std.u64.MAX) is .Conflict409)
+    release_idempotency_slot(store, tok)
+}
+
+test "15. full middleware composition, all 4 Body variants, and IdempotencyConfigError validation" {
+    // 설정 검증 오류
+    assert (try_init_idem(IdempotencyConfig { header_name: "" }) == .Err(IdempotencyConfigError.InvalidHeaderName))
+    assert (try_init_idem(IdempotencyConfig { header_name: "bad name" }) == .Err(IdempotencyConfigError.InvalidHeaderName))
+    assert (try_init_idem(IdempotencyConfig { max_key_len: 0u64 }) == .Err(IdempotencyConfigError.ZeroMaxKeyLen))
+    assert (try_init_idem(IdempotencyConfig { ttl_ns: 0u64 }) == .Err(IdempotencyConfigError.ZeroTtl))
+    assert (try_init_idem(IdempotencyConfig { max_entries: 0u64 }) == .Err(IdempotencyConfigError.ZeroMaxEntries))
+    assert (try_init_idem(IdempotencyConfig { max_entries_per_principal: 0u64 }) == .Err(IdempotencyConfigError.ZeroMaxPerPrincipal))
+    assert (try_init_idem(IdempotencyConfig { max_total_bytes: 0u64 }) == .Err(IdempotencyConfigError.ZeroMaxTotalBytes))
+
+    // http.Body 4개 변형 재생 확인
+    let body_cfg = IdempotencyConfig {}
+    provide { IdemTestClock, RequestCtx.Slot, IdemAppCtl.Slot, IdemTestApp, Idempotency(body_cfg) } {
+        RequestCtx.set_principal(Principal { subject: "alice" })
+
+        // Empty (204)
+        IdemAppCtl.set_next_status(204u16)
+        IdemAppCtl.set_next_body_mode(1u8)
+        let e1 = idem_build_post("/orders", "", "Idempotency-Key: b-empty\r\n", "", "/orders")
+        assert http.App.handle(mut e1).status == 204u16
+        let e2 = idem_build_post("/orders", "", "Idempotency-Key: b-empty\r\n", "", "/orders")
+        let er2 = http.App.handle(mut e2)
+        assert er2.status == 204u16
+        assert er2.header(IDEMPOTENCY_REPLAYED_HEADER) == .Some("true")
+        assert (er2.body is .Empty)
+
+        // Bytes
+        IdemAppCtl.set_next_status(200u16)
+        IdemAppCtl.set_next_body_mode(2u8)
+        let y1 = idem_build_post("/orders", "", "Idempotency-Key: b-bytes\r\n", "", "/orders")
+        assert http.App.handle(mut y1).status == 200u16
+        let y2 = idem_build_post("/orders", "", "Idempotency-Key: b-bytes\r\n", "", "/orders")
+        let yr2 = http.App.handle(mut y2)
+        assert yr2.header(IDEMPOTENCY_REPLAYED_HEADER) == .Some("true")
+        match yr2.body {
+            .Bytes(v) => assert v.len() == 4u64 && v[1] == 0xFFu8
+            _ => assert false
+        }
+
+        // SizedEmpty
+        IdemAppCtl.set_next_status(200u16)
+        IdemAppCtl.set_next_body_mode(3u8)
+        let z1 = idem_build_post("/orders", "", "Idempotency-Key: b-sized\r\n", "", "/orders")
+        assert http.App.handle(mut z1).status == 200u16
+        let z2 = idem_build_post("/orders", "", "Idempotency-Key: b-sized\r\n", "", "/orders")
+        let zr2 = http.App.handle(mut z2)
+        assert zr2.header(IDEMPOTENCY_REPLAYED_HEADER) == .Some("true")
+        match zr2.body {
+            .SizedEmpty(n) => assert n == 512u64
+            _ => assert false
+        }
+        assert IdemAppCtl.count() == 3u64
+    }
+
+    // 전체 미들웨어 체인 합성: RequestId -> ProblemErrors -> BodyLimit -> AuthGuard -> RateLimit -> Idempotency -> App
+    let tokens: Vec<StaticTokenEntry> = [
+        StaticTokenEntry {
+            token: "tok-alice"
+            principal: Principal { subject: "alice", tenant_id: .Some("t1") }
+        }
+    ]
+    let auth_policy = AuthPolicy {}
+    let rl_cfg = RateLimitConfig {
+        key: RateLimitKey.PrincipalSub
+        rate: ratelimit.Rate.per_second(10u64)
+        burst: 10u64
+    }
+    let idem_cfg = IdempotencyConfig { require_key: true }
+    provide {
+        IdemTestClock
+        RequestCtx.Slot
+        Authenticator.StaticTokens(move tokens)
+        IdemAppCtl.Slot
+        IdemTestApp
+        Idempotency(idem_cfg)
+        RateLimit(rl_cfg)
+        AuthGuard(auth_policy)
+        BodyLimit(BodyLimitConfig { max_bytes: 1024u64 })
+        ProblemErrors
+        RequestId(RequestIdConfig {})
+    } {
+        let client = TestClient.new() catch { _ => {
+            assert false
+            return
+        } }
+
+        // 미인증 요청은 401로 차단된다.
+        let unauth = client.send(TestRequest.post_json("/orders", "hi"))
+        assert unauth.status() == 401u16
+
+        // 키 누락 + require_key=true는 400으로 차단된다.
+        let no_key = client.send(
+            TestRequest.post_json("/orders", "hi").with_bearer("tok-alice")
+        )
+        assert no_key.status() == 400u16
+
+        // 첫 번째 요청 201 + 두 번째 동일 키 재생 201 (Idempotent-Replayed: true)
+        let ok1 = client.send(
+            TestRequest.post_json("/orders", "hi")
+                .with_bearer("tok-alice")
+                .with_header("Idempotency-Key", "chain-1")
+                .with_header("X-Request-Id", "req-1")
+        )
+        assert ok1.status() == 201u16
+        assert ok1.header("X-Request-Id") == .Some("req-1")
+        assert ok1.header(IDEMPOTENCY_REPLAYED_HEADER).is_none()
+
+        let ok2 = client.send(
+            TestRequest.post_json("/orders", "hi")
+                .with_bearer("tok-alice")
+                .with_header("Idempotency-Key", "chain-1")
+                .with_header("X-Request-Id", "req-2")
+        )
+        assert ok2.status() == 201u16
+        assert ok2.header("X-Request-Id") == .Some("req-2")
+        assert ok2.header(IDEMPOTENCY_REPLAYED_HEADER) == .Some("true")
+        assert IdemAppCtl.count() == 1u64
+
+        // GET은 비대상 메서드로 우회된다.
+        let get1 = client.send(
+            TestRequest.get("/orders/1").with_bearer("tok-alice")
+        )
+        assert get1.status() == 201u16
+        assert IdemAppCtl.count() == 2u64
+    }
+}

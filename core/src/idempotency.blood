@@ -1,0 +1,1060 @@
+/// HTTP 변이 요청의 중복 실행을 차단하는 강화된 `Idempotency-Key` 미들웨어 레이어(`Idempotency`).
+///
+/// 왜 필요한가:
+/// 네트워크 타임아웃이나 클라이언트 재시도로 동일한 `POST`/`PUT`/`PATCH`/`DELETE` 요청이 재도착할 때
+/// 원 요청 결과를 안전하게 재생(replay)하고, 진행 중 충돌(`409`)과 페이로드 불일치(`422`)를
+/// 구분해 이중 결제·이중 생성 등의 부작용을 막기 위함이다.
+///
+/// 보안 및 신뢰 경계:
+/// - Blood의 `std.crypto.Sha256`은 pre-alpha 미감사 구현이므로 MAC·서명·비밀번호 해시가 아닌
+///   동일 요청 페이로드 핑거프린트 비교 전용으로만 사용한다.
+/// - 모든 인증 주체·키 검증·원시 헤더 스캔·SHA-256 해싱·시각 조회·하위 핸들러 호출은 뮤텍스 밖에서 수행한다.
+/// - 비시드 `std.Map` HashDoS를 피하기 위해 `max_entries <= 1024` 상한이 강제된 평면 `Vec` 슬롯을 사용한다.
+/// - 기본 설정은 미인증 요청에 fail-closed `401`로 응답하며, `bypass_unauthenticated: true`여도
+///   익명 응답은 절대 캐시하지 않고 우회한다.
+namespace pump
+
+/// `Idempotency-Key` 헤더 값의 최대 허용 바이트 길이.
+pub const MAX_IDEMPOTENCY_KEY_LEN: u64 = 128
+
+/// 완료된 멱등성 캐시 항목의 기본 유지 시간(나노초, 5분).
+pub const DEFAULT_IDEMPOTENCY_TTL_NS: u64 = 300_000_000_000u64
+
+/// 저장소에 동시에 보관할 기본 최대 항목 수.
+pub const DEFAULT_IDEMPOTENCY_MAX_ENTRIES: u64 = 512
+
+/// 뮤텍스 하 선형 스캔 시간(`O(n)`)을 유계로 보장하기 위한 저장소 절대 상한.
+pub const MAX_IDEMPOTENCY_ENTRIES: u64 = 1024
+
+/// 단일 `(tenant_id, subject)` 주체가 동시에 점유할 수 있는 기본 최대 항목 수.
+pub const DEFAULT_IDEMPOTENCY_MAX_PER_PRINCIPAL: u64 = 64
+
+/// 캐시에 본문을 그대로 보관할 단일 `2xx` 응답의 기본 최대 바이트 크기(32 KiB).
+pub const DEFAULT_MAX_CACHED_BODY_BYTES: u64 = 32 * 1024
+
+/// 저장소 전체가 소비할 수 있는 기본 최대 근사 바이트 예산(8 MiB).
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 8 * 1024 * 1024
+
+/// 캐시에 허용되는 단일 응답의 `content_type` + `headers` 합계 최대 바이트 크기.
+pub const MAX_CACHED_HEADERS_BYTES: u64 = 16_384
+
+/// 캐시 재생 응답에 부여하는 표준화 응답 헤더 이름.
+pub const IDEMPOTENCY_REPLAYED_HEADER: str = "Idempotent-Replayed"
+
+/// 핑거프린트 도메인 분리 상수(다른 해시 용도와의 충돌 방지).
+priv const FINGERPRINT_DOMAIN: str = "pump-idempotency-v1"
+
+/// 항목당 고정 메타데이터 근사 바이트 오버헤드(슬롯 구조체·32바이트 핑거프린트 등).
+priv const ENTRY_FIXED_OVERHEAD_BYTES: u64 = 64u64
+
+/// `Idempotency` 레이어 초기화 시 발생하는 설정 검증 오류.
+@derive(Copy, Eq, Show)
+pub enum IdempotencyConfigError {
+    /// `header_name`이 비어 있거나 RFC 9110 `tchar` 토큰 문자를 벗어남.
+    InvalidHeaderName
+    /// `max_key_len`이 `0`임.
+    ZeroMaxKeyLen
+    /// `ttl_ns`가 `0`임.
+    ZeroTtl
+    /// `max_entries`가 `0`임.
+    ZeroMaxEntries
+    /// `max_entries_per_principal`이 `0`임.
+    ZeroMaxPerPrincipal
+    /// `max_total_bytes`가 `0`임.
+    ZeroMaxTotalBytes
+}
+
+/// `Idempotency` 미들웨어 설정.
+///
+/// 제약:
+/// - `max_key_len`은 내부적으로 [[MAX_IDEMPOTENCY_KEY_LEN]](128) 이하로 클램프된다.
+/// - `max_entries`는 내부적으로 [[MAX_IDEMPOTENCY_ENTRIES]](1024) 이하로 클램프된다.
+/// - `inflight_lease_ns == 0`이면 활성 `InFlight` 항목을 자동 회수하지 않고 항상 `409 Conflict`로 응답한다.
+pub struct IdempotencyConfig {
+    /// 클라이언트 요청에서 멱등성 키를 읽을 헤더 이름(ASCII 대소문자 무시).
+    pub header_name: str = "Idempotency-Key"
+    /// 허용할 최대 키 바이트 길이(1..=128).
+    pub max_key_len: u64 = MAX_IDEMPOTENCY_KEY_LEN
+    /// 완료 항목 캐시 유지 시간(나노초).
+    pub ttl_ns: u64 = DEFAULT_IDEMPOTENCY_TTL_NS
+    /// 진행 중(`InFlight`) 슬롯의 임대 만료 시간(나노초). `0`이면 자동 회수 비활성화.
+    pub inflight_lease_ns: u64 = 0u64
+    /// 저장소 전체 최대 슬롯 수(1..=1024).
+    pub max_entries: u64 = DEFAULT_IDEMPOTENCY_MAX_ENTRIES
+    /// 단일 인증 주체당 최대 슬롯 수.
+    pub max_entries_per_principal: u64 = DEFAULT_IDEMPOTENCY_MAX_PER_PRINCIPAL
+    /// 본문 캐싱을 허용할 `2xx` 응답 최대 본문 바이트 크기.
+    pub max_cached_body_bytes: u64 = DEFAULT_MAX_CACHED_BODY_BYTES
+    /// 저장소 전체 근사 메모리 예산 상한(바이트).
+    pub max_total_bytes: u64 = DEFAULT_MAX_TOTAL_BYTES
+    /// `true`이면 미인증 요청에서 캐시·재생을 완전히 건너뛰고 하위 핸들러로 통과시킨다.
+    /// `false`(기본)이면 미인증 요청을 `401`로 fail-closed 거부한다.
+    pub bypass_unauthenticated: bool = false
+    /// `true`이면 대상 메서드·매칭 라우트에서 키 누락 요청을 `400`으로 거부한다.
+    pub require_key: bool = false
+    /// 멱등성 검사를 적용할 HTTP 메서드 목록.
+    pub methods: Vec<http.Method> = [http.Method.Post, http.Method.Put, http.Method.Patch, http.Method.Delete]
+}
+
+/// 순수 상태 머신 입력: 현재 슬롯 조회 상태.
+@derive(Copy, Eq, Show)
+pub enum IdempotencyStepState {
+    /// 동일 스코프 키가 저장소에 없음.
+    Absent
+    /// 동일 스코프 키의 요청이 현재 처리 중임.
+    InFlight { expired: bool }
+    /// 동일 스코프 키의 `2xx` 응답 또는 크기 초과 tombstone이 저장됨.
+    Completed { expired: bool, fingerprint_match: bool, too_large: bool }
+}
+
+/// 순수 상태 머신 출력: 미들웨어가 수행할 결정.
+@derive(Copy, Eq, Show)
+pub enum IdempotencyDecision {
+    /// 새 `InFlight` 슬롯을 확보해 하위 핸들러를 실행한다.
+    ProceedNew
+    /// 저장된 `2xx` 응답을 `Idempotent-Replayed: true`와 함께 재생한다.
+    Replay
+    /// 진행 중 충돌 또는 tombstone 재시도로 `409 Conflict`를 반환한다.
+    Conflict409
+    /// 동일 키로 다른 요청 핑거프린트가 전송되어 `422 Unprocessable Content`를 반환한다.
+    Mismatch422
+    /// 슬롯·예산 포화로 `503 Service Unavailable` + `Retry-After: 1`을 반환한다.
+    ServiceUnavailable503
+}
+
+/// 멱등성 상태 전이를 결정하는 순수 함수(`pkg/verify` 전수 검증 대상).
+///
+/// 불변식:
+/// - 만료되지 않은 `Completed`의 핑거프린트가 다르면 tombstone 여부와 무관하게 항상 `Mismatch422`를 반환한다.
+/// - 만료되지 않은 tombstone(`too_large: true`)의 핑거프린트가 일치하면 `Conflict409`를 반환해 이중 실행을 막는다.
+/// - 만료되지 않은 `InFlight`는 항상 `Conflict409`를 반환한다.
+pub fn decide_idempotency_step(state: IdempotencyStepState, can_allocate_slot: bool) -> IdempotencyDecision {
+    match state {
+        .Absent => if can_allocate_slot {
+            IdempotencyDecision.ProceedNew
+        } else {
+            IdempotencyDecision.ServiceUnavailable503
+        }
+        .InFlight { expired } => if expired {
+            IdempotencyDecision.ProceedNew
+        } else {
+            IdempotencyDecision.Conflict409
+        }
+        .Completed { expired, fingerprint_match, too_large } => {
+            if expired {
+                IdempotencyDecision.ProceedNew
+            } else if !fingerprint_match {
+                IdempotencyDecision.Mismatch422
+            } else if too_large {
+                IdempotencyDecision.Conflict409
+            } else {
+                IdempotencyDecision.Replay
+            }
+        }
+    }
+}
+
+/// `Idempotency-Key` 값이 길이 상한과 안전 문자 집합(`[A-Za-z0-9._:-]`)을 만족하는지 힙 할당 없이 검사한다.
+///
+/// CRLF, 제어 문자, 공백, 비-ASCII 바이트를 거부해 헤더 주입 및 비정규 키 충돌을 차단한다.
+pub fn is_valid_idempotency_key(key: str, max_len: u64) -> bool {
+    if max_len == 0u64 {
+        return false
+    }
+    let eff_max: u64 = if max_len > MAX_IDEMPOTENCY_KEY_LEN {
+        MAX_IDEMPOTENCY_KEY_LEN
+    } else {
+        max_len
+    }
+    let n = key.len()
+    if n == 0u64 || n > eff_max {
+        return false
+    }
+    for i in 0..n {
+        let b = key.byte(i)
+        if !is_allowed_key_byte(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// 단일 바이트가 허용된 멱등성 키 문자(`[A-Za-z0-9._:-]`)인지 검사한다.
+priv fn is_allowed_key_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '.'
+        || b == '_'
+        || b == ':'
+        || b == '-'
+}
+
+/// 클램프 및 검증을 마친 불변 설정 복사본.
+priv struct ValidatedConfig {
+    header_name: str
+    eff_max_key_len: u64
+    ttl_ns: u64
+    inflight_lease_ns: u64
+    eff_max_entries: u64
+    max_entries_per_principal: u64
+    max_cached_body_bytes: u64
+    max_total_bytes: u64
+    bypass_unauthenticated: bool
+    require_key: bool
+    methods: Vec<http.Method>
+}
+
+/// `IdempotencyConfig`의 경계값과 헤더 이름 유효성을 검증하고 상한을 클램프한다.
+priv fn validate_idempotency_config(config: IdempotencyConfig) -> ValidatedConfig fails { IdempotencyConfigError } {
+    let hdr_bytes = std.bytes.of_str(config.header_name)
+    let hdr_view: [u8] = hdr_bytes.view_of()
+    let hdr_len = hdr_view.len()
+    if hdr_len == 0u64 || http.token_end(hdr_view, 0u64, hdr_len) != hdr_len {
+        fail IdempotencyConfigError.InvalidHeaderName
+    }
+    if config.max_key_len == 0u64 {
+        fail IdempotencyConfigError.ZeroMaxKeyLen
+    }
+    if config.ttl_ns == 0u64 {
+        fail IdempotencyConfigError.ZeroTtl
+    }
+    if config.max_entries == 0u64 {
+        fail IdempotencyConfigError.ZeroMaxEntries
+    }
+    if config.max_entries_per_principal == 0u64 {
+        fail IdempotencyConfigError.ZeroMaxPerPrincipal
+    }
+    if config.max_total_bytes == 0u64 {
+        fail IdempotencyConfigError.ZeroMaxTotalBytes
+    }
+    let eff_max_key_len = if config.max_key_len > MAX_IDEMPOTENCY_KEY_LEN {
+        MAX_IDEMPOTENCY_KEY_LEN
+    } else {
+        config.max_key_len
+    }
+    let eff_max_entries = if config.max_entries > MAX_IDEMPOTENCY_ENTRIES {
+        MAX_IDEMPOTENCY_ENTRIES
+    } else {
+        config.max_entries
+    }
+    ValidatedConfig {
+        header_name: config.header_name.clone()
+        eff_max_key_len
+        ttl_ns: config.ttl_ns
+        inflight_lease_ns: config.inflight_lease_ns
+        eff_max_entries
+        max_entries_per_principal: config.max_entries_per_principal
+        max_cached_body_bytes: config.max_cached_body_bytes
+        max_total_bytes: config.max_total_bytes
+        bypass_unauthenticated: config.bypass_unauthenticated
+        require_key: config.require_key
+        methods: config.methods.clone()
+    }
+}
+
+/// 원시 헤더 스캔 결과.
+priv enum KeyExtract {
+    Absent
+    Present(str)
+    Invalid
+}
+
+/// 원시 `req.head.headers`를 줄 단위로 스캔해 중복·비정상 프레이밍·비-UTF-8 `Idempotency-Key`를 거부한다.
+///
+/// - `off`/`len`이 `rx.len()`을 벗어나면 트랩 없이 `Invalid`(`400`)를 반환한다.
+/// - 라인 내부 단독 CR, obs-fold(행 선행 공백·탭), 콜론 직전 공백·탭, 콜론 없는 비공백 라인을 거부한다.
+/// - 동일 이름 헤더가 2개 이상이면 `Invalid`(`400`)를 반환한다.
+/// - 값은 OWS 제거 후 바이트 단위로 `[A-Za-z0-9._:-]` 및 `1..=eff_max_key_len`을 검사한다.
+priv fn extract_idempotency_key(req: http.Request, header_name: str, eff_max_key_len: u64) -> KeyExtract {
+    let raw: [u8] = req.rx.view_of()
+    let raw_len: u64 = raw.len()
+    let off: u64 = req.head.headers.off.to_u64()
+    let span_len: u64 = req.head.headers.len.to_u64()
+    // 덧셈 오버플로 및 범위 초과 슬라이싱을 사전에 차단한다.
+    if off > raw_len || span_len > raw_len - off {
+        return KeyExtract.Invalid
+    }
+    let end: u64 = off + span_len
+    let count: u64 = 0u64
+    let found: Option<str> = .None
+    loop (at: u64 = off) {
+        if at >= end { break }
+        let lf: u64 = std.bytes.find_byte(raw, at, end, 10u8)
+        let line_end: u64 = if lf < end && lf > at && raw[lf - 1u64] == 13u8 {
+            lf - 1u64
+        } else {
+            lf
+        }
+        let next_at: u64 = if lf < end { lf + 1u64 } else { end }
+        if line_end > at {
+            if std.bytes.find_byte(raw, at, line_end, 13u8) < line_end {
+                return KeyExtract.Invalid
+            }
+            if raw[at] == ' ' || raw[at] == '\t' {
+                return KeyExtract.Invalid
+            }
+            let colon: u64 = std.bytes.find_byte(raw, at, line_end, 58u8)
+            if colon == at || colon >= line_end {
+                return KeyExtract.Invalid
+            }
+            if raw[colon - 1u64] == ' ' || raw[colon - 1u64] == '\t' {
+                return KeyExtract.Invalid
+            }
+            if std.bytes.eq_ignore_ascii_case(raw, at, colon, header_name) {
+                count += 1u64
+                if count >= 2u64 {
+                    return KeyExtract.Invalid
+                }
+                let val_start: u64 = colon + 1u64
+                while val_start < line_end && (raw[val_start] == ' ' || raw[val_start] == '\t') {
+                    val_start += 1u64
+                }
+                let val_end: u64 = line_end
+                while val_end > val_start && (raw[val_end - 1u64] == ' ' || raw[val_end - 1u64] == '\t') {
+                    val_end -= 1u64
+                }
+                let val_len: u64 = val_end - val_start
+                if val_len == 0u64 || val_len > eff_max_key_len {
+                    return KeyExtract.Invalid
+                }
+                for j in val_start..val_end {
+                    if !is_allowed_key_byte(raw[j]) {
+                        return KeyExtract.Invalid
+                    }
+                }
+                let key_str = match (try std.bytes.to_str(raw[val_start..val_end])).ok() {
+                    .Some(s) => s
+                    .None => return KeyExtract.Invalid
+                }
+                found = .Some(move key_str)
+            }
+        }
+        continue(next_at)
+    }
+    if count == 0u64 {
+        KeyExtract.Absent
+    } else {
+        match move found {
+            .Some(k) => KeyExtract.Present(k)
+            .None => KeyExtract.Invalid
+        }
+    }
+}
+
+/// 구분자 결합 충돌(`"a:b"+"c"` vs `"a"+"b:c"`, `None` vs `Some("")`)을 구조적으로 막는 복합 스코프 키.
+@derive(Eq)
+priv struct IdempotencyScopeKey {
+    tenant_id: Option<str>
+    subject: str
+    method: http.Method
+    route_pattern: str
+    key: str
+}
+
+/// 두 스코프 키가 동일한 `(tenant_id, subject)` 인증 주체에 속하는지 비교한다.
+priv fn same_principal(scope: IdempotencyScopeKey, tenant_id: Option<str>, subject: str) -> bool {
+    scope.tenant_id == tenant_id && scope.subject == subject
+}
+
+/// `scope`가 차지하는 근사 바이트 크기를 오버플로 포화 방식으로 계산한다.
+priv fn saturating_add(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b {
+        std.u64.MAX
+    } else {
+        a + b
+    }
+}
+
+/// 포화 뺄셈으로 `used_bytes` 언더플로 트랩을 방지한다.
+priv fn saturating_sub(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0u64 }
+}
+
+/// `IdempotencyScopeKey`의 근사 바이트 크기를 반환한다.
+priv fn scope_approx_bytes(scope: IdempotencyScopeKey) -> u64 {
+    let tlen: u64 = match scope.tenant_id {
+        .Some(t) => t.len()
+        .None => 0u64
+    }
+    let acc = saturating_add(ENTRY_FIXED_OVERHEAD_BYTES, tlen)
+    let acc = saturating_add(acc, scope.subject.len())
+    let acc = saturating_add(acc, scope.route_pattern.len())
+    saturating_add(acc, scope.key.len())
+}
+
+/// 현재 사용량에 `extra`를 더해도 `budget` 이내인지 오버플로 없이 검사한다.
+priv fn fits_budget(used: u64, extra: u64, budget: u64) -> bool {
+    used <= budget && extra <= budget - used
+}
+
+/// 8바이트 리틀엔디언 길이 접두사와 함께 바이트 슬라이스를 스트리밍 SHA-256에 주입한다.
+///
+/// 이유: 단순 연결(`"/a"+"bc"` vs `"/ab"+"c"`)에 따른 핑거프린트 경계 충돌을 차단하기 위함.
+priv fn hash_len_prefixed(mut h: std.crypto.Sha256, data: [u8]) {
+    let n = data.len()
+    let len_buf: [u8; 8] = [
+        (n & 0xFFu64).to_u8()
+        ((n >> 8u64) & 0xFFu64).to_u8()
+        ((n >> 16u64) & 0xFFu64).to_u8()
+        ((n >> 24u64) & 0xFFu64).to_u8()
+        ((n >> 32u64) & 0xFFu64).to_u8()
+        ((n >> 40u64) & 0xFFu64).to_u8()
+        ((n >> 48u64) & 0xFFu64).to_u8()
+        ((n >> 56u64) & 0xFFu64).to_u8()
+    ]
+    std.crypto.Sha256.update(mut h, len_buf[0..8])
+    std.crypto.Sha256.update(mut h, data)
+}
+
+/// ASCII 대문자를 소문자로 변환한다.
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+/// 원시 `Content-Type` 헤더에서 `;` 이전 미디어 타입만 추출해 OWS 제거 및 ASCII 소문자화한다.
+///
+/// 헤더가 없거나 비어 있으면 빈 버퍼를 반환한다.
+/// 비-UTF-8 바이트가 포함된 경우에도 트랩 없이 원본 바이트를 그대로 비교에 반영한다.
+priv fn normalize_content_type(req: http.Request) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let rx: [u8] = req.rx.view_of()
+    let span = try {
+        http.header(rx, req.head, "content-type")?
+    } catch {
+        NotFound {} => return out
+    }
+    let off = span.off.to_u64()
+    let len = span.len.to_u64()
+    if off > rx.len() || len > rx.len() - off {
+        return out
+    }
+    let end = off + len
+    let semi = std.bytes.find_byte(rx, off, end, 59u8)
+    let start = off
+    while start < semi && (rx[start] == ' ' || rx[start] == '\t') {
+        start += 1u64
+    }
+    let trimmed_end = semi
+    while trimmed_end > start && (rx[trimmed_end - 1u64] == ' ' || rx[trimmed_end - 1u64] == '\t') {
+        trimmed_end -= 1u64
+    }
+    for i in start..trimmed_end {
+        out.push_byte(ascii_lower_byte(rx[i]))
+    }
+    out
+}
+
+/// 요청의 메서드·경로·쿼리·정규화 `Content-Type`·본문을 길이 접두 스트리밍 SHA-256으로 해싱한다.
+///
+/// 주의: Blood의 `std.crypto.Sha256`은 pre-alpha 미감사 구현이며,
+/// 이 해시는 동일 키 재시도의 페이로드 동등성 비교 전용이다(MAC·서명·비밀번호 용도 금지).
+priv fn request_fingerprint(req: http.Request) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    let domain_bytes = std.bytes.of_str(FINGERPRINT_DOMAIN)
+    std.crypto.Sha256.update(mut h, domain_bytes.view_of())
+    let method_bytes = std.bytes.of_str(http.method_name(req.method()))
+    hash_len_prefixed(mut h, method_bytes.view_of())
+    hash_len_prefixed(mut h, req.path())
+    hash_len_prefixed(mut h, req.query())
+    let norm_ct = normalize_content_type(req)
+    hash_len_prefixed(mut h, norm_ct.view_of())
+    hash_len_prefixed(mut h, req.body_bytes())
+    std.crypto.Sha256.finish(mut h)
+}
+
+/// 두 32바이트 핑거프린트를 길이 검증 후 상수 시간 비교한다.
+priv fn fingerprint_matches(a: [u8; 32], b: [u8; 32]) -> bool {
+    let va: [u8] = a[0..32]
+    let vb: [u8] = b[0..32]
+    if va.len() != 32u64 || vb.len() != 32u64 {
+        return false
+    }
+    std.crypto.ct_eq_fixed(va, vb)
+}
+
+/// 시계 역행(`now_ns < origin_ns`) 및 `u64.MAX` 경계에서 트랩 없이 만료 여부를 판정한다.
+priv fn is_expired(origin_ns: u64, now_ns: u64, duration_ns: u64) -> bool {
+    if now_ns < origin_ns {
+        return false
+    }
+    (now_ns - origin_ns) >= duration_ns
+}
+
+/// `http.Body`의 실제 버퍼링된 바이트 길이를 반환한다.
+///
+/// 제약: `SizedEmpty(n)`은 실제 메모리를 점유하지 않으므로 `0`으로 계산한다.
+priv fn buffered_body_len(body: http.Body) -> u64 {
+    match body {
+        .Empty => 0u64
+        .Text(s) => s.len()
+        .Bytes(v) => v.len()
+        .SizedEmpty(_) => 0u64
+    }
+}
+
+/// 캐시에 보관할 응답 본문 복제본(`http.Body` 전체 4개 변형 대응).
+priv enum CachedBody {
+    Empty
+    Text(str)
+    Bytes(Vec<u8>)
+    SizedEmpty(u64)
+}
+
+/// `CachedBody`의 근사 바이트 크기.
+priv fn cached_body_bytes(body: CachedBody) -> u64 {
+    match body {
+        .Empty | .SizedEmpty(_) => 0u64
+        .Text(s) => s.len()
+        .Bytes(v) => v.len()
+    }
+}
+
+/// `http.Body`를 `CachedBody`로 복제한다.
+priv fn clone_http_body(body: http.Body) -> CachedBody {
+    match body {
+        .Empty => CachedBody.Empty
+        .Text(s) => CachedBody.Text(s.clone())
+        .Bytes(v) => CachedBody.Bytes(v.clone())
+        .SizedEmpty(n) => CachedBody.SizedEmpty(n)
+    }
+}
+
+/// `CachedBody`를 `http.Body`로 복제 변환한다.
+priv fn clone_cached_body(body: CachedBody) -> http.Body {
+    match body {
+        .Empty => http.Body.Empty
+        .Text(s) => http.Body.Text(s.clone())
+        .Bytes(v) => http.Body.Bytes(v.clone())
+        .SizedEmpty(n) => http.Body.SizedEmpty(n)
+    }
+}
+
+/// 허용 목록 필터를 통과한 캐시 가능 `2xx` 응답 스냅샷.
+priv struct CachedResponse {
+    status: u16
+    content_type: str
+    headers: str
+    body: CachedBody
+}
+
+/// `CachedResponse`의 근사 바이트 크기.
+priv fn cached_response_bytes(resp: CachedResponse) -> u64 {
+    let acc = saturating_add(resp.content_type.len(), resp.headers.len())
+    saturating_add(acc, cached_body_bytes(resp.body))
+}
+
+/// `CachedResponse`로부터 `Idempotent-Replayed: true` 헤더가 포함된 `http.Response`를 복원한다.
+priv fn build_replay_response(resp: CachedResponse) -> http.Response {
+    let base = http.Response {
+        status: resp.status
+        content_type: resp.content_type.clone()
+        headers: resp.headers.clone()
+        body: clone_cached_body(resp.body)
+    }
+    base.with_header(IDEMPOTENCY_REPLAYED_HEADER, "true")
+}
+
+/// 캐시 재생 시 복사를 허용하는 안전한 표현 헤더 허용 목록.
+///
+/// `Set-Cookie`, `WWW-Authenticate`, `Authorization`, `Proxy-Authorization`, `X-Api-Key`,
+/// `Cookie`, `Date`, `X-Request-Id`, `Connection`, `Transfer-Encoding`, `Content-Length`,
+/// `Retry-After`, `Clear-Site-Data`, `Alt-Svc` 등은 모두 제외된다.
+priv fn is_allowed_replay_header(raw: [u8], name_start: u64, name_end: u64) -> bool {
+    std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "location")
+        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "etag")
+        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "last-modified")
+        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-language")
+        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-location")
+        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-encoding")
+}
+
+/// 응답의 원시 `headers` 문자열에서 허용 목록에 포함된 표현 헤더 라인만 추려낸다.
+priv fn filter_replay_headers(headers: str) -> str {
+    let src_bytes = std.bytes.of_str(headers)
+    let raw: [u8] = src_bytes.view_of()
+    let end: u64 = raw.len()
+    let out = std.bytes.Bytes.new()
+    loop (at: u64 = 0u64) {
+        if at >= end { break }
+        let lf: u64 = std.bytes.find_byte(raw, at, end, 10u8)
+        let line_end: u64 = if lf < end && lf > at && raw[lf - 1u64] == 13u8 {
+            lf - 1u64
+        } else {
+            lf
+        }
+        let next_at: u64 = if lf < end { lf + 1u64 } else { end }
+        if line_end > at && std.bytes.find_byte(raw, at, line_end, 13u8) >= line_end {
+            let colon: u64 = std.bytes.find_byte(raw, at, line_end, 58u8)
+            if colon > at && colon < line_end && is_allowed_replay_header(raw, at, colon) {
+                out.push_bytes(raw[at..line_end])
+                out.push_str("\r\n")
+            }
+        }
+        continue(next_at)
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// 응답의 캐시 적격성 판정 결과.
+priv enum CacheBuild {
+    /// `2xx`가 아닌 응답(롤백 후 비캐시 반환).
+    Uncacheable
+    /// 본문 또는 헤더 크기 상한을 초과한 `2xx` 응답(tombstone 저장).
+    TooLarge
+    /// 캐시 가능한 `2xx` 응답 스냅샷.
+    Cached(CachedResponse)
+}
+
+/// 뮤텍스 밖에서 응답을 검증·필터링·복제해 캐시 적격 결과를 만든다.
+priv fn build_cached_response(res: http.Response, max_cached_body_bytes: u64) -> CacheBuild {
+    if res.status < 200u16 || res.status > 299u16 {
+        return CacheBuild.Uncacheable
+    }
+    if buffered_body_len(res.body) > max_cached_body_bytes {
+        return CacheBuild.TooLarge
+    }
+    let ct_len = res.content_type.len()
+    let hdr_len = res.headers.len()
+    if ct_len > MAX_CACHED_HEADERS_BYTES || hdr_len > MAX_CACHED_HEADERS_BYTES - ct_len {
+        return CacheBuild.TooLarge
+    }
+    let safe_headers = filter_replay_headers(res.headers)
+    let cached = CachedResponse {
+        status: res.status
+        content_type: res.content_type.clone()
+        headers: move safe_headers
+        body: clone_http_body(res.body)
+    }
+    CacheBuild.Cached(move cached)
+}
+
+/// 완료된 항목의 페이로드 상태(응답 본문 보관 또는 크기 초과 tombstone).
+priv enum CompletedEntry {
+    Cached(CachedResponse)
+    TooLarge
+}
+
+/// 단일 슬롯의 생명주기 상태.
+priv enum SlotState {
+    InFlight { token: u64, started_ns: u64 }
+    Completed { fingerprint: [u8; 32], entry: CompletedEntry, completed_ns: u64, seq: u64 }
+}
+
+/// 저장소 내 단일 멱등성 슬롯.
+priv struct IdempotencySlot {
+    scope: IdempotencyScopeKey
+    approx_bytes: u64
+    state: SlotState
+}
+
+/// 뮤텍스로 보호되는 멱등성 저장소 내부 상태.
+priv struct IdempotencyStore {
+    slots: Vec<IdempotencySlot>
+    used_bytes: u64
+    next_seq: u64
+}
+
+/// 빈 멱등성 저장소 뮤텍스를 생성한다.
+///
+/// 제약: `layer` 본문의 `let` 초기화 식 제약을 피하고 `Shared` 자동 해제를 유지하기 위해
+/// `ValidatedConfig`와 분리된 `Shared<Mutex<IdempotencyStore>>`로 반환한다.
+priv fn init_idempotency_store() -> std.sync.Shared<std.sync.Mutex<IdempotencyStore>> {
+    std.sync.Shared.new_mutex(IdempotencyStore {
+        slots: []
+        used_bytes: 0u64
+        next_seq: 0u64
+    })
+}
+
+/// 슬롯을 `swap_remove`로 제거하고 `used_bytes`를 포화 뺄셈으로 회수한다.
+///
+/// 인덱스가 유효해 제거에 성공하면 `true`, 범위 밖이면 `false`를 반환한다.
+priv fn remove_slot(mut store: IdempotencyStore, idx: u64) -> bool {
+    try {
+        let removed = store.slots.swap_remove(idx)?
+        store.used_bytes = saturating_sub(store.used_bytes, removed.approx_bytes)
+        true
+    } catch {
+        NotFound {} => false
+    }
+}
+
+/// HTTP 메서드가 미들웨어 적용 대상 목록에 포함되는지 검사한다.
+priv fn is_method_enabled(methods: Vec<http.Method>, method: http.Method) -> bool {
+    for m in methods {
+        if m == method {
+            return true
+        }
+    }
+    false
+}
+
+/// 1단계: 만료된 `Completed`와 (임대 활성화 시) 오래된 `InFlight`를 `swap_remove`로 정리한다.
+///
+/// 단일 패스 `swap_remove`의 인덱스 앨리어싱 버그를 원천 차단하기 위해
+/// 조회 패스와 분리하고, 삭제 시에는 인덱스 `i`를 증가시키지 않는다.
+priv fn prune_expired_slots(mut store: IdempotencyStore, now_ns: u64, ttl_ns: u64, inflight_lease_ns: u64) {
+    let i: u64 = 0u64
+    while i < store.slots.len() {
+        let expired = match store.slots[i].state {
+            .InFlight { started_ns, .. } =>
+                inflight_lease_ns > 0u64 && is_expired(started_ns, now_ns, inflight_lease_ns)
+            .Completed { completed_ns, .. } =>
+                is_expired(completed_ns, now_ns, ttl_ns)
+        }
+        if expired {
+            if !remove_slot(mut store, i) {
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// 지정한 조건(`principal_only`이면 동일 주체)에 맞는 가장 오래된 `Completed` 슬롯 인덱스를 찾는다.
+priv fn find_oldest_completed(
+    store: IdempotencyStore,
+    principal_only: bool,
+    tenant_id: Option<str>,
+    subject: str
+) -> Option<u64> {
+    let best_idx: Option<u64> = .None
+    let best_seq: u64 = std.u64.MAX
+    let n = store.slots.len()
+    for i in 0..n {
+        if principal_only && !same_principal(store.slots[i].scope, tenant_id, subject) {
+            continue
+        }
+        match store.slots[i].state {
+            .Completed { seq, .. } => {
+                if best_idx is .None || seq < best_seq {
+                    best_idx = .Some(i)
+                    best_seq = seq
+                }
+            }
+            .InFlight { .. } => {}
+        }
+    }
+    best_idx
+}
+
+/// 저장소 임계 구역의 획득·조회 결과.
+priv enum AcquireOutcome {
+    Proceed
+    Replay(http.Response)
+    Conflict409
+    Mismatch422
+    ServiceUnavailable503
+}
+
+/// 2패스 정리·조회 및 슬롯 확보를 단일 짧은 뮤텍스 임계 구역에서 수행한다.
+priv fn acquire_idempotency_slot(
+    cfg: ValidatedConfig,
+    store_mutex: std.sync.Shared<std.sync.Mutex<IdempotencyStore>>,
+    move scope: IdempotencyScopeKey,
+    req_fp: [u8; 32],
+    token: u64,
+    now_ns: u64
+) -> AcquireOutcome {
+    let scope_bytes = scope_approx_bytes(scope)
+    let tenant_for_cmp = scope.tenant_id.clone()
+    let subject_for_cmp = scope.subject.clone()
+    std.sync.Shared.with_mutex(store_mutex) { mut store =>
+        // 1패스: 만료 항목을 모두 제거한다.
+        prune_expired_slots(mut store, now_ns, cfg.ttl_ns, cfg.inflight_lease_ns)
+
+        // 2패스(읽기 전용): 동일 스코프 슬롯과 동일 주체 점유 수를 계산한다.
+        let matched_idx: Option<u64> = .None
+        let principal_count: u64 = 0u64
+        let n = store.slots.len()
+        for i in 0..n {
+            if same_principal(store.slots[i].scope, tenant_for_cmp, subject_for_cmp) {
+                principal_count += 1u64
+            }
+            if matched_idx is .None && store.slots[i].scope == scope {
+                matched_idx = .Some(i)
+            }
+        }
+
+        if matched_idx is .Some(idx) {
+            match store.slots[idx].state {
+                .InFlight { .. } => {
+                    let dec = decide_idempotency_step(IdempotencyStepState.InFlight { expired: false }, true)
+                    match dec {
+                        .Conflict409 => AcquireOutcome.Conflict409
+                        .ProceedNew | .Replay | .Mismatch422 | .ServiceUnavailable503 => AcquireOutcome.Conflict409
+                    }
+                }
+                .Completed { fingerprint, entry, .. } => {
+                    let fp_match = fingerprint_matches(fingerprint, req_fp)
+                    let is_too_large = entry is .TooLarge
+                    let dec = decide_idempotency_step(
+                        IdempotencyStepState.Completed {
+                            expired: false
+                            fingerprint_match: fp_match
+                            too_large: is_too_large
+                        },
+                        true
+                    )
+                    match dec {
+                        .Mismatch422 => AcquireOutcome.Mismatch422
+                        .Conflict409 => AcquireOutcome.Conflict409
+                        .Replay => match entry {
+                            .Cached(resp) => AcquireOutcome.Replay(build_replay_response(resp))
+                            .TooLarge => AcquireOutcome.Conflict409
+                        }
+                        .ProceedNew | .ServiceUnavailable503 => AcquireOutcome.Conflict409
+                    }
+                }
+            }
+        } else {
+            // 동일 주체 상한 초과 시 타 주체 캐시를 건드리지 않고 본인 Completed만 퇴거한다.
+            while principal_count >= cfg.max_entries_per_principal {
+                let .Some(ev_idx) = find_oldest_completed(store, true, tenant_for_cmp, subject_for_cmp) else {
+                    break
+                }
+                if !remove_slot(mut store, ev_idx) {
+                    break
+                }
+                principal_count -= 1u64
+            }
+            if principal_count >= cfg.max_entries_per_principal {
+                return AcquireOutcome.ServiceUnavailable503
+            }
+
+            // 전역 슬롯 수 또는 총 바이트 예산이 부족하면 가장 오래된 Completed부터 퇴거한다.
+            while store.slots.len() >= cfg.eff_max_entries
+                || !fits_budget(store.used_bytes, scope_bytes, cfg.max_total_bytes) {
+                let .Some(ev_idx) = find_oldest_completed(store, false, .None, "") else {
+                    break
+                }
+                if !remove_slot(mut store, ev_idx) {
+                    break
+                }
+            }
+
+            let can_alloc = principal_count < cfg.max_entries_per_principal
+                && store.slots.len() < cfg.eff_max_entries
+                && fits_budget(store.used_bytes, scope_bytes, cfg.max_total_bytes)
+            match decide_idempotency_step(IdempotencyStepState.Absent, can_alloc) {
+                .ProceedNew => {
+                    store.slots.push(IdempotencySlot {
+                        scope: move scope
+                        approx_bytes: scope_bytes
+                        state: SlotState.InFlight { token, started_ns: now_ns }
+                    })
+                    store.used_bytes = saturating_add(store.used_bytes, scope_bytes)
+                    AcquireOutcome.Proceed
+                }
+                .ServiceUnavailable503
+                | .Replay
+                | .Conflict409
+                | .Mismatch422 => AcquireOutcome.ServiceUnavailable503
+            }
+        }
+    }
+}
+
+/// 진행 중(`InFlight`) 슬롯이 여전히 동일 `token`일 때만 완료 상태(또는 tombstone)로 전이한다.
+///
+/// 임대 만료 후 다른 요청이 동일 키를 재할당한 ABA 상황에서
+/// 늦은 커밋이 새 요청의 활성 슬롯을 덮어쓰는 것을 방지한다.
+priv fn commit_idempotency_slot(
+    cfg: ValidatedConfig,
+    store_mutex: std.sync.Shared<std.sync.Mutex<IdempotencyStore>>,
+    token: u64,
+    fingerprint: [u8; 32],
+    move entry: CompletedEntry,
+    completed_ns: u64
+) {
+    let extra_bytes: u64 = match entry {
+        .TooLarge => 0u64
+        .Cached(resp) => cached_response_bytes(resp)
+    }
+    std.sync.Shared.with_mutex(store_mutex) { mut store =>
+        let found_idx: Option<u64> = .None
+        let n = store.slots.len()
+        for i in 0..n {
+            if store.slots[i].state is .InFlight { token: t, .. } {
+                if t == token {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+        }
+        let .Some(idx) = found_idx else {
+            return
+        }
+        // 예산이 부족하면 가장 오래된 Completed 항목을 퇴거한다(현재 idx는 InFlight이므로 안전).
+        if extra_bytes > 0u64 {
+            while !fits_budget(store.used_bytes, extra_bytes, cfg.max_total_bytes) {
+                let .Some(ev_idx) = find_oldest_completed(store, false, .None, "") else {
+                    break
+                }
+                let last_idx = store.slots.len() - 1u64
+                if !remove_slot(mut store, ev_idx) {
+                    break
+                }
+                // swap_remove는 마지막 원소를 ev_idx로 옮기므로 idx가 마지막이었을 때만 위치를 갱신한다.
+                if idx == last_idx {
+                    idx = ev_idx
+                }
+            }
+        }
+        // swap_remove 이후 idx는 여전히 동일 InFlight 슬롯을 가리킨다.
+        let seq = store.next_seq
+        store.next_seq = saturating_add(store.next_seq, 1u64)
+        let base_bytes = store.slots[idx].approx_bytes
+        let is_too_large = entry is .TooLarge
+        if !is_too_large && fits_budget(store.used_bytes, extra_bytes, cfg.max_total_bytes) {
+            store.slots[idx].approx_bytes = saturating_add(base_bytes, extra_bytes)
+            store.used_bytes = saturating_add(store.used_bytes, extra_bytes)
+            store.slots[idx].state = SlotState.Completed {
+                fingerprint
+                entry: move entry
+                completed_ns
+                seq
+            }
+        } else {
+            // 예산 초과 시에도 기존 InFlight 슬롯 바이트를 재활용해 tombstone으로 이중 실행을 막는다.
+            store.slots[idx].state = SlotState.Completed {
+                fingerprint
+                entry: CompletedEntry.TooLarge
+                completed_ns
+                seq
+            }
+        }
+    }
+}
+
+/// 진행 중(`InFlight`) 슬롯이 여전히 동일 `token`일 때만 제거해 롤백한다.
+///
+/// 이미 커밋된 `Completed` 슬롯이나 재할당된 새 `InFlight` 슬롯은 건드리지 않는다.
+priv fn release_idempotency_slot(
+    store_mutex: std.sync.Shared<std.sync.Mutex<IdempotencyStore>>,
+    token: u64
+) {
+    std.sync.Shared.with_mutex(store_mutex) { mut store =>
+        let found_idx: Option<u64> = .None
+        let n = store.slots.len()
+        for i in 0..n {
+            if store.slots[i].state is .InFlight { token: t, .. } {
+                if t == token {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+        }
+        let .Some(idx) = found_idx else {
+            return
+        }
+        let _removed = remove_slot(mut store, idx)
+    }
+}
+
+/// 강화된 `Idempotency-Key` 중복 실행 방지 `http.App` 미들웨어 레이어.
+///
+/// 배치 규칙:
+/// - `AuthGuard` 안쪽(`provide` 오른쪽)에 배치해 `RequestCtx.principal_subject()`/`principal_tenant_id()`가
+///   채워진 상태에서 주체·테넌트 격리가 적용되도록 해야 한다.
+/// - `bypass_unauthenticated: false`(기본)에서는 미인증 요청을 `401`로 거부한다.
+/// - `bypass_unauthenticated: true`이면 미인증 요청에서 캐시·재생을 완전히 건너뛴다.
+///
+/// 락 경계:
+/// - 주체 조회, 원시 헤더 스캔, SHA-256 핑거프린트, 시각 조회, 하위 `http.App.handle`,
+///   응답 필터링·복제는 모두 뮤텍스 밖에서 수행한다.
+/// - 커밋과 `defer` 해제는 단조 증가 `token`이 일치하는 `InFlight` 슬롯에만 작용해 ABA를 방지한다.
+pub layer Idempotency(config: IdempotencyConfig): http.App needs { http.App, RequestCtx, std.sys.Clock } fails { IdempotencyConfigError } {
+    let cfg: ValidatedConfig = validate_idempotency_config(config)?
+    let store: std.sync.Shared<std.sync.Mutex<IdempotencyStore>> = init_idempotency_store()
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let method = req.method()
+        if !is_method_enabled(cfg.methods, method) {
+            return http.App.handle(mut req)
+        }
+        let matched_pattern: str = match req.route_pattern() {
+            .Some(pat) => if req.match_status == 200u16 {
+                pat.to_owned()
+            } else {
+                return http.App.handle(mut req)
+            }
+            .None => return http.App.handle(mut req)
+        }
+
+        // 미인증 요청은 fail-closed 401로 차단하거나 bypass_unauthenticated 시 캐시 없이 통과시킨다.
+        let subject: str = match move RequestCtx.principal_subject() {
+            .Some(sub) => {
+                if sub.is_empty() {
+                    if cfg.bypass_unauthenticated {
+                        return http.App.handle(mut req)
+                    }
+                    return http.Response.status_problem(401u16)
+                }
+                sub
+            }
+            .None => {
+                if cfg.bypass_unauthenticated {
+                    return http.App.handle(mut req)
+                }
+                return http.Response.status_problem(401u16)
+            }
+        }
+        let tenant_id: Option<str> = RequestCtx.principal_tenant_id()
+
+        let key: str = match move extract_idempotency_key(req, cfg.header_name, cfg.eff_max_key_len) {
+            .Absent => {
+                if cfg.require_key {
+                    return http.Response.status_problem(400u16)
+                }
+                return http.App.handle(mut req)
+            }
+            .Invalid => return http.Response.status_problem(400u16)
+            .Present(k) => k
+        }
+
+        let req_fp = request_fingerprint(req)
+        let now_ns = std.sys.Clock.now()
+        let token = std.sync.next_unique_id()
+        let scope = IdempotencyScopeKey {
+            tenant_id
+            subject
+            method
+            route_pattern: matched_pattern
+            key
+        }
+        match move acquire_idempotency_slot(cfg, store, move scope, req_fp, token, now_ns) {
+            .Proceed => {}
+            .Replay(res) => return res
+            .Conflict409 => return http.Response.status_problem(409u16)
+            .Mismatch422 => return http.Response.status_problem(422u16)
+            .ServiceUnavailable503 =>
+                return http.Response.status_problem(503u16).with_header("Retry-After", "1")
+        }
+
+        // 커밋 후에는 슬롯이 Completed로 바뀌므로 release_idempotency_slot은 안전하게 no-op이 된다.
+        defer release_idempotency_slot(store, token)
+
+        let res = http.App.handle(mut req)
+        let cache_build = build_cached_response(res, cfg.max_cached_body_bytes)
+        match move cache_build {
+            .Uncacheable => res
+            .TooLarge => {
+                let completed_ns = std.sys.Clock.now()
+                commit_idempotency_slot(cfg, store, token, req_fp, CompletedEntry.TooLarge, completed_ns)
+                res
+            }
+            .Cached(cached) => {
+                let completed_ns = std.sys.Clock.now()
+                commit_idempotency_slot(cfg, store, token, req_fp, CompletedEntry.Cached(move cached), completed_ns)
+                res
+            }
+        }
+    }
+}
