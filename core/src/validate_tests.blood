@@ -171,6 +171,9 @@ test "Validator.uuid accepts lower/upper hex and rejects wrong length, dash, or 
     assert ok.is_ok()
     expect_finish_ok(move ok)
 
+    let utf8_36 = "550e8400-e29b-41d4-a716-446655440한"
+    assert utf8_36.len() == 36
+
     let bad = Validator.new()
     bad.uuid("empty", "")
     bad.uuid("short", "550e8400-e29b-41d4-a716-44665544000")
@@ -182,9 +185,10 @@ test "Validator.uuid accepts lower/upper hex and rejects wrong length, dash, or 
     bad.uuid("non_hex", "550e8400-e29b-41d4-a716-44665544000g")
     bad.uuid("extra_dash", "550e8400-e29b-41d4-a716-44665544000-")
     bad.uuid("utf8", "550e8400-e29b-41d4-a716-44665544000한")
-    assert bad.len() == 10
+    bad.uuid("utf8_exact_36", utf8_36)
+    assert bad.len() == 11
     let err = expect_finish_err(move bad)
-    assert err.issues.len() == 10
+    assert err.issues.len() == 11
     assert err.issues[0].code == "invalid_uuid"
 }
 
@@ -199,9 +203,16 @@ test "Validator.email enforces length, @, domain labels, and blocks injection by
     let email255 = "${email254}f"
     assert email255.len() == 255
 
+    let label63 = "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    assert label63.len() == 63
+    let label64 = "${label63}c"
+    assert label64.len() == 64
+
     let ok = Validator.new()
     ok.email("min", "a@b.c")
     ok.email("std", "user.name+tag@sub-1.example.com")
+    ok.email("upper", "User@Example.COM")
+    ok.email("label63", "a@$label63.com")
     ok.email("local64", "$local64@b.c")
     ok.email("max254", email254)
     assert ok.is_ok()
@@ -215,6 +226,7 @@ test "Validator.email enforces length, @, domain labels, and blocks injection by
     bad.email("no_domain", "a@")
     bad.email("local65", "$local65@b.c")
     bad.email("over254", email255)
+    bad.email("label64", "a@$label64.com")
     bad.email("short_domain", "a@b.")
     bad.email("no_dot", "a@localhost")
     bad.email("lead_dot", "a@.b.c")
@@ -224,6 +236,15 @@ test "Validator.email enforces length, @, domain labels, and blocks injection by
     bad.email("trail_dash", "a@b-.c")
     bad.email("label_lead_dash", "a@b.-c")
     bad.email("label_trail_dash", "a@b.c-")
+    bad.email("domain_dollar", "a@b$$c.com")
+    bad.email("domain_bang", "a@b!c.com")
+    bad.email("domain_underscore", "a@b_c.com")
+    bad.email("domain_angle", "a@b<x>.com")
+    bad.email("domain_colon", "a@b:80.com")
+    bad.email("local_lead_dot", ".a@b.com")
+    bad.email("local_trail_dot", "a.@b.com")
+    bad.email("local_double_dot", "a..b@c.d")
+    bad.email("local_quote", "a\"b@c.d")
     bad.email("space", "a b@c.d")
     bad.email("crlf", "a\r\n@c.d")
     bad.email("nul", "a\0@c.d")
@@ -231,9 +252,9 @@ test "Validator.email enforces length, @, domain labels, and blocks injection by
     bad.email("del", "a\x7f@c.d")
     bad.email("non_ascii_local", "한@c.d")
     bad.email("non_ascii_domain", "a@한.d")
-    assert bad.len() == 23
+    assert bad.len() == 33
     let err = expect_finish_err(move bad)
-    assert err.issues.len() == 23
+    assert err.issues.len() == 33
     assert err.issues[0].code == "invalid_email"
 }
 
@@ -266,7 +287,7 @@ test "Validator caps stored issues at MAX_VALIDATION_ISSUES while tracking total
     }
     assert !v.is_ok()
     assert v.len() == 64
-    assert v.total_issues == 100
+    assert v.total_issues() == 100
     let err = expect_finish_err(move v, "batch failed")
     assert err.detail == "batch failed"
     assert err.issues.len() == 64

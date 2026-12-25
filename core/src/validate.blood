@@ -14,7 +14,7 @@ pub struct Validator {
     /// 상한 내에서 보관된 필드별 검증 오류 목록.
     priv issues: Vec<FieldIssue> = []
     /// 상한 초과분을 포함해 누적된 전체 검증 실패 건수(`std.u64.MAX` 포화).
-    pub total_issues: u64 = 0
+    priv total_issues: u64 = 0
 }
 
 /// ASCII 16진수 문자(`[0-9a-fA-F]`) 여부를 판별한다.
@@ -22,12 +22,33 @@ priv fn is_ascii_hex(b: u8) -> bool {
     (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
+/// RFC 5322 dot-atom 로컬 파트의 `atext` 바이트 여부를 판별한다.
+///
+/// 점(`'.'`)은 선두·말미·연속 여부를 별도로 검사하므로 호출자에서 처리한다.
+priv fn is_email_atext(b: u8) -> bool {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+        return true
+    }
+    match b {
+        '!' | '#' | '$' | '%' | '&' | 0x27 | '*' | '+' | '-' | '/' => true
+        '=' | '?' | '^' | '_' | '`' | '{' | '|' | '}' | '~' => true
+        _ => false
+    }
+}
+
+/// RFC 1035/1123 도메인 라벨 허용 바이트(`[A-Za-z0-9-]`) 여부를 판별한다.
+///
+/// 언더스코어(`'_'`), 콜론(`':'`), 셸·HTML 특수문자를 배제해 하위 호스트명 파서의 해석 차이를 막는다.
+priv fn is_domain_label_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+}
+
 /// 이메일 형식을 정규식 없이 단일 O(n) 바이트 스캔으로 검증한다.
 ///
 /// 제약:
 /// - 전체 길이 1-254 바이트, 모든 바이트는 공백 제외 출력 가능 ASCII(`0x21..=0x7E`).
-/// - 정확히 하나의 `'@'`로 나뉘며 로컬 파트는 1-64 바이트.
-/// - 도메인 파트는 3 바이트 이상이고 하나 이상의 `'.'`을 포함하며, 빈 라벨(`..`)과 라벨 선두·말미 `'.'`·`'-'`를 거부한다.
+/// - 정확히 하나의 `'@'`로 나뉘며 로컬 파트는 1-64 바이트의 RFC 5322 dot-atom(선두·말미 `'.'` 및 `..` 금지).
+/// - 도메인 파트는 3 바이트 이상, 하나 이상의 `'.'` 포함, 각 라벨은 1-63 바이트의 `[A-Za-z0-9-]`(선두·말미 `'-'` 금지).
 priv fn is_valid_email(value: str) -> bool {
     let n = value.len()
     if n == 0 || n > 254 {
@@ -35,6 +56,7 @@ priv fn is_valid_email(value: str) -> bool {
     }
     let seen_at = false
     let local_len: u64 = 0
+    let local_prev_dot = false
     let domain_len: u64 = 0
     let label_len: u64 = 0
     let label_prev: u8 = 0
@@ -46,11 +68,22 @@ priv fn is_valid_email(value: str) -> bool {
             return false
         }
         if b == '@' {
-            if seen_at || local_len == 0 || local_len > 64 {
+            if seen_at || local_len == 0 || local_len > 64 || local_prev_dot {
                 return false
             }
             seen_at = true
         } else if !seen_at {
+            if b == '.' {
+                if local_len == 0 || local_prev_dot {
+                    return false
+                }
+                local_prev_dot = true
+            } else {
+                if !is_email_atext(b) {
+                    return false
+                }
+                local_prev_dot = false
+            }
             local_len += 1
             if local_len > 64 {
                 return false
@@ -65,10 +98,17 @@ priv fn is_valid_email(value: str) -> bool {
                 label_len = 0
                 label_prev = 0
             } else {
+                if !is_domain_label_byte(b) {
+                    return false
+                }
                 if label_len == 0 && b == '-' {
                     return false
                 }
                 label_len += 1
+                // RFC 1035 DNS 라벨 상한(63바이트)을 초과하면 거부한다.
+                if label_len > 63u64 {
+                    return false
+                }
                 label_prev = b
             }
         }
@@ -91,9 +131,14 @@ pub fn Validator.is_ok(v: Validator) -> bool {
 
 /// 내부에 보관된 검증 실패 항목 수를 반환한다(최대 [[MAX_VALIDATION_ISSUES]]).
 ///
-/// 상한을 초과한 전체 발생 횟수는 `v.total_issues`로 확인한다.
+/// 상한을 초과한 전체 발생 횟수는 `v.total_issues()`로 확인한다.
 pub fn Validator.len(v: Validator) -> u64 {
     v.issues.len()
+}
+
+/// 상한 초과분을 포함해 누적된 전체 검증 실패 건수를 반환한다(`std.u64.MAX` 포화).
+pub fn Validator.total_issues(v: Validator) -> u64 {
+    v.total_issues
 }
 
 /// 검증 실패 1건을 기록한다.
