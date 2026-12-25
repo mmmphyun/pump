@@ -207,8 +207,8 @@ def recv_http_response(sock: socket.socket, timeout: float = 5.0) -> Tuple[int, 
                     k, v = line.split(":", 1)
                     kl = k.strip().lower()
                     vs = v.strip()
-                    if kl == "transfer-encoding" and "chunked" in vs.lower():
-                        raise AssertionError("unexpected chunked response on in-flight POST")
+                    if kl == "transfer-encoding":
+                        raise AssertionError(f"unexpected Transfer-Encoding in response: {vs!r}")
                     if kl == "content-length":
                         if seen_cl:
                             raise AssertionError("duplicate Content-Length in response")
@@ -222,7 +222,13 @@ def recv_http_response(sock: socket.socket, timeout: float = 5.0) -> Tuple[int, 
         raise AssertionError(f"incomplete HTTP response headers: {bytes(buf)!r}")
     head_lines = buf[: header_end - 4].decode("iso-8859-1").split("\r\n")
     parts = head_lines[0].split(" ", 2)
-    if len(parts) < 2 or not parts[1].isascii() or not parts[1].isdigit():
+    if (
+        len(parts) < 2
+        or not parts[0].startswith("HTTP/1.")
+        or len(parts[1]) != 3
+        or not parts[1].isascii()
+        or not parts[1].isdigit()
+    ):
         raise AssertionError(f"malformed status line: {head_lines[0]!r}")
     status = int(parts[1])
     headers: Dict[str, str] = {}
@@ -255,36 +261,37 @@ def verify_inflight_sigterm_drain(port: int, proc: subprocess.Popen[bytes], err_
         f"\r\n"
     ).encode("ascii")
 
-    # Socket A holds an in-flight POST request in PHASE_READING with body withheld.
+    # Socket A holds an in-flight POST request with body withheld.
     sock_a = socket.create_connection(("127.0.0.1", port), timeout=5)
-    # Socket B stays open across SIGTERM to observe live /readyz flipping from 200 to 503.
-    conn_b = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    # Socket B holds an in-flight GET /readyz missing its final CRLF so begin_drain_core
+    # marks it close_after_write instead of closing it as an idle keep-alive socket.
+    sock_b = socket.create_connection(("127.0.0.1", port), timeout=5)
+    readyz_head = (
+        f"GET /readyz HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{port}\r\n"
+        f"Connection: keep-alive\r\n"
+    ).encode("ascii")
     try:
         sock_a.sendall(raw_head)
+        sock_b.sendall(readyz_head)
         time.sleep(0.05)
-
-        conn_b.request("GET", "/readyz")
-        res_before = conn_b.getresponse()
-        body_before = res_before.read()
-        assert res_before.status == 200, f"pre-SIGTERM /readyz status={res_before.status} body={body_before!r}"
-        assert not res_before.will_close, "expected keep-alive on pre-SIGTERM /readyz"
 
         proc.send_signal(signal.SIGTERM)
         time.sleep(0.25)
-        assert proc.poll() is None, f"server exited while request was in-flight (rc={proc.returncode})"
+        assert proc.poll() is None, f"server exited while requests were in-flight (rc={proc.returncode})"
 
-        conn_b.request("GET", "/readyz")
-        res_drain = conn_b.getresponse()
-        body_drain = res_drain.read()
-        assert res_drain.status == 503, f"draining /readyz status={res_drain.status} body={body_drain!r}"
-        assert res_drain.headers.get("Cache-Control") == "no-store", (
-            f"draining /readyz Cache-Control={res_drain.headers.get('Cache-Control')!r}"
+        # Finish Socket B's /readyz request: must immediately observe Draining (503).
+        sock_b.sendall(b"\r\n")
+        status_b, headers_b, body_b = recv_http_response(sock_b, timeout=5.0)
+        assert status_b == 503, f"draining /readyz status={status_b} body={body_b!r}"
+        assert headers_b.get("cache-control") == "no-store", (
+            f"draining /readyz Cache-Control={headers_b.get('cache-control')!r}"
         )
-        assert (res_drain.headers.get("Connection") or "").lower() == "close", (
-            f"draining /readyz Connection={res_drain.headers.get('Connection')!r}"
+        assert headers_b.get("connection", "").lower() == "close", (
+            f"draining /readyz Connection={headers_b.get('connection')!r}"
         )
-        assert json.loads(body_drain.decode("utf-8")) == {"status": "not_ready"}, (
-            f"unexpected draining /readyz body: {body_drain!r}"
+        assert json.loads(body_b.decode("utf-8")) == {"status": "not_ready"}, (
+            f"unexpected draining /readyz body: {body_b!r}"
         )
 
         # Complete Socket A's withheld body and confirm the in-flight write finishes with 201.
@@ -300,7 +307,7 @@ def verify_inflight_sigterm_drain(port: int, proc: subprocess.Popen[bytes], err_
         )
     finally:
         sock_a.close()
-        conn_b.close()
+        sock_b.close()
 
     rc = proc.wait(timeout=5)
     stderr_text = read_tmp_stderr(err_tmp)
@@ -325,11 +332,17 @@ def main() -> int:
 
     # Startup fail-closed validation
     assert_exits_one(binary, {}, "missing tokens")
-    assert_exits_one(binary, {"PUMP_USER_TOKEN": USER_TOKEN}, "single token only")
+    assert_exits_one(binary, {"PUMP_USER_TOKEN": USER_TOKEN}, "single user token only")
+    assert_exits_one(binary, {"PUMP_ADMIN_TOKEN": ADMIN_TOKEN}, "single admin token only")
     assert_exits_one(
         binary,
         {"PUMP_USER_TOKEN": "   ", "PUMP_ADMIN_TOKEN": ADMIN_TOKEN},
-        "blank token",
+        "blank user token",
+    )
+    assert_exits_one(
+        binary,
+        {"PUMP_USER_TOKEN": USER_TOKEN, "PUMP_ADMIN_TOKEN": "   "},
+        "blank admin token",
     )
     assert_exits_one(
         binary,
@@ -373,8 +386,11 @@ def main() -> int:
             verify_inflight_sigterm_drain(port, proc, err_tmp)
     finally:
         if proc is not None and proc.poll() is None:
-            proc.kill()
-            proc.wait(timeout=5)
+            try:
+                proc.kill()
+                proc.wait(timeout=5)
+            except ProcessLookupError:
+                pass
         if out_tmp is not None:
             out_tmp.close()
         if err_tmp is not None:
