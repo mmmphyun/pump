@@ -4,6 +4,7 @@
 /// 결정적 단위 테스트·`@budget(0)` 검증(`validate_tests.blood`)이 `--release`에서 실행되도록 분리한다.
 namespace pump
 
+@tag("vm-fuzz")
 test "Validator rules never trap on arbitrary valid UTF-8 inputs" (seed: u64, mut random: std.Tape) {
     let _ = seed
     let s = random.utf8(64)

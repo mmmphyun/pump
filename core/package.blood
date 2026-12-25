@@ -6,7 +6,7 @@
 Package {
     name: "pump"
     src: "src"
-    version: "0.1.0"
+    version: "0.2.1"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
