@@ -65,8 +65,9 @@ jobs:
       - name: Run tests (default engine)
         run: blood test
 
-      - name: Run tests (release engine)
-        run: blood test --release
+      - name: Run tests (release engine, excluding VM-only std.Tape fuzz test)
+        # `std.Tape` property test executes on the VM lane inside `blood test` above.
+        run: blood test --release core/src/ctx_tests.blood core/src/problem_tests.blood core/src/middleware_tests.blood core/src/auth_tests.blood core/src/ratelimit_tests.blood core/src/module_tests.blood core/src/openapi_tests.blood core/src/testkit_tests.blood ops/ examples/
 
       - name: Build release examples and benchmark servers
         shell: bash
@@ -117,7 +118,7 @@ jobs:
 
       - name: Install Express baseline dependencies
         working-directory: bench/baselines/node_app
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Run cross-language benchmark suite
         run: |

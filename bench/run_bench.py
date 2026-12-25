@@ -321,7 +321,7 @@ def setup_isolated_fastapi_venv(tmp_dir: Path) -> tuple[Path, int] | None:
     subprocess.run([uv_exe, "venv", str(venv_dir)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     py_exe = venv_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     subprocess.run(
-        [uv_exe, "pip", "install", "--python", str(py_exe), "--quiet", "fastapi", "uvicorn"],
+        [uv_exe, "pip", "install", "--python", str(py_exe), "--quiet", "fastapi==0.115.12", "uvicorn==0.34.2"],
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

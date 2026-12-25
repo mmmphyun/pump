@@ -15,7 +15,7 @@
    - `Principal` is populated solely from `Authenticator.authenticate`. Client headers such as `X-User-Id`, `X-Tenant-Id`, `X-Roles`, or `X-Scopes` are never read or trusted.
    - `RequestCtx` is non-`shareable` and cleared on request entry and exit via `defer` to prevent cross-request state leakage.
 3. **Header & Body Safety:**
-   - Incoming `X-Request-Id` values are accepted only when explicitly enabled and restricted to `[A-Za-z0-9._-]` within `1..=max_len` bytes.
+   - Incoming `X-Request-Id` values are accepted by default (`accept_client_header: true`, opt-out via `false`) and strictly restricted to `[A-Za-z0-9._-]` within `1..=max_len` bytes; invalid or oversized values are discarded and replaced with a server-generated correlation ID.
    - Response headers go through `pkg/http` validation to prevent CRLF injection.
    - `pump.ops` access logging redacts `Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, and `Proxy-Authorization` unconditionally and never logs bodies.
 4. **Trap Avoidance on Untrusted Input:**
