@@ -1,0 +1,177 @@
+/// 카디널리티가 고정된 HTTP 요청 수·상태 클래스·지연 시간 Prometheus 메트릭 및 미들웨어(`Metrics`).
+///
+/// 왜 필요한가:
+/// 원시 요청 경로를 라벨로 사용하면 공격자가 무작위 경로를 대량 전송해 메모리·스크레이프 비용을
+/// 폭발시킬 수 있다(카디널리티 DoS). 이 모듈은 전체·상태 클래스(`2xx`/`3xx`/`4xx`/`5xx`) 카운터와
+/// 지연 시간 히스토그램 6개 고정 시계열만 노출한다.
+namespace pump.ops
+
+/// 고정된 6개 HTTP 메트릭 시계열과 Prometheus 노출 레지스트리를 묶은 공유 핸들.
+///
+/// 부작용 및 수명 제약:
+/// - 내부 `metrics.Registry`, `metrics.Counter`, `metrics.Histogram`은 참조 카운트 공유 핸들이므로
+///   복제 시 [[HttpMetrics.share]]를 호출하고, 모든 소유 핸들은 [[HttpMetrics.close]]로 해제해야 한다.
+pub struct HttpMetrics {
+    priv registry: metrics.Registry
+    priv requests_total: metrics.Counter
+    priv responses_2xx: metrics.Counter
+    priv responses_3xx: metrics.Counter
+    priv responses_4xx: metrics.Counter
+    priv responses_5xx: metrics.Counter
+    priv duration_seconds: metrics.Histogram
+}
+
+/// 고정 이름의 카운터를 레지스트리에 등록한다. 상수 이름 충돌은 프로그래밍 오류이므로 즉시 단언 실패한다.
+priv fn register_fixed_counter(r: metrics.Registry, name: str, help: str, c: metrics.Counter) {
+    match try r.register_counter(name, help, c) {
+        .Ok(()) => ()
+        .Err(_) => assert false
+    }
+}
+
+/// 고정 이름의 히스토그램을 레지스트리에 등록한다. 상수 이름 충돌은 프로그래밍 오류이므로 즉시 단언 실패한다.
+priv fn register_fixed_histogram(r: metrics.Registry, name: str, help: str, h: metrics.Histogram) {
+    match try r.register_histogram(name, help, h) {
+        .Ok(()) => ()
+        .Err(_) => assert false
+    }
+}
+
+/// 6개 고정 시계열이 등록된 새 `HttpMetrics` 핸들을 생성한다.
+pub fn HttpMetrics.new() -> HttpMetrics {
+    let registry = metrics.Registry.new()
+    let requests_total = metrics.Counter.new()
+    let responses_2xx = metrics.Counter.new()
+    let responses_3xx = metrics.Counter.new()
+    let responses_4xx = metrics.Counter.new()
+    let responses_5xx = metrics.Counter.new()
+    let duration_seconds = metrics.Histogram.with_default_buckets()
+
+    register_fixed_counter(registry, "http_requests_total", "Total HTTP requests processed", requests_total)
+    register_fixed_counter(registry, "http_requests_2xx_total", "Total HTTP 2xx responses", responses_2xx)
+    register_fixed_counter(registry, "http_requests_3xx_total", "Total HTTP 3xx responses", responses_3xx)
+    register_fixed_counter(registry, "http_requests_4xx_total", "Total HTTP 4xx responses", responses_4xx)
+    register_fixed_counter(registry, "http_requests_5xx_total", "Total HTTP 5xx responses", responses_5xx)
+    register_fixed_histogram(registry, "http_request_duration_seconds", "HTTP request latency in seconds", duration_seconds)
+
+    HttpMetrics {
+        registry
+        requests_total
+        responses_2xx
+        responses_3xx
+        responses_4xx
+        responses_5xx
+        duration_seconds
+    }
+}
+
+/// 동일한 메트릭 상태를 가리키는 추가 공유 핸들을 반환한다.
+pub fn HttpMetrics.share(m: HttpMetrics) -> HttpMetrics {
+    HttpMetrics {
+        registry: m.registry.share()
+        requests_total: m.requests_total.share()
+        responses_2xx: m.responses_2xx.share()
+        responses_3xx: m.responses_3xx.share()
+        responses_4xx: m.responses_4xx.share()
+        responses_5xx: m.responses_5xx.share()
+        duration_seconds: m.duration_seconds.share()
+    }
+}
+
+/// 소유 중인 모든 메트릭·레지스트리 핸들을 해제한다.
+pub fn HttpMetrics.close(move m: HttpMetrics) {
+    let HttpMetrics {
+        registry,
+        requests_total,
+        responses_2xx,
+        responses_3xx,
+        responses_4xx,
+        responses_5xx,
+        duration_seconds,
+    } = move m
+    registry.close()
+    requests_total.close()
+    responses_2xx.close()
+    responses_3xx.close()
+    responses_4xx.close()
+    responses_5xx.close()
+    duration_seconds.close()
+}
+
+/// 단일 요청의 상태 코드와 처리 시간(`ns`)을 고정 시계열에 기록한다.
+///
+/// 제약: 경로 문자열 등 동적 라벨을 받지 않으며, `100..=199` 등 그 외 상태는 `total`과 지연 시간에만 반영된다.
+pub fn HttpMetrics.record(m: HttpMetrics, status: u16, duration_ns: u64) {
+    m.requests_total.inc()
+    if status >= 200u16 && status <= 299u16 {
+        m.responses_2xx.inc()
+    } else if status >= 300u16 && status <= 399u16 {
+        m.responses_3xx.inc()
+    } else if status >= 400u16 && status <= 499u16 {
+        m.responses_4xx.inc()
+    } else if status >= 500u16 && status <= 599u16 {
+        m.responses_5xx.inc()
+    }
+    let seconds: f64 = duration_ns.to_f64() / 1_000_000_000.0
+    m.duration_seconds.observe(seconds)
+}
+
+/// 전체 요청 수를 반환한다.
+pub fn HttpMetrics.total(m: HttpMetrics) -> u64 {
+    m.requests_total.get()
+}
+
+/// `2xx` 응답 수를 반환한다.
+pub fn HttpMetrics.status_2xx(m: HttpMetrics) -> u64 {
+    m.responses_2xx.get()
+}
+
+/// `3xx` 응답 수를 반환한다.
+pub fn HttpMetrics.status_3xx(m: HttpMetrics) -> u64 {
+    m.responses_3xx.get()
+}
+
+/// `4xx` 응답 수를 반환한다.
+pub fn HttpMetrics.status_4xx(m: HttpMetrics) -> u64 {
+    m.responses_4xx.get()
+}
+
+/// `5xx` 응답 수를 반환한다.
+pub fn HttpMetrics.status_5xx(m: HttpMetrics) -> u64 {
+    m.responses_5xx.get()
+}
+
+/// 지연 시간 히스토그램에 기록된 관측 횟수를 반환한다.
+pub fn HttpMetrics.duration_count(m: HttpMetrics) -> u64 {
+    m.duration_seconds.count()
+}
+
+/// 지연 시간 히스토그램의 누적 합계(초)를 반환한다.
+pub fn HttpMetrics.duration_sum(m: HttpMetrics) -> f64 {
+    m.duration_seconds.sum()
+}
+
+/// 등록된 모든 HTTP 메트릭을 Prometheus 텍스트 노출 형식(`0.0.4`)으로 직렬화한다.
+pub fn HttpMetrics.render_prometheus(m: HttpMetrics) -> str {
+    m.registry.export_prometheus()
+}
+
+/// 모든 HTTP 요청의 상태 클래스 카운트와 처리 지연 시간을 `HttpMetrics`에 기록하는 레이어.
+///
+/// 제약:
+/// - 원시 요청 경로는 절대 라벨로 사용하지 않는다(카디널리티 DoS 차단).
+/// - 단조 시계 역행이나 스큐가 발생해도 트랩 없이 `duration_ns = 0`으로 포화 감산한다.
+pub layer Metrics(m: HttpMetrics): http.App needs { http.App, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let start_ns: u64 = std.sys.Clock.now()
+        let res = http.App.handle(mut req)
+        let end_ns: u64 = std.sys.Clock.now()
+        let duration_ns: u64 = if end_ns >= start_ns { end_ns - start_ns } else { 0u64 }
+        m.record(res.status, duration_ns)
+        res
+    }
+}

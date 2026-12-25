@@ -1,0 +1,94 @@
+/// `metrics.blood`의 `HttpMetrics` 카운터·히스토그램·Prometheus 노출 및 `Metrics` 레이어 테스트.
+namespace pump.ops
+
+/// `200`, `302`, `404`, `500` 상태 코드를 각각 반환하는 테스트용 `http.App` 구현.
+priv layer MetricsTestApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/ok", 1u32)?
+        b.add(http.Method.Get, "/redirect", 2u32)?
+        b.add(http.Method.Get, "/boom", 3u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status != 200u16 {
+            return http.Response.status_problem(req.match_status)
+        }
+        match req.route_id {
+            1u32 => http.Response.text(200u16, "ok")
+            2u32 => http.Response.text(302u16, "moved").with_header("Location", "/ok")
+            3u32 => http.Response.status_problem(500u16)
+            _ => http.Response.status_problem(404u16)
+        }
+    }
+}
+
+/// Prometheus 노출 문자열에 `needle`이 포함되는지 확인한다.
+priv fn prom_contains(haystack: str, needle: str) -> bool {
+    let h_len: u64 = haystack.len()
+    let n_len: u64 = needle.len()
+    if n_len == 0u64 {
+        return true
+    }
+    if n_len > h_len {
+        return false
+    }
+    let last_start: u64 = h_len - n_len
+    for i in 0u64..(last_start + 1u64) {
+        let matched: bool = true
+        for j in 0u64..n_len {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+test "Metrics counts 200, 302, 404, 500 accurately and records duration without raw path labels" {
+    let m = HttpMetrics.new()
+    defer m.close()
+    let shared = m.share()
+    defer shared.close()
+    provide {
+        std.sys.Clock.Test,
+        MetricsTestApp,
+        Metrics(shared),
+    } {
+        std.sys.Clock.Test.set_step(std.time.nanos(25_000_000u64))
+        let client = try {
+            pump.TestClient.new()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert client.send(pump.TestRequest.get("/ok")).status() == 200u16
+        assert client.send(pump.TestRequest.get("/redirect")).status() == 302u16
+        assert client.send(pump.TestRequest.get("/missing/high-card-path-123")).status() == 404u16
+        assert client.send(pump.TestRequest.get("/boom")).status() == 500u16
+    }
+
+    assert m.total() == 4u64
+    assert m.status_2xx() == 1u64
+    assert m.status_3xx() == 1u64
+    assert m.status_4xx() == 1u64
+    assert m.status_5xx() == 1u64
+    assert m.duration_count() == 4u64
+    assert m.duration_sum() > 0.09 && m.duration_sum() < 0.11
+
+    let prom = m.render_prometheus()
+    assert prom_contains(prom, "http_requests_total 4\n")
+    assert prom_contains(prom, "http_requests_2xx_total 1\n")
+    assert prom_contains(prom, "http_requests_3xx_total 1\n")
+    assert prom_contains(prom, "http_requests_4xx_total 1\n")
+    assert prom_contains(prom, "http_requests_5xx_total 1\n")
+    assert prom_contains(prom, "http_request_duration_seconds_count 4\n")
+    assert !prom_contains(prom, "high-card-path-123")
+    assert !prom_contains(prom, "/redirect")
+    assert !prom_contains(prom, "/boom")
+}
