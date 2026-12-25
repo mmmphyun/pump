@@ -404,12 +404,10 @@ priv fn normalize_content_type(req: http.Request) -> std.bytes.Bytes {
     } catch {
         NotFound {} => return out
     }
-    let off = span.off.to_u64()
-    let len = span.len.to_u64()
-    if off > rx.len() || len > rx.len() - off {
-        return out
+    let (off, end) = match raw_header_bounds(rx, span) {
+        .Some(b) => b
+        .None => return out
     }
-    let end = off + len
     let semi = std.bytes.find_byte(rx, off, end, 59u8)
     let start = off
     while start < semi && (rx[start] == ' ' || rx[start] == '\t') {
