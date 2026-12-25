@@ -46,7 +46,10 @@ priv fn is_valid_request_id(id: str, max_len: u64) -> bool {
     true
 }
 
-/// 요청과 설정으로부터 유효한 요청 ID를 결정하거나 새 고유 ID(`pump-req-<n>`)를 생성한다.
+/// 요청과 설정으로부터 유효한 요청 ID를 결정하거나 새 ID(`pump-req-<n>`)를 생성한다.
+///
+/// 주의: `pump-req-<n>`은 로그 상관관계 추적 전용 순차 ID이며 예측 가능하므로,
+/// 보안 토큰·CSRF 토큰·인증 nonce 등 비밀성이나 비예측성이 필요한 용도로 사용하지 말 것.
 priv fn resolve_request_id(req: http.Request, config: RequestIdConfig) -> str {
     let cand_opt: Option<str> = if config.accept_client_header {
         req.header(config.header_name)
@@ -87,6 +90,9 @@ pub layer RequestId(config: RequestIdConfig): http.App needs { http.App, Request
 /// `SecurityHeaders` 레이어가 기본값으로 부여할 보안 응답 헤더 설정.
 ///
 /// 각 필드가 `.None`이면 해당 헤더를 추가하지 않는다.
+/// 기본값(`SecurityHeadersConfig {}`)은 로컬·평문 HTTP 개발 및 테스트 환경을 위해
+/// `hsts`와 `csp`를 `.None`으로 둔다. HTTPS 운영 환경에서는 [[SecurityHeadersConfig.production]]을
+/// 사용하거나 서비스 정책에 맞는 `csp`를 명시적으로 지정해야 한다.
 pub struct SecurityHeadersConfig {
     /// `X-Content-Type-Options` 기본값. MIME 스니핑 차단을 위해 `"nosniff"`로 초기화된다.
     pub content_type_options: Option<str> = .Some("nosniff")
@@ -96,21 +102,39 @@ pub struct SecurityHeadersConfig {
     pub referrer_policy: Option<str> = .Some("no-referrer")
     /// `Cross-Origin-Opener-Policy` 기본값.
     pub coop: Option<str> = .Some("same-origin")
-    /// `Strict-Transport-Security` 기본값. 평문 HTTP 테스트 환경을 위해 기본 `.None`.
+    /// `Strict-Transport-Security` 기본값. 로컬·평문 HTTP 개발 및 테스트 환경을 위해 기본 `.None`.
     pub hsts: Option<str> = .None
     /// `Content-Security-Policy` 기본값. 서비스별 정책 편차 때문에 기본 `.None`.
     pub csp: Option<str> = .None
 }
 
-/// `value`가 `.Some`이고 응답에 동일 이름 헤더가 없을 때만 헤더를 기록한다.
+/// HTTPS 운영 환경용 보안 헤더 기본 프리셋.
 ///
-/// 핸들러가 명시한 더 엄격한 헤더(예: 라우트별 CSP)를 덮어쓰지 않기 위해 존재 여부를 먼저 확인한다.
+/// 기본값(`SecurityHeadersConfig {}`)과 달리 `Strict-Transport-Security`를
+/// `"max-age=31536000; includeSubDomains"`로 활성화한다.
+/// `csp`는 서비스별 리소스 출처 편차가 크므로 호출자가 별도로 지정해야 한다.
+pub fn SecurityHeadersConfig.production() -> SecurityHeadersConfig {
+    SecurityHeadersConfig {
+        hsts: .Some("max-age=31536000; includeSubDomains")
+    }
+}
+
+/// `value`가 `.Some`이고 응답에 동일 이름 헤더가 없거나 빈 문자열(`""`)일 때만 헤더를 기록한다.
+///
+/// 핸들러가 명시한 더 엄격한 헤더(예: 라우트별 CSP)를 덮어쓰지 않으면서,
+/// 빈 값으로 보안 헤더를 실수로 무력화하는 경우를 차단한다.
 priv fn set_header_if_absent(move res: http.Response, name: str, value: Option<str>) -> http.Response {
     match value {
-        .Some(v) => if res.header(name) is .None {
-            res.with_header(name, v)
-        } else {
-            res
+        .Some(v) => {
+            let should_set = match res.header(name) {
+                .None => true
+                .Some(existing) => existing.is_empty()
+            }
+            if should_set {
+                res.with_header(name, v)
+            } else {
+                res
+            }
         }
         .None => res
     }
@@ -140,6 +164,7 @@ pub layer SecurityHeaders(config: SecurityHeadersConfig): http.App needs { http.
 /// 설계 이유:
 /// - `OPTIONS` preflight 요청은 하위 `http.App.handle`을 호출하지 않고 즉시 응답해
 ///   미인증 preflight가 인증·레이트리밋 버킷을 소모하거나 라우트 로직을 실행하지 않도록 차단한다.
+/// - `OPTIONS` preflight 본문 크기까지 제한해야 한다면 [[BodyLimit]]을 `Cors` 바깥쪽에 배치해야 한다.
 /// - 기본 정책(빈 `allow_origins`)의 fail-closed 동작과 크리덴셜·와일드카드 검증은 `pkg/http` 구현을 그대로 따른다.
 pub layer Cors(config: http.CorsConfig): http.App needs { http.App } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -163,11 +188,59 @@ pub struct BodyLimitConfig {
     pub max_bytes: u64 = 1_048_576
 }
 
+/// 원시 `req.head.headers` 구간을 힙 할당 없이 줄 단위로 스캔해 프레이밍 헤더 모호성을 검사한다.
+///
+/// - `off`/`len`이 `raw.len()`을 벗어나면 트랩 없이 `400` Problem Details로 거부한다.
+/// - `Content-Length`가 2개 이상이거나 `Transfer-Encoding`(또는 `req.head.chunked`)과
+///   동시에 존재하면 RFC 9112 §6.3 요청 스머글링 방어를 위해 `400`으로 거부한다.
+priv fn scan_framing_headers(req: http.Request) -> Option<http.Response> {
+    let raw: [u8] = req.rx.view_of()
+    let raw_len: u64 = raw.len()
+    let off: u64 = req.head.headers.off.to_u64()
+    let span_len: u64 = req.head.headers.len.to_u64()
+    // 덧셈 오버플로와 범위 초과 슬라이싱을 사전에 차단한다.
+    if off > raw_len || span_len > raw_len - off {
+        return .Some(http.Response.status_problem(400u16))
+    }
+    let end: u64 = off + span_len
+    let cl_count: u64 = 0u64
+    let has_te: bool = false
+    loop (at: u64 = off) {
+        if at >= end { break }
+        let lf: u64 = std.bytes.find_byte(raw, at, end, 10u8)
+        let line_end: u64 = if lf < end && lf > at && raw[lf - 1u64] == 13u8 {
+            lf - 1u64
+        } else {
+            lf
+        }
+        let next_at: u64 = if lf < end { lf + 1u64 } else { end }
+        if line_end > at {
+            let colon: u64 = std.bytes.find_byte(raw, at, line_end, 58u8)
+            if colon > at && colon < line_end {
+                if std.bytes.eq_ignore_ascii_case(raw, at, colon, "content-length") {
+                    cl_count += 1u64
+                } else if std.bytes.eq_ignore_ascii_case(raw, at, colon, "transfer-encoding") {
+                    has_te = true
+                }
+            }
+        }
+        continue(next_at)
+    }
+    if cl_count > 1u64 || (cl_count >= 1u64 && (has_te || req.head.chunked)) {
+        return .Some(http.Response.status_problem(400u16))
+    }
+    .None
+}
+
 /// 헤더의 원시 `Content-Length`와 파싱된 `req.head.content_length`를 트랩 없이 검사한다.
 ///
+/// - 중복 `Content-Length` 또는 `Content-Length`+`Transfer-Encoding` 공존은 `400`으로 거부한다.
 /// - `Content-Length` 파싱 실패(`std.Malformed`)는 `400` Problem Details로 거부한다.
 /// - `u64` 오버플로(`std.Overflow`) 또는 `max_bytes` 초과는 `413` Problem Details로 거부한다.
 priv fn check_body_limit(req: http.Request, max_bytes: u64) -> Option<http.Response> {
+    if scan_framing_headers(req) is .Some(res) {
+        return .Some(res)
+    }
     if req.header("content-length") is .Some(raw_cl) {
         let raw_bytes = std.bytes.of_str(raw_cl)
         let raw_view: [u8] = raw_bytes.view_of()
@@ -191,6 +264,9 @@ priv fn check_body_limit(req: http.Request, max_bytes: u64) -> Option<http.Respo
 ///
 /// 참고:
 /// - `pkg/http`는 라우트별 `RoutePolicy.max_body` / `Endpoint.with_max_body` 제한도 제공한다.
+/// - 연결 계층의 `http.Config.max_body <= BodyLimitConfig.max_bytes`로 설정해 소켓 수신 단계에서
+///   메모리 상한을 먼저 제한하는 것이 권장된다.
+/// - `OPTIONS` preflight 요청의 본문까지 제한해야 한다면 `BodyLimit`을 [[Cors]] 바깥쪽에 배치한다.
 /// - `BodyLimit`과 [[BodyLimitHeadGate]]는 개별 라우트 설정과 무관하게 적용되는 앱 전역 상한을 제공한다.
 /// - `Content-Length`가 없는 chunked 요청도 `req.body_bytes().len()`으로 최종 방어한다.
 pub layer BodyLimit(config: BodyLimitConfig): http.App needs { http.App } {

@@ -91,6 +91,8 @@ priv layer EchoReqIdApp: http.App needs { RequestCtx, HitCounter } {
         b.add(http.Method.Get, "/boom", 3u32)?
         b.add(http.Method.Get, "/csp", 4u32)?
         b.add(http.Method.Get, "/notfound", 5u32)?
+        b.add(http.Method.Get, "/empty-sec", 6u32)?
+        b.add(http.Method.Get, "/spoof-id", 7u32)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -106,6 +108,15 @@ priv layer EchoReqIdApp: http.App needs { RequestCtx, HitCounter } {
             return http.Response.ok("csp-ok")
                 .with_header("Content-Security-Policy", "default-src 'none'")
                 .with_header("x-frame-options", "SAMEORIGIN")
+        }
+        if std.bytes.eq(path, b"/empty-sec") {
+            return http.Response.ok("empty-sec-ok")
+                .with_header("X-Frame-Options", "")
+                .with_header("Strict-Transport-Security", "")
+        }
+        if std.bytes.eq(path, b"/spoof-id") {
+            return http.Response.ok("spoof-ok")
+                .with_header("X-Request-Id", "spoofed-by-handler")
         }
         if std.bytes.eq(path, b"/echo") {
             let body_view = req.body_bytes()
@@ -128,10 +139,26 @@ priv fn check_valid_request_id_zero_alloc(id: str, max_len: u64) -> bool {
     is_valid_request_id(id, max_len)
 }
 
+/// `scan_framing_headers`가 정상 헤더 경로에서 힙 할당 0회임을 검증하는 비공개 래퍼.
+@budget(max_heap_allocs: 0)
+priv fn scan_framing_headers_zero_alloc(req: http.Request) -> bool {
+    scan_framing_headers(req) is .None
+}
+
 test "is_valid_request_id performs zero heap allocations on valid input" {
     assert check_valid_request_id_zero_alloc("req_abc-123.XYZ", 128)
     assert !check_valid_request_id_zero_alloc("bad id", 128)
     assert !check_valid_request_id_zero_alloc("req-1", 0)
+
+    let clean_req = build_raw_request(
+        http.Method.Post,
+        "/echo",
+        "Content-Length: 5\r\nUser-Agent: pump-test\r\n",
+        "12345",
+        5u64,
+        false
+    )
+    assert scan_framing_headers_zero_alloc(clean_req)
 }
 
 test "RequestId echoes valid client header, propagates RequestCtx, and clears after exit" {
@@ -243,6 +270,24 @@ test "RequestId resets stale RequestCtx state left from prior call" {
     }
 }
 
+test "RequestId overwrites spoofed handler X-Request-Id without duplicate header" {
+    provide { RequestCtx.Slot, HitCounter.Slot, EchoReqIdApp, RequestId(RequestIdConfig {}) } {
+        let req = build_raw_request(
+            http.Method.Get,
+            "/spoof-id",
+            "X-Request-Id: real-req-1\r\n",
+            "",
+            0u64,
+            false
+        )
+        let res = http.App.handle(mut req)
+        assert res.status == 200u16
+        assert res.header("X-Request-Id") == .Some("real-req-1")
+        assert !res.headers.contains("spoofed-by-handler")
+        assert RequestCtx.request_id() == ""
+    }
+}
+
 test "SecurityHeaders adds defaults on 200, 404, and 500 without clobbering handler headers" {
     let cfg = SecurityHeadersConfig {
         hsts: .Some("max-age=31536000; includeSubDomains")
@@ -270,6 +315,47 @@ test "SecurityHeaders adds defaults on 200, 404, and 500 without clobbering hand
         assert custom_res.header("Content-Security-Policy") == .Some("default-src 'none'")
         assert custom_res.header("X-Frame-Options") == .Some("SAMEORIGIN")
         assert custom_res.header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}
+
+test "SecurityHeaders production preset, None disable, and empty handler value override" {
+    let prod_cfg = SecurityHeadersConfig.production()
+    assert prod_cfg.hsts == .Some("max-age=31536000; includeSubDomains")
+    assert prod_cfg.csp.is_none()
+
+    provide { RequestCtx.Slot, HitCounter.Slot, EchoReqIdApp, SecurityHeaders(prod_cfg) } {
+        let req = build_raw_request(http.Method.Get, "/id", "", "", 0u64, false)
+        let res = http.App.handle(mut req)
+        assert res.header("Strict-Transport-Security") == .Some("max-age=31536000; includeSubDomains")
+        assert res.header("Content-Security-Policy").is_none()
+
+        // 핸들러가 빈 문자열("")로 덮어쓴 보안 헤더는 설정 기본값으로 복원되며 중복 줄이 남지 않아야 함
+        let empty_req = build_raw_request(http.Method.Get, "/empty-sec", "", "", 0u64, false)
+        let empty_res = http.App.handle(mut empty_req)
+        assert empty_res.status == 200u16
+        assert empty_res.header("X-Frame-Options") == .Some("DENY")
+        assert empty_res.header("Strict-Transport-Security") == .Some("max-age=31536000; includeSubDomains")
+        assert !empty_res.headers.contains("X-Frame-Options: \r\n")
+        assert !empty_res.headers.contains("Strict-Transport-Security: \r\n")
+    }
+
+    let disabled_cfg = SecurityHeadersConfig {
+        content_type_options: .None
+        frame_options: .None
+        referrer_policy: .None
+        coop: .None
+        hsts: .None
+        csp: .None
+    }
+    provide { RequestCtx.Slot, HitCounter.Slot, EchoReqIdApp, SecurityHeaders(disabled_cfg) } {
+        let req = build_raw_request(http.Method.Get, "/id", "", "", 0u64, false)
+        let res = http.App.handle(mut req)
+        assert res.header("X-Content-Type-Options").is_none()
+        assert res.header("X-Frame-Options").is_none()
+        assert res.header("Referrer-Policy").is_none()
+        assert res.header("Cross-Origin-Opener-Policy").is_none()
+        assert res.header("Strict-Transport-Security").is_none()
+        assert res.header("Content-Security-Policy").is_none()
     }
 }
 
@@ -342,6 +428,59 @@ test "Cors reflects explicit allowed origin on normal response and preflight" {
         assert norm_res.status == 200u16
         assert norm_res.header("Access-Control-Allow-Origin") == .Some("https://app.example.com")
         assert norm_res.header("Access-Control-Allow-Credentials") == .Some("true")
+        assert HitCounter.count() == 1
+    }
+}
+
+test "Cors rejects non-allowed origin with Vary: Origin and delegates preflight method policy" {
+    let cors_cfg = http.CorsConfig {
+        allow_origins: ["https://app.example.com"]
+        allow_methods: "GET, POST"
+    }
+    provide { RequestCtx.Slot, HitCounter.Slot, EchoReqIdApp, Cors(cors_cfg) } {
+        let blocked_normal = build_raw_request(
+            http.Method.Get,
+            "/id",
+            "Origin: https://evil.example\r\n",
+            "",
+            0u64,
+            false
+        )
+        let blocked_res = http.App.handle(mut blocked_normal)
+        assert blocked_res.status == 200u16
+        assert blocked_res.header("Access-Control-Allow-Origin").is_none()
+        assert blocked_res.header("Vary") == .Some("Origin")
+        assert HitCounter.count() == 1
+
+        let blocked_pre = build_raw_request(
+            http.Method.Options,
+            "/echo",
+            "Origin: https://evil.example\r\nAccess-Control-Request-Method: POST\r\n",
+            "",
+            0u64,
+            false
+        )
+        let blocked_pre_res = http.App.handle(mut blocked_pre)
+        assert blocked_pre_res.status == 204u16
+        assert blocked_pre_res.header("Access-Control-Allow-Origin").is_none()
+        assert blocked_pre_res.header("Vary") == .Some("Origin")
+        assert HitCounter.count() == 1
+
+        // http.CorsConfig는 preflight 요청 메서드를 직접 차단하지 않고 allow_methods 목록을 응답해 브라우저가 판정하게 한다
+        let disallowed_method = build_raw_request(
+            http.Method.Options,
+            "/echo",
+            "Origin: https://app.example.com\r\nAccess-Control-Request-Method: DELETE\r\n",
+            "",
+            0u64,
+            false
+        )
+        let dm_res = http.App.handle(mut disallowed_method)
+        assert dm_res.status == 204u16
+        assert dm_res.header("Access-Control-Allow-Origin") == .Some("https://app.example.com")
+        assert dm_res.header("Access-Control-Allow-Methods") == .Some("GET, POST")
+        assert !(dm_res.header("Access-Control-Allow-Methods") ?? "").contains("DELETE")
+        assert dm_res.header("Vary") == .Some("Origin")
         assert HitCounter.count() == 1
     }
 }
@@ -421,6 +560,114 @@ test "BodyLimit allows exact cap and rejects oversized, overflowing, malformed, 
     }
 }
 
+test "BodyLimit rejects duplicate Content-Length, CL+TE smuggling, and out-of-bounds header span" {
+    let cfg = BodyLimitConfig { max_bytes: 1024 }
+    provide { RequestCtx.Slot, HitCounter.Slot, EchoReqIdApp, BodyLimit(cfg) } {
+        let dup_same = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content-Length: 5\r\nContent-Length: 5\r\n",
+            "12345",
+            5u64,
+            false
+        )
+        let dup_same_res = http.App.handle(mut dup_same)
+        assert dup_same_res.status == 400u16
+        assert dup_same_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        let dup_diff = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content-Length: 5\r\ncontent-length: 2\r\n",
+            "12345",
+            5u64,
+            false
+        )
+        let dup_diff_res = http.App.handle(mut dup_diff)
+        assert dup_diff_res.status == 400u16
+        assert dup_diff_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        let cl_te = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "content-length: 5\r\nTransfer-Encoding: chunked\r\n",
+            "12345",
+            5u64,
+            true
+        )
+        let cl_te_res = http.App.handle(mut cl_te)
+        assert cl_te_res.status == 400u16
+        assert cl_te_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        // 헤더 스팬이 rx 경계를 벗어난 합성 요청도 트랩 없이 400으로 거부
+        let oob_buf = std.bytes.Bytes.new()
+        oob_buf.push_str("/echo")
+        let oob_req = http.Request {
+            head: http.RequestHead {
+                method: http.Method.Post
+                target: std.bytes.Span { off: 0u32, len: 5u32 }
+                path_len: 5u32
+                minor: 1u8
+                headers: std.bytes.Span { off: 2u32, len: 99u32 }
+                header_count: 1u32
+                content_length: 0u64
+                chunked: false
+                keep_alive: true
+            }
+            body_span: std.bytes.Span { off: 5u32, len: 0u32 }
+            rx: move oob_buf
+        }
+        let oob_res = http.App.handle(mut oob_req)
+        assert oob_res.status == 400u16
+        assert oob_res.content_type == http.PROBLEM_MEDIA_TYPE
+        assert HitCounter.count() == 0
+    }
+}
+
+test "BodyLimit with max_bytes 0 allows empty body and rejects 1-byte body" {
+    let cfg = BodyLimitConfig { max_bytes: 0 }
+    provide { RequestCtx.Slot, HitCounter.Slot, EchoReqIdApp, BodyLimit(cfg) } {
+        let empty = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content-Length: 0\r\n",
+            "",
+            0u64,
+            false
+        )
+        let empty_res = http.App.handle(mut empty)
+        assert empty_res.status == 200u16
+        assert mw_response_body_text(empty_res.body) == ""
+        assert HitCounter.count() == 1
+
+        let one_byte_cl = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content-Length: 1\r\n",
+            "x",
+            1u64,
+            false
+        )
+        let one_res = http.App.handle(mut one_byte_cl)
+        assert one_res.status == 413u16
+        assert one_res.content_type == http.PROBLEM_MEDIA_TYPE
+        assert HitCounter.count() == 1
+
+        let one_byte_chunked = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Transfer-Encoding: chunked\r\n",
+            "x",
+            0u64,
+            true
+        )
+        let one_ch_res = http.App.handle(mut one_byte_chunked)
+        assert one_ch_res.status == 413u16
+        assert one_ch_res.content_type == http.PROBLEM_MEDIA_TYPE
+        assert HitCounter.count() == 1
+    }
+}
+
 test "BodyLimitHeadGate blocks oversized Content-Length via http.call_gated before App runs" {
     let gate_cfg = BodyLimitConfig { max_bytes: 5 }
     let http_cfg = http.Config { max_body: 1024 }
@@ -440,6 +687,72 @@ test "BodyLimitHeadGate blocks oversized Content-Length via http.call_gated befo
         let allowed = http.call_gated(ok_req, http_cfg)
         assert allowed.status == 200u16
         assert expect_test_body_text(allowed) == "12345"
+        assert HitCounter.count() == 1
+
+        // http.Conn이 선제 차단하는 비정상·오버플로·중복 CL·CL+TE도 본문 수신 전 단계에서 거부
+        let malformed = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content-Length: abc\r\n",
+            "",
+            0u64,
+            false
+        )
+        match move http.HeadGate.check_head(malformed) {
+            http.HeadVerdict.Reply(res) => {
+                assert res.status == 400u16
+                assert res.content_type == http.PROBLEM_MEDIA_TYPE
+            }
+            _ => assert false
+        }
+
+        let overflow = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content-Length: 999999999999999999999999999999\r\n",
+            "",
+            0u64,
+            false
+        )
+        match move http.HeadGate.check_head(overflow) {
+            http.HeadVerdict.Reply(res) => {
+                assert res.status == 413u16
+                assert res.content_type == http.PROBLEM_MEDIA_TYPE
+            }
+            _ => assert false
+        }
+
+        let dup_cl = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content-Length: 2\r\nContent-Length: 4\r\n",
+            "",
+            2u64,
+            false
+        )
+        match move http.HeadGate.check_head(dup_cl) {
+            http.HeadVerdict.Reply(res) => {
+                assert res.status == 400u16
+                assert res.content_type == http.PROBLEM_MEDIA_TYPE
+            }
+            _ => assert false
+        }
+
+        let cl_te = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Content-Length: 2\r\nTransfer-Encoding: chunked\r\n",
+            "",
+            2u64,
+            true
+        )
+        match move http.HeadGate.check_head(cl_te) {
+            http.HeadVerdict.Reply(res) => {
+                assert res.status == 400u16
+                assert res.content_type == http.PROBLEM_MEDIA_TYPE
+            }
+            _ => assert false
+        }
         assert HitCounter.count() == 1
     }
 }
