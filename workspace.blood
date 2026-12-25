@@ -1,7 +1,7 @@
 /// `pump`(`core`), 선택 확장 `pump.ops`(`ops`), 예제, 벤치마크를 묶는 워크스페이스 루트 매니페스트.
 Workspace {
     toolchain: "0.0.23"
-    members: ["core", "ops", "examples/minimal_api", "examples/modular_app", "bench/middleware_bench", "bench/pump_server", "bench/raw_http_server"]
+    members: ["core", "ops", "auth_jwt", "examples/minimal_api", "examples/modular_app", "bench/middleware_bench", "bench/pump_server", "bench/raw_http_server"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

@@ -1,0 +1,363 @@
+/// `pkg/jwt` 기반 선택적 JWT/JWS `pump.Authenticator` 구현(`JwtAuthenticator`).
+///
+/// 보안 경고:
+/// Blood의 `std.crypto` 및 `pkg/jwt`는 1.0 이전 미감사(unaudited) 프리알파 구현이다.
+/// 외부 감사 없이 신뢰되지 않은 프로덕션 트래픽에 직접 노출하지 않는다.
+///
+/// 신뢰 경계 불변식:
+/// - `allowed_algorithms`는 비어 있을 수 없으며 `alg: "none"`은 `pkg/jwt`와 이중으로 무조건 차단한다.
+/// - `require_exp: true`, `require_sub: true`를 기본 강제하며 `std.sys.Clock.wall()` Unix epoch 초만 사용한다.
+///   (모노토닉 `Clock.now()`는 업타임이므로 JWT 시간 검증에 절대 사용하지 않는다.)
+/// - `kid`가 명시된 토큰은 등록된 정확 일치 `kid` 키로만 검증하고 미등록 `kid`는 fail-closed 거부한다.
+/// - `sub`, `tenant_id`, `roles`, `scopes` 개수·바이트 상한을 검증한 뒤에만 `pump.Principal`을 생성한다.
+namespace pump.jwt
+
+/// 등록 가능한 최대 검증 키 개수(키 로테이션 상한).
+pub const MAX_JWT_KEYS: u64 = 32u64
+
+/// 허용할 컴팩트 JWS 토큰 최대 바이트 길이(16 KiB).
+pub const MAX_JWT_TOKEN_BYTES: u64 = 16_384u64
+
+/// `sub` 클레임 최대 바이트 길이.
+pub const MAX_JWT_SUB_BYTES: u64 = 256u64
+
+/// `tenant_id` 클레임 최대 바이트 길이.
+pub const MAX_JWT_TENANT_BYTES: u64 = 128u64
+
+/// 단일 `roles`·`scopes` 항목 최대 바이트 길이.
+pub const MAX_JWT_CLAIM_ITEM_BYTES: u64 = 128u64
+
+/// `roles` 기본 최대 개수.
+pub const DEFAULT_MAX_JWT_ROLES: u64 = 64u64
+
+/// `scopes` 기본 최대 개수.
+pub const DEFAULT_MAX_JWT_SCOPES: u64 = 64u64
+
+/// `JwtAuthenticator` 초기화 시 발생하는 설정 검증 오류.
+@derive(Copy, Eq, Show)
+pub enum JwtAuthConfigError {
+    /// 검증 키 목록이 비어 있음.
+    EmptyKeys
+    /// 검증 키 개수가 [[MAX_JWT_KEYS]]를 초과함.
+    TooManyKeys
+    /// 빈 `kid` 문자열이 지정됨.
+    EmptyKid
+    /// 동일한 `kid` 또는 동일한 알고리즘의 무-`kid` 키가 중복됨.
+    DuplicateKey
+    /// 허용 알고리즘 집합(`allowed_algorithms`)이 비어 있음.
+    EmptyAllowedAlgorithms
+    /// `max_roles`가 `0`임.
+    ZeroMaxRoles
+    /// `max_scopes`가 `0`임.
+    ZeroMaxScopes
+    /// `accept_api_key_header`가 빈 문자열 또는 비-`tchar`임.
+    InvalidApiKeyHeader
+}
+
+/// 키 로테이션을 위한 단일 검증 키 항목.
+pub struct KeyEntry {
+    /// 선택적 JWS 헤더 `kid` 식별자. `.None`이면 `kid` 없는 토큰에만 사용한다.
+    pub kid: Option<str> = .None
+    /// 알고리즘이 고정된 `jwt.VerifyingKey`.
+    pub key: jwt.VerifyingKey
+}
+
+/// `JwtAuthenticator` 레이어 설정.
+pub struct AuthConfig {
+    /// 허용할 검증 키 목록(1..=32).
+    pub keys: Vec<KeyEntry>
+    /// 명시적으로 허용할 JWS 알고리즘 집합(비어 있으면 초기화 실패).
+    pub allowed_algorithms: jwt.AlgorithmSet
+    /// `.Some(want)`이면 `iss` 클레임 정확 일치를 강제한다.
+    pub issuer: Option<str> = .None
+    /// `.Some(want)`이면 `aud` 클레임 포함 여부를 강제한다.
+    pub audience: Option<str> = .None
+    /// `.Some(want)`이면 헤더 `typ` 일치를 강제한다.
+    pub required_typ: Option<str> = .None
+    /// `exp`/`nbf`/`iat` 시계 오차 허용치(초).
+    pub leeway_secs: u64 = 0u64
+    /// `iat`가 `now + leeway_secs`보다 미래인 토큰을 거부할지 여부.
+    pub reject_future_iat: bool = false
+    /// 게이트웨이 서명 JWT 헤더(`Credentials.ApiKey`)를 추가로 허용할 헤더 이름. `.None`이면 Bearer만 허용한다.
+    pub accept_api_key_header: Option<str> = .None
+    /// 허용할 최대 역할 수.
+    pub max_roles: u64 = DEFAULT_MAX_JWT_ROLES
+    /// 허용할 최대 스코프 수.
+    pub max_scopes: u64 = DEFAULT_MAX_JWT_SCOPES
+}
+
+/// `jwt.verify_typed`로 역직렬화할 `pump.Principal` 매핑용 페이로드 클레임.
+@derive(std.Json)
+priv struct PumpJwtClaims {
+    pub sub: str = ""
+    pub tenant_id: Option<str> = .None
+    pub roles: Vec<str> = []
+    pub scopes: Vec<str> = []
+    pub scope: Option<str> = .None
+}
+
+/// 검증을 마친 불변 설정 스냅샷.
+priv struct ValidatedJwtConfig {
+    keys: Vec<KeyEntry>
+    allowed_algorithms: jwt.AlgorithmSet
+    issuer: Option<str>
+    audience: Option<str>
+    required_typ: Option<str>
+    leeway_secs: u64
+    reject_future_iat: bool
+    accept_api_key_header: Option<str>
+    max_roles: u64
+    max_scopes: u64
+}
+
+/// `std.sys.Clock.wall()`에서 Unix epoch 초를 오버플로 없이 내림(floor) 변환한다.
+priv fn unix_now_secs() -> i64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    let q: i64 = ns / 1_000_000_000i64
+    let r: i64 = ns % 1_000_000_000i64
+    if r < 0i64 { q - 1i64 } else { q }
+}
+
+/// `AuthConfig` 경계값과 중복 `kid`/무-`kid` 충돌을 검증한다.
+priv fn validate_jwt_config(config: AuthConfig) -> ValidatedJwtConfig fails { JwtAuthConfigError } {
+    let count = config.keys.len()
+    if count == 0u64 {
+        fail JwtAuthConfigError.EmptyKeys
+    }
+    if count > MAX_JWT_KEYS {
+        fail JwtAuthConfigError.TooManyKeys
+    }
+    if config.allowed_algorithms.is_empty() {
+        fail JwtAuthConfigError.EmptyAllowedAlgorithms
+    }
+    if config.max_roles == 0u64 {
+        fail JwtAuthConfigError.ZeroMaxRoles
+    }
+    if config.max_scopes == 0u64 {
+        fail JwtAuthConfigError.ZeroMaxScopes
+    }
+    if config.accept_api_key_header is .Some(hdr) {
+        let raw: [u8] = hdr
+        let n = raw.len()
+        if n == 0u64 || http.token_end(raw, 0u64, n) != n {
+            fail JwtAuthConfigError.InvalidApiKeyHeader
+        }
+    }
+    let copied_keys: Vec<KeyEntry> = []
+    for i in 0u64..count {
+        let entry = config.keys[i]
+        if entry.kid is .Some(k) {
+            if k.is_empty() {
+                fail JwtAuthConfigError.EmptyKid
+            }
+        }
+        for j in 0u64..i {
+            let prev = config.keys[j]
+            match (entry.kid, prev.kid) {
+                (.Some(k1), .Some(k2)) => if k1 == k2 {
+                    fail JwtAuthConfigError.DuplicateKey
+                }
+                (.None, .None) => if entry.key.algorithm() == prev.key.algorithm() {
+                    fail JwtAuthConfigError.DuplicateKey
+                }
+                _ => {}
+            }
+        }
+        copied_keys.push(KeyEntry {
+            kid: entry.kid.clone()
+            key: entry.key.clone()
+        })
+    }
+    ValidatedJwtConfig {
+        keys: move copied_keys
+        allowed_algorithms: config.allowed_algorithms
+        issuer: config.issuer.clone()
+        audience: config.audience.clone()
+        required_typ: config.required_typ.clone()
+        leeway_secs: config.leeway_secs
+        reject_future_iat: config.reject_future_iat
+        accept_api_key_header: config.accept_api_key_header.clone()
+        max_roles: config.max_roles
+        max_scopes: config.max_scopes
+    }
+}
+
+/// 미검증 헤더의 `(kid, alg)`를 기준으로 정확 일치하는 단일 검증 키를 선택한다.
+///
+/// - `kid`가 명시됐으면 정확 일치 `kid` 엔트리만 반환하고 무-`kid` 엔트리로 폴백하지 않는다.
+/// - `kid`가 없으면 `alg`가 일치하는 무-`kid` 엔트리만 반환한다.
+priv fn select_verifying_key(
+    keys: Vec<KeyEntry>,
+    hdr: jwt.UnverifiedHeader
+) -> Option<jwt.VerifyingKey> {
+    match hdr.kid {
+        .Some(want_kid) => {
+            if want_kid.is_empty() {
+                return .None
+            }
+            for i in 0u64..keys.len() {
+                if keys[i].kid is .Some(k) && k == want_kid {
+                    if keys[i].key.algorithm() == hdr.alg {
+                        return .Some(keys[i].key.clone())
+                    }
+                    return .None
+                }
+            }
+            .None
+        }
+        .None => {
+            for i in 0u64..keys.len() {
+                if keys[i].kid is .None && keys[i].key.algorithm() == hdr.alg {
+                    return .Some(keys[i].key.clone())
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// 문자열 항목 목록의 개수와 항목당 바이트 상한을 검증하고 소유 `Vec<str>`로 복사한다.
+priv fn validate_claim_items(items: Vec<str>, max_count: u64) -> Option<Vec<str>> {
+    if items.len() > max_count {
+        return .None
+    }
+    let out: Vec<str> = []
+    for i in 0u64..items.len() {
+        let item = items[i]
+        if item.is_empty() || item.len() > MAX_JWT_CLAIM_ITEM_BYTES {
+            return .None
+        }
+        out.push(item.clone())
+    }
+    .Some(move out)
+}
+
+/// OAuth2 공백 구분 `scope` 문자열을 상한 검증하며 `out` 벡터에 병합한다.
+priv fn append_oauth_scope_str(mut out: Vec<str>, scope_str: str, max_scopes: u64) -> bool {
+    let raw: [u8] = scope_str
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && raw[i] == ' ' {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && raw[i] != ' ' {
+            i += 1u64
+        }
+        let seg_len = i - start
+        if seg_len > MAX_JWT_CLAIM_ITEM_BYTES || out.len() >= max_scopes {
+            return false
+        }
+        let seg = match (try std.bytes.to_str(raw[start..i])).ok() {
+            .Some(s) => s
+            .None => return false
+        }
+        out.push(move seg)
+    }
+    true
+}
+
+/// 검증된 JWT 페이로드를 길이·개수 상한을 확인한 `pump.Principal`로 변환한다.
+priv fn claims_to_principal(
+    payload: PumpJwtClaims,
+    max_roles: u64,
+    max_scopes: u64
+) -> Result<pump.Principal, pump.AuthFailure> {
+    if payload.sub.trim().is_empty() || payload.sub.len() > MAX_JWT_SUB_BYTES {
+        return .Err(pump.AuthFailure.InvalidCredentials)
+    }
+    let tenant_id: Option<str> = match payload.tenant_id {
+        .Some(tid) => {
+            if tid.trim().is_empty() || tid.len() > MAX_JWT_TENANT_BYTES {
+                return .Err(pump.AuthFailure.InvalidCredentials)
+            }
+            .Some(tid.clone())
+        }
+        .None => .None
+    }
+    let .Some(roles) = validate_claim_items(payload.roles, max_roles) else {
+        return .Err(pump.AuthFailure.InvalidCredentials)
+    }
+    let .Some(scopes) = validate_claim_items(payload.scopes, max_scopes) else {
+        return .Err(pump.AuthFailure.InvalidCredentials)
+    }
+    if payload.scope is .Some(scope_str) {
+        if !append_oauth_scope_str(mut scopes, scope_str, max_scopes) {
+            return .Err(pump.AuthFailure.InvalidCredentials)
+        }
+    }
+    .Ok(pump.Principal {
+        subject: payload.sub.clone()
+        tenant_id
+        roles
+        scopes
+    })
+}
+
+/// 단일 JWT 문자열을 헤더·알고리즘·서명·등록 클레임·커스텀 클레임 순으로 검증한다.
+priv fn verify_jwt_token(
+    cfg: ValidatedJwtConfig,
+    token: str,
+    now_secs: i64
+) -> Result<pump.Principal, pump.AuthFailure> {
+    if token.is_empty() || token.len() > MAX_JWT_TOKEN_BYTES {
+        return .Err(pump.AuthFailure.MalformedCredentials)
+    }
+    let hdr = try {
+        jwt.peek_header(token)?
+    } catch {
+        _ => return .Err(pump.AuthFailure.MalformedCredentials)
+    }
+    if !cfg.allowed_algorithms.contains(hdr.alg) {
+        return .Err(pump.AuthFailure.InvalidCredentials)
+    }
+    let .Some(key) = select_verifying_key(cfg.keys, hdr) else {
+        return .Err(pump.AuthFailure.InvalidCredentials)
+    }
+    let validation = jwt.Validation {
+        allowed_algorithms: cfg.allowed_algorithms
+        now: now_secs
+        leeway: cfg.leeway_secs
+        require_exp: true
+        require_sub: true
+        reject_future_iat: cfg.reject_future_iat
+        issuer: cfg.issuer.clone()
+        audience: cfg.audience.clone()
+        required_typ: cfg.required_typ.clone()
+    }
+    let verified = try {
+        jwt.verify_typed<PumpJwtClaims>(token, key, validation)?
+    } catch {
+        _ => return .Err(pump.AuthFailure.InvalidCredentials)
+    }
+    claims_to_principal(verified.payload, cfg.max_roles, cfg.max_scopes)
+}
+
+/// `pkg/jwt` 기반 `pump.Authenticator` 레이어.
+///
+/// 보안 주의:
+/// - Blood의 `std.crypto`·`pkg/jwt`는 미감사 프리알파 상태다.
+/// - `Credentials.ApiKey`는 `accept_api_key_header`가 설정되고 헤더 이름(ASCII 대소문자 무시)이
+///   정확히 일치할 때만 JWT로 검증한다.
+pub layer JwtAuthenticator(config: AuthConfig): pump.Authenticator needs { std.sys.Clock } fails { JwtAuthConfigError } {
+    let cfg: ValidatedJwtConfig = validate_jwt_config(config)?
+
+    fn authenticate(creds: pump.Credentials) -> Result<pump.Principal, pump.AuthFailure> {
+        match creds {
+            .None => .Err(pump.AuthFailure.MissingCredentials)
+            .Bearer(token) => verify_jwt_token(cfg, token, unix_now_secs())
+            .ApiKey { header, value } => match cfg.accept_api_key_header {
+                .Some(expected) => if header.eq_ignore_ascii_case(expected) {
+                    verify_jwt_token(cfg, value, unix_now_secs())
+                } else {
+                    .Err(pump.AuthFailure.InvalidCredentials)
+                }
+                .None => .Err(pump.AuthFailure.InvalidCredentials)
+            }
+        }
+    }
+}

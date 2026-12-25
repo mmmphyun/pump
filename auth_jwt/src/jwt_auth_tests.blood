@@ -1,0 +1,276 @@
+/// `JwtAuthenticator`의 RFC 8725 신뢰 경계, 알고리즘 혼동 차단, `kid` 로테이션, 클레임 상한 테스트.
+namespace pump.jwt
+
+/// 테스트 고정 벽시계(`1_700_000_000` Unix 초).
+priv const TEST_NOW_SECS: i64 = 1_700_000_000i64
+priv const TEST_NOW_NS: i64 = 1_700_000_000_000_000_000i64
+
+/// 고정 Unix 벽시계를 제공하는 테스트 전용 `std.sys.Clock` 레이어.
+priv layer FixedWallClock(wall_ns: i64): std.sys.Clock {
+    fn now() -> u64 { 0u64 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: wall_ns } }
+    fn sleep(_d: std.time.Duration) {}
+    fn zone_offset(_ts: std.time.Timestamp) -> i64 { 0i64 }
+}
+
+/// HS256 서명용 32바이트 테스트 시크릿.
+priv fn hs256_secret_a() -> [u8; 32] {
+    [1u8; 32]
+}
+
+/// 로테이션 검증용 별도 HS256 32바이트 시크릿.
+priv fn hs256_secret_b() -> [u8; 32] {
+    [2u8; 32]
+}
+
+/// HS512 서명용 64바이트 테스트 시크릿.
+priv fn hs512_secret() -> [u8; 64] {
+    [3u8; 64]
+}
+
+/// Ed25519 테스트 시드(32바이트).
+priv fn ed25519_seed() -> [u8; 32] {
+    [4u8; 32]
+}
+
+/// 테스트용 서명 클레임 페이로드.
+@derive(std.Json)
+priv struct TestJwtPayload {
+    pub iss: str = "https://issuer.example"
+    pub aud: str = "pump-api"
+    pub sub: str = "user-42"
+    pub exp: i64 = 1_700_003_600i64
+    pub nbf: i64 = 1_699_999_900i64
+    pub iat: i64 = 1_699_999_950i64
+    pub tenant_id: Option<str> = .Some("tenant-a")
+    pub roles: Vec<str> = ["admin"]
+    pub scopes: Vec<str> = ["tasks:read"]
+    pub scope: Option<str> = .Some("tasks:write")
+}
+
+/// 테스트 HS256 서명 토큰을 생성한다.
+priv fn sign_test_token(
+    hdr: jwt.Header,
+    payload: TestJwtPayload,
+    sk: jwt.SigningKey
+) -> str {
+    try {
+        jwt.sign_typed(hdr, payload, sk)?
+    } catch {
+        _ => {
+            assert false
+            ""
+        }
+    }
+}
+
+/// 기본 검증 설정(HS256 단일 키)을 생성한다.
+priv fn base_hs256_config() -> AuthConfig {
+    let vk = try {
+        jwt.VerifyingKey.hs256(hs256_secret_a())?
+    } catch {
+        _ => {
+            assert false
+            jwt.VerifyingKey.ed25519_from_array([0u8; 32])
+        }
+    }
+    AuthConfig {
+        keys: [KeyEntry { kid: .Some("k1"), key: vk }]
+        allowed_algorithms: jwt.AlgorithmSet.only(.HS256)
+        issuer: .Some("https://issuer.example")
+        audience: .Some("pump-api")
+        required_typ: .Some("at+jwt")
+        accept_api_key_header: .Some("X-Signed-Jwt")
+    }
+}
+
+test "JwtAuthenticator verifies valid Bearer and configured gateway ApiKey JWT" {
+    let sk = try { jwt.SigningKey.hs256(hs256_secret_a())? } catch { _ => { assert false; return } }
+    let hdr = jwt.Header { alg: .HS256, typ: .Some("at+jwt"), kid: .Some("k1") }
+    let tok = sign_test_token(hdr, TestJwtPayload {}, sk)
+    let cfg = base_hs256_config()
+
+    let ok = try {
+        provide { FixedWallClock(TEST_NOW_NS), JwtAuthenticator(cfg) } {
+            let res = pump.Authenticator.authenticate(pump.Credentials.Bearer(tok.clone()))
+            assert res is .Ok(p)
+                && p.subject == "user-42"
+                && p.tenant_id == .Some("tenant-a")
+                && p.has_role("admin")
+                && p.has_scope("tasks:read")
+                && p.has_scope("tasks:write")
+
+            let gw_res = pump.Authenticator.authenticate(
+                pump.Credentials.ApiKey { header: "x-signed-jwt", value: tok.clone() }
+            )
+            assert gw_res is .Ok(p) && p.subject == "user-42"
+
+            // 허용되지 않은 헤더 이름으로 전달된 ApiKey는 무조건 거부
+            let wrong_hdr = pump.Authenticator.authenticate(
+                pump.Credentials.ApiKey { header: "X-Other-Header", value: tok.clone() }
+            )
+            assert wrong_hdr is .Err(pump.AuthFailure.InvalidCredentials)
+
+            assert pump.Authenticator.authenticate(pump.Credentials.None)
+                is .Err(pump.AuthFailure.MissingCredentials)
+        }
+        true
+    } catch {
+        JwtAuthConfigError.EmptyKeys
+        | JwtAuthConfigError.TooManyKeys
+        | JwtAuthConfigError.EmptyKid
+        | JwtAuthConfigError.DuplicateKey
+        | JwtAuthConfigError.EmptyAllowedAlgorithms
+        | JwtAuthConfigError.ZeroMaxRoles
+        | JwtAuthConfigError.ZeroMaxScopes
+        | JwtAuthConfigError.InvalidApiKeyHeader => false
+    }
+    assert ok
+}
+
+test "JwtAuthenticator rejects alg none, algorithm confusion, bad exp/nbf/iss/aud/typ, tampering, and oversize" {
+    let sk_a = try { jwt.SigningKey.hs256(hs256_secret_a())? } catch { _ => { assert false; return } }
+    let sk_512 = try { jwt.SigningKey.hs512(hs512_secret())? } catch { _ => { assert false; return } }
+    let sk_ed = jwt.SigningKey.ed25519_from_array(ed25519_seed())
+    let valid_hdr = jwt.Header { alg: .HS256, typ: .Some("at+jwt"), kid: .Some("k1") }
+
+    let expired = sign_test_token(valid_hdr, TestJwtPayload { exp: TEST_NOW_SECS - 1i64 }, sk_a)
+    let future_nbf = sign_test_token(valid_hdr, TestJwtPayload { nbf: TEST_NOW_SECS + 60i64 }, sk_a)
+    let bad_iss = sign_test_token(valid_hdr, TestJwtPayload { iss: "https://evil.example" }, sk_a)
+    let bad_aud = sign_test_token(valid_hdr, TestJwtPayload { aud: "other-api" }, sk_a)
+    let bad_typ = sign_test_token(jwt.Header { alg: .HS256, typ: .Some("JWT"), kid: .Some("k1") }, TestJwtPayload {}, sk_a)
+    let hs512_tok = sign_test_token(jwt.Header { alg: .HS512, typ: .Some("at+jwt"), kid: .Some("k1") }, TestJwtPayload {}, sk_512)
+    let ed_tok = sign_test_token(jwt.Header { alg: .EdDSA, typ: .Some("at+jwt"), kid: .Some("k1") }, TestJwtPayload {}, sk_ed)
+    let good_tok = sign_test_token(valid_hdr, TestJwtPayload {}, sk_a)
+    let tampered = "${good_tok}x"
+    // {"alg":"none","typ":"at+jwt"}.{"sub":"user-42","exp":1700003600}.
+    let alg_none = "eyJhbGciOiJub25lIiwidHlwIjoiYXQrand0In0.eyJzdWIiOiJ1c2VyLTQyIiwiZXhwIjoxNzAwMDAzNjAwfQ."
+    let oversize = "a".repeat(MAX_JWT_TOKEN_BYTES + 1u64)
+
+    let ok = try {
+        provide { FixedWallClock(TEST_NOW_NS), JwtAuthenticator(base_hs256_config()) } {
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(expired)) is .Err(_)
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(future_nbf)) is .Err(_)
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(bad_iss)) is .Err(_)
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(bad_aud)) is .Err(_)
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(bad_typ)) is .Err(_)
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(hs512_tok)) is .Err(_)
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(ed_tok)) is .Err(_)
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(tampered)) is .Err(_)
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(alg_none)) is .Err(pump.AuthFailure.MalformedCredentials)
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(oversize)) is .Err(pump.AuthFailure.MalformedCredentials)
+        }
+        true
+    } catch {
+        JwtAuthConfigError.EmptyKeys
+        | JwtAuthConfigError.TooManyKeys
+        | JwtAuthConfigError.EmptyKid
+        | JwtAuthConfigError.DuplicateKey
+        | JwtAuthConfigError.EmptyAllowedAlgorithms
+        | JwtAuthConfigError.ZeroMaxRoles
+        | JwtAuthConfigError.ZeroMaxScopes
+        | JwtAuthConfigError.InvalidApiKeyHeader => false
+    }
+    assert ok
+}
+
+test "JwtAuthenticator supports kid rotation and rejects unknown kid, blank sub, and claim caps" {
+    let sk_a = try { jwt.SigningKey.hs256(hs256_secret_a())? } catch { _ => { assert false; return } }
+    let sk_b = try { jwt.SigningKey.hs256(hs256_secret_b())? } catch { _ => { assert false; return } }
+    let vk_a = try { jwt.VerifyingKey.hs256(hs256_secret_a())? } catch { _ => { assert false; return } }
+    let vk_b = try { jwt.VerifyingKey.hs256(hs256_secret_b())? } catch { _ => { assert false; return } }
+
+    let cfg = AuthConfig {
+        keys: [
+            KeyEntry { kid: .Some("k1"), key: vk_a }
+            KeyEntry { kid: .Some("k2"), key: vk_b }
+        ]
+        allowed_algorithms: jwt.AlgorithmSet.only(.HS256)
+        max_roles: 1u64
+        max_scopes: 1u64
+    }
+
+    let tok_k2 = sign_test_token(jwt.Header { alg: .HS256, kid: .Some("k2") }, TestJwtPayload { scopes: [] }, sk_b)
+    let tok_unknown = sign_test_token(jwt.Header { alg: .HS256, kid: .Some("k3") }, TestJwtPayload { scopes: [] }, sk_b)
+    let tok_no_kid = sign_test_token(jwt.Header { alg: .HS256 }, TestJwtPayload { scopes: [] }, sk_a)
+    let tok_blank_sub = sign_test_token(jwt.Header { alg: .HS256, kid: .Some("k1") }, TestJwtPayload { sub: "   ", scopes: [] }, sk_a)
+    let tok_many_roles = sign_test_token(jwt.Header { alg: .HS256, kid: .Some("k1") }, TestJwtPayload { roles: ["a", "b"], scopes: [] }, sk_a)
+    let tok_many_scopes = sign_test_token(jwt.Header { alg: .HS256, kid: .Some("k1") }, TestJwtPayload { scopes: ["s1", "s2"], scope: .None }, sk_a)
+
+    let ok = try {
+        provide { FixedWallClock(TEST_NOW_NS), JwtAuthenticator(cfg) } {
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(tok_k2)) is .Ok(_)
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(tok_unknown)) is .Err(pump.AuthFailure.InvalidCredentials)
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(tok_no_kid)) is .Err(pump.AuthFailure.InvalidCredentials)
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(tok_blank_sub)) is .Err(pump.AuthFailure.InvalidCredentials)
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(tok_many_roles)) is .Err(pump.AuthFailure.InvalidCredentials)
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(tok_many_scopes)) is .Err(pump.AuthFailure.InvalidCredentials)
+        }
+        true
+    } catch {
+        JwtAuthConfigError.EmptyKeys
+        | JwtAuthConfigError.TooManyKeys
+        | JwtAuthConfigError.EmptyKid
+        | JwtAuthConfigError.DuplicateKey
+        | JwtAuthConfigError.EmptyAllowedAlgorithms
+        | JwtAuthConfigError.ZeroMaxRoles
+        | JwtAuthConfigError.ZeroMaxScopes
+        | JwtAuthConfigError.InvalidApiKeyHeader => false
+    }
+    assert ok
+}
+
+test "JwtAuthenticator rejects empty keys, empty allowed algorithms, and duplicate kid" {
+    let vk = try { jwt.VerifyingKey.hs256(hs256_secret_a())? } catch { _ => { assert false; return } }
+
+    let empty_keys = try {
+        provide { FixedWallClock(TEST_NOW_NS), JwtAuthenticator(AuthConfig { keys: [], allowed_algorithms: jwt.AlgorithmSet.only(.HS256) }) } {}
+        false
+    } catch {
+        JwtAuthConfigError.EmptyKeys => true
+        JwtAuthConfigError.TooManyKeys
+        | JwtAuthConfigError.EmptyKid
+        | JwtAuthConfigError.DuplicateKey
+        | JwtAuthConfigError.EmptyAllowedAlgorithms
+        | JwtAuthConfigError.ZeroMaxRoles
+        | JwtAuthConfigError.ZeroMaxScopes
+        | JwtAuthConfigError.InvalidApiKeyHeader => false
+    }
+    assert empty_keys
+
+    let empty_algs = try {
+        provide { FixedWallClock(TEST_NOW_NS), JwtAuthenticator(AuthConfig { keys: [KeyEntry { key: vk.clone() }], allowed_algorithms: jwt.AlgorithmSet.empty() }) } {}
+        false
+    } catch {
+        JwtAuthConfigError.EmptyAllowedAlgorithms => true
+        JwtAuthConfigError.EmptyKeys
+        | JwtAuthConfigError.TooManyKeys
+        | JwtAuthConfigError.EmptyKid
+        | JwtAuthConfigError.DuplicateKey
+        | JwtAuthConfigError.ZeroMaxRoles
+        | JwtAuthConfigError.ZeroMaxScopes
+        | JwtAuthConfigError.InvalidApiKeyHeader => false
+    }
+    assert empty_algs
+
+    let dup_kid = try {
+        provide { FixedWallClock(TEST_NOW_NS), JwtAuthenticator(AuthConfig {
+            keys: [
+                KeyEntry { kid: .Some("dup"), key: vk.clone() }
+                KeyEntry { kid: .Some("dup"), key: vk.clone() }
+            ]
+            allowed_algorithms: jwt.AlgorithmSet.only(.HS256)
+        }) } {}
+        false
+    } catch {
+        JwtAuthConfigError.DuplicateKey => true
+        JwtAuthConfigError.EmptyKeys
+        | JwtAuthConfigError.TooManyKeys
+        | JwtAuthConfigError.EmptyKid
+        | JwtAuthConfigError.EmptyAllowedAlgorithms
+        | JwtAuthConfigError.ZeroMaxRoles
+        | JwtAuthConfigError.ZeroMaxScopes
+        | JwtAuthConfigError.InvalidApiKeyHeader => false
+    }
+    assert dup_kid
+}

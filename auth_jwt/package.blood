@@ -1,0 +1,16 @@
+/// `pump.jwt`: `pkg/jwt` 기반 선택적 JWT·게이트웨이 서명 헤더 인증기 패키지.
+///
+/// 주의: Blood의 `std.crypto`와 `pkg/jwt`는 1.0 이전 미감사 프리알파 구현이므로
+/// 신뢰되지 않은 프로덕션 트래픽 검증에 직접 사용하지 않는다.
+Package {
+    name: "pump.jwt"
+    src: "src"
+    version: "0.2.1"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "pump", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jwt", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}
