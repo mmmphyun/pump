@@ -72,7 +72,12 @@ priv fn bench_mw_tokens() -> Vec<pump.StaticTokenEntry> {
 
 /// 미들웨어 없는 순수 `http.App`의 인메모리 `http.dispatch` 비용을 측정한다.
 pub fn bench_dispatch_bare_app(mut b: std.perf.Bencher) -> u64 {
+    let .Some(check_req) = bench_build_request(true) else {
+        assert false
+        return 0u64
+    }
     let .Some(req) = bench_build_request(true) else {
+        assert false
         return 0u64
     }
     let acc: u64 = 0u64
@@ -93,7 +98,7 @@ pub fn bench_dispatch_bare_app(mut b: std.perf.Bencher) -> u64 {
             assert false
             return 0u64
         }
-        let check_res = http.dispatch(router, mut req)
+        let check_res = http.dispatch(router, mut check_req)
         assert check_res.status == 200u16
         while b.step() {
             let res = http.dispatch(router, mut req)
@@ -105,7 +110,12 @@ pub fn bench_dispatch_bare_app(mut b: std.perf.Bencher) -> u64 {
 
 /// 전체 `pump` 6계층 미들웨어 스택(인증 성공 `200`)의 인메모리 `http.dispatch` 비용을 측정한다.
 pub fn bench_dispatch_pump_stack_authed(mut b: std.perf.Bencher) -> u64 {
+    let .Some(check_req) = bench_build_request(true) else {
+        assert false
+        return 0u64
+    }
     let .Some(req) = bench_build_request(true) else {
+        assert false
         return 0u64
     }
     let tokens = bench_mw_tokens()
@@ -125,8 +135,10 @@ pub fn bench_dispatch_pump_stack_authed(mut b: std.perf.Bencher) -> u64 {
             pump.RequestId(pump.RequestIdConfig {}),
         } {
             let router = http.compile_app()?
-            let check_res = http.dispatch(router, mut req)
+            let check_res = http.dispatch(router, mut check_req)
             assert check_res.status == 200u16
+            assert check_res.header("X-Request-Id") is .Some(_)
+            assert pump.RequestCtx.request_id() == ""
             while b.step() {
                 let res = http.dispatch(router, mut req)
                 acc = acc.wrapping_add(res.status.to_u64())
@@ -150,7 +162,12 @@ pub fn bench_dispatch_pump_stack_authed(mut b: std.perf.Bencher) -> u64 {
 
 /// 전체 `pump` 6계층 미들웨어 스택(미인증 거부 `401`)의 인메모리 `http.dispatch` 비용을 측정한다.
 pub fn bench_dispatch_pump_stack_401(mut b: std.perf.Bencher) -> u64 {
+    let .Some(check_req) = bench_build_request(false) else {
+        assert false
+        return 0u64
+    }
     let .Some(req) = bench_build_request(false) else {
+        assert false
         return 0u64
     }
     let tokens = bench_mw_tokens()
@@ -170,8 +187,10 @@ pub fn bench_dispatch_pump_stack_401(mut b: std.perf.Bencher) -> u64 {
             pump.RequestId(pump.RequestIdConfig {}),
         } {
             let router = http.compile_app()?
-            let check_res = http.dispatch(router, mut req)
+            let check_res = http.dispatch(router, mut check_req)
             assert check_res.status == 401u16
+            assert check_res.header("X-Request-Id") is .Some(_)
+            assert pump.RequestCtx.request_id() == ""
             while b.step() {
                 let res = http.dispatch(router, mut req)
                 acc = acc.wrapping_add(res.status.to_u64())
