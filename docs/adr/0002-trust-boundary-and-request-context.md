@@ -11,7 +11,9 @@ In Blood HTTP servers, an unhandled runtime trap terminates the entire process w
 ## Decision
 
 1. **Canonical pipeline order** (outermost ingress to innermost handler):
-   `AccessLog (pump.ops)` -> `Metrics (pump.ops)` -> `RequestId` -> `SecurityHeaders` -> `Cors` -> `ProblemErrors` -> `BodyLimit` -> `AuthGuard` -> `RateLimit` -> `Module / App Handler`.
+   `RequestId` -> `AccessLog (pump.ops)` -> `Metrics (pump.ops)` -> `SecurityHeaders` -> `Cors` -> `ProblemErrors` -> `BodyLimit` -> `HealthRoutes` -> `OpenApiRoute` -> `AuthGuard` -> `RateLimit` -> `Module / App Handler`.
+   - `RequestId` sits outside `AccessLog` so `AccessLog` observes the populated `request_id` before `RequestId`'s `defer RequestCtx.clear()` clears it on exit.
+   - `HealthRoutes` and `OpenApiRoute` sit outside `AuthGuard` only when those endpoints are intentionally public; otherwise place them inside `AuthGuard`.
 2. **Strict `401 -> 404 -> 403` precedence** in `AuthGuard`:
    - Public routes are fail-closed by default.
    - Non-public routes authenticate credentials before route existence (`404`/`405`), before authorization (`403`), and before per-principal rate-limit deduction (`429`).
