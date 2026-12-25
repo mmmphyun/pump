@@ -4,6 +4,24 @@ All notable changes to `pump` will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) within Blood pre-1.0 constraints.
 
+## [0.2.1] - 2026-12-25
+
+### Fixed
+- `ops/package.blood`: 외부 소비자 설치를 차단하던 `pump` `.Path` 의존성을 워크스페이스·잠금 이름 참조로 수정.
+- `core/src/middleware.blood`: `raw_header_bounds` 및 `next_raw_header_line` 공용 스캐너로 통합하고 단독 LF, 내부 빈 줄, 비-`tchar` 헤더명(`http.token_end`)을 `400`으로 거부.
+- `examples/modular_app`: `PORT` 환경 변수(기본 `8080`, ASCII 숫자·선행 `'0'` 금지·`1-65535`) 검증 추가.
+- `bench/baselines`: FastAPI 공백 제목 거부 및 `\A`/`\Z` 요청 ID 정규식, Express `express.json()` 인증 후 배치 및 `/^\d+$/` ID 검증 정렬.
+
+### Changed
+- `bench/middleware_bench/`: `core/src/middleware_bench.blood`를 독립 워크스페이스 멤버로 분리해 외부 소비자 `blood check` 시 `std.perf.Bencher.step` 권한 거부 제거.
+- `core/package.blood`, `ops/package.blood`: 패키지 버전 `0.2.1` 동기화.
+- `core/src/validate_fuzz_tests.blood`: `@tag("vm-fuzz")` 부여 및 CI 릴리즈 테스트를 `blood test --release --skip-tag vm-fuzz`로 단순화.
+- `.github/workflows/ci.yml`: 6개 GitHub Actions Node-24 커밋 SHA 고정, `BLOOD_LINUX_SHA256` 직접 핀, `scripts/verify_graceful_drain.py` 및 외부 소비자 3종(`core_only`, `with_ops`, `ops_only`) 스모크 추가.
+
+### Verified
+- Linux x86-64 CI Run `51776079060`: `blood check` 통과, `blood lint` `0`건, `blood test` `123/123`, `blood test --release --skip-tag vm-fuzz` `122/122`, `idle SIGTERM graceful exit: exit=0`, 외부 소비자 3종(`lock`/`check`/`test`) 통과.
+- 업스트림 이슈 등록: `anomalyco/blood#5534` (`v0.0.23` 및 `v0.0.22` 재현 확인, `members: [".", "ops"]` 루트 `caps` 오검사).
+
 ## [0.2.0] - 2026-12-25
 
 ### Added
