@@ -400,8 +400,8 @@ def render_markdown(results: dict[str, Any]) -> str:
             f"| {item['name']} | {item['footprint_mib']:.2f} | {item['footprint_note']} | {item['cold_start_median_ms']:.2f} | {rss} |"
         )
 
-    lines.extend(["", "## 처리량 (RPS) 및 지연 (p99 ms)", ""])
-    lines.append("| 대상 | S1 401 RPS (p99) | S2 422 RPS (p99) | S3 200 RPS (p99) | S4 201 RPS (p99) | 총 에러 |")
+    lines.extend(["", "## 처리량 (RPS) 및 지연 (p50 / p95 / p99 ms)", ""])
+    lines.append("| 대상 | S1 401 RPS (p50/p95/p99) | S2 422 RPS (p50/p95/p99) | S3 200 RPS (p50/p95/p99) | S4 201 RPS (p50/p95/p99) | 총 에러 |")
     lines.append("|---|---:|---:|---:|---:|---:|")
     for item in results["targets"]:
         cells = []
@@ -409,24 +409,30 @@ def render_markdown(results: dict[str, Any]) -> str:
         for s_name, *_ in SCENARIOS:
             s = item["scenarios"][s_name]
             total_err += s["errors"]
-            cells.append(f"{s['rps']:.1f} ({s['p99_ms']:.2f}ms)")
+            cells.append(f"{s['rps']:.1f} ({s['p50_ms']:.2f}/{s['p95_ms']:.2f}/{s['p99_ms']:.2f}ms)")
         lines.append(f"| {item['name']} | " + " | ".join(cells) + f" | {total_err} |")
 
     by_name = {t["name"]: t for t in results["targets"]}
     if "pump" in by_name and "raw_pkg_http" in by_name:
         lines.extend(["", "## `pump` 미들웨어 오버헤드 (`pump` / `raw_pkg_http`)", ""])
         for s_name, *_ in SCENARIOS:
-            p_rps = by_name["pump"]["scenarios"][s_name]["rps"]
-            r_rps = by_name["raw_pkg_http"]["scenarios"][s_name]["rps"]
-            p_p99 = by_name["pump"]["scenarios"][s_name]["p99_ms"]
-            r_p99 = by_name["raw_pkg_http"]["scenarios"][s_name]["p99_ms"]
+            p_s = by_name["pump"]["scenarios"][s_name]
+            r_s = by_name["raw_pkg_http"]["scenarios"][s_name]
+            p_rps, r_rps = p_s["rps"], r_s["rps"]
             ratio = (p_rps / r_rps * 100.0) if r_rps > 0 else 0.0
-            p99_ratio = (p_p99 / r_p99) if r_p99 > 0 else 0.0
+            p50_ratio = (p_s["p50_ms"] / r_s["p50_ms"]) if r_s["p50_ms"] > 0 else 0.0
+            p95_ratio = (p_s["p95_ms"] / r_s["p95_ms"]) if r_s["p95_ms"] > 0 else 0.0
+            p99_ratio = (p_s["p99_ms"] / r_s["p99_ms"]) if r_s["p99_ms"] > 0 else 0.0
             lines.append(
-                f"- `{s_name}`: `{ratio:.1f}%` RPS (`{p_rps:.1f}` vs `{r_rps:.1f}`), p99 `{p99_ratio:.2f}x`"
+                f"- `{s_name}`: `{ratio:.1f}%` RPS (`{p_rps:.1f}` vs `{r_rps:.1f}`), "
+                f"p50 `{p50_ratio:.2f}x`, p95 `{p95_ratio:.2f}x`, p99 `{p99_ratio:.2f}x`"
             )
 
-    for peer_key, peer_label in (("fastapi_uvicorn", "FastAPI + Uvicorn"), ("express_node", "Express / Node.js")):
+    for peer_key, peer_label in (
+        ("go_net_http", "Go net/http (GOMAXPROCS=1)"),
+        ("fastapi_uvicorn", "FastAPI + Uvicorn"),
+        ("express_node", "Express / Node.js"),
+    ):
         if "pump" in by_name and peer_key in by_name:
             lines.extend(["", f"## `pump` vs {peer_label}", ""])
             p_cold = by_name["pump"]["cold_start_median_ms"]
@@ -512,6 +518,27 @@ def main() -> int:
         skipped.append(f"`raw_pkg_http` 바이너리 없음: {raw_bin}")
 
     if not args.skip_baselines:
+        go_bin = ROOT / "target" / f"go_bench_server{ext}"
+        if go_bin.exists():
+            targets.append(
+                measure_target(
+                    "go_net_http",
+                    [str(go_bin)],
+                    18084,
+                    base_env | {"PORT": "18084", "GOMAXPROCS": "1"},
+                    ROOT,
+                    go_bin.stat().st_size,
+                    "single native exe (GOMAXPROCS=1)",
+                    args.concurrency,
+                    args.warmup,
+                    args.duration,
+                    args.cold_runs,
+                    args.client_procs,
+                )
+            )
+        else:
+            skipped.append(f"`go_net_http` 바이너리 없음: {go_bin}")
+
         fastapi_dir = ROOT / "bench" / "baselines" / "fastapi_app"
         with tempfile.TemporaryDirectory(prefix="pump-bench-py-") as tmp:
             venv_info = setup_isolated_fastapi_venv(Path(tmp)) if (fastapi_dir / "app.py").exists() else None
