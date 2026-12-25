@@ -94,7 +94,7 @@ def wait_ready(
             status, headers, body = http_req(port, "GET", "/readyz")
             if status == 200:
                 return status, headers, body
-        except OSError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             last_err = exc
         time.sleep(0.05)
     raise AssertionError(f"server did not become ready within {deadline_sec}s (last_err={last_err})")
@@ -176,41 +176,69 @@ def verify_live_endpoints(port: int) -> None:
     print("PASS live endpoints: healthz/readyz/openapi/RBAC/idempotency/BOLA")
 
 
+MAX_HTTP_RESPONSE_BYTES = 1_048_576
+
+
 def recv_http_response(sock: socket.socket, timeout: float = 5.0) -> Tuple[int, Dict[str, str], bytes]:
-    sock.settimeout(timeout)
+    deadline = time.monotonic() + timeout
     buf = bytearray()
     header_end = -1
     content_length: Optional[int] = None
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError(f"timed out reading HTTP response ({len(buf)} bytes buffered)")
+        sock.settimeout(remaining)
         chunk = sock.recv(4096)
         if not chunk:
             break
+        if len(buf) + len(chunk) > MAX_HTTP_RESPONSE_BYTES:
+            raise AssertionError("HTTP response exceeded maximum buffer size")
         buf.extend(chunk)
         if header_end < 0:
             idx = buf.find(b"\r\n\r\n")
             if idx >= 0:
                 header_end = idx + 4
                 head_text = buf[:idx].decode("iso-8859-1")
+                seen_cl = False
                 for line in head_text.split("\r\n")[1:]:
-                    if ":" in line:
-                        k, v = line.split(":", 1)
-                        if k.strip().lower() == "content-length":
-                            content_length = int(v.strip())
+                    if ":" not in line:
+                        continue
+                    k, v = line.split(":", 1)
+                    kl = k.strip().lower()
+                    vs = v.strip()
+                    if kl == "transfer-encoding" and "chunked" in vs.lower():
+                        raise AssertionError("unexpected chunked response on in-flight POST")
+                    if kl == "content-length":
+                        if seen_cl:
+                            raise AssertionError("duplicate Content-Length in response")
+                        if not vs.isascii() or not vs.isdigit():
+                            raise AssertionError(f"invalid Content-Length in response: {vs!r}")
+                        content_length = int(vs)
+                        seen_cl = True
         if header_end >= 0 and content_length is not None and len(buf) - header_end >= content_length:
             break
     if header_end < 0:
-        raise AssertionError(f"incomplete HTTP response: {bytes(buf)!r}")
+        raise AssertionError(f"incomplete HTTP response headers: {bytes(buf)!r}")
     head_lines = buf[: header_end - 4].decode("iso-8859-1").split("\r\n")
     parts = head_lines[0].split(" ", 2)
-    if len(parts) < 2:
+    if len(parts) < 2 or not parts[1].isascii() or not parts[1].isdigit():
         raise AssertionError(f"malformed status line: {head_lines[0]!r}")
     status = int(parts[1])
     headers: Dict[str, str] = {}
     for line in head_lines[1:]:
         if ":" in line:
             k, v = line.split(":", 1)
-            headers[k.strip().lower()] = v.strip()
-    body = bytes(buf[header_end : header_end + content_length] if content_length is not None else buf[header_end:])
+            kl = k.strip().lower()
+            vs = v.strip()
+            headers[kl] = f"{headers[kl]}, {vs}" if kl in headers else vs
+    raw_body = bytes(buf[header_end:])
+    if content_length is not None:
+        if len(raw_body) < content_length:
+            raise AssertionError(f"truncated HTTP body: got {len(raw_body)} < {content_length}")
+        body = raw_body[:content_length]
+    else:
+        body = raw_body
     return status, headers, body
 
 
@@ -239,9 +267,10 @@ def verify_inflight_sigterm_drain(port: int, proc: subprocess.Popen[bytes], err_
         res_before = conn_b.getresponse()
         body_before = res_before.read()
         assert res_before.status == 200, f"pre-SIGTERM /readyz status={res_before.status} body={body_before!r}"
+        assert not res_before.will_close, "expected keep-alive on pre-SIGTERM /readyz"
 
         proc.send_signal(signal.SIGTERM)
-        time.sleep(0.15)
+        time.sleep(0.25)
         assert proc.poll() is None, f"server exited while request was in-flight (rc={proc.returncode})"
 
         conn_b.request("GET", "/readyz")
@@ -296,12 +325,18 @@ def main() -> int:
 
     # Startup fail-closed validation
     assert_exits_one(binary, {}, "missing tokens")
+    assert_exits_one(binary, {"PUMP_USER_TOKEN": USER_TOKEN}, "single token only")
+    assert_exits_one(
+        binary,
+        {"PUMP_USER_TOKEN": "   ", "PUMP_ADMIN_TOKEN": ADMIN_TOKEN},
+        "blank token",
+    )
     assert_exits_one(
         binary,
         {"PUMP_USER_TOKEN": "same-tok", "PUMP_ADMIN_TOKEN": "same-tok"},
         "identical tokens",
     )
-    for bad_port in ("invalid", "0", "65536", "+8080"):
+    for bad_port in ("invalid", "0", "08080", "65536", "+8080"):
         assert_exits_one(
             binary,
             {"PUMP_USER_TOKEN": USER_TOKEN, "PUMP_ADMIN_TOKEN": ADMIN_TOKEN, "PORT": bad_port},
@@ -315,15 +350,18 @@ def main() -> int:
     env["PORT"] = str(port)
 
     # Use temp files instead of OS pipes to avoid 64 KiB buffer deadlocks from AccessLog output.
-    out_tmp = tempfile.TemporaryFile()
-    err_tmp = tempfile.TemporaryFile()
-    proc = subprocess.Popen(
-        [binary],
-        env=env,
-        stdout=out_tmp,
-        stderr=err_tmp,
-    )
+    out_tmp = None
+    err_tmp = None
+    proc: Optional[subprocess.Popen[bytes]] = None
     try:
+        out_tmp = tempfile.TemporaryFile()
+        err_tmp = tempfile.TemporaryFile()
+        proc = subprocess.Popen(
+            [binary],
+            env=env,
+            stdout=out_tmp,
+            stderr=err_tmp,
+        )
         wait_ready(port, proc, err_tmp, deadline_sec=5.0)
         verify_live_endpoints(port)
 
@@ -334,11 +372,13 @@ def main() -> int:
         else:
             verify_inflight_sigterm_drain(port, proc, err_tmp)
     finally:
-        if proc.poll() is None:
+        if proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
-        out_tmp.close()
-        err_tmp.close()
+        if out_tmp is not None:
+            out_tmp.close()
+        if err_tmp is not None:
+            err_tmp.close()
 
     return 0
 
