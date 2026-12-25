@@ -1,0 +1,225 @@
+/// HTTP 요청·응답 공통 미들웨어 레이어(`RequestId`, `SecurityHeaders`, `Cors`, `BodyLimit`, `BodyLimitHeadGate`).
+///
+/// 왜 필요한가:
+/// 개별 핸들러가 중복 구현하기 쉬운 요청 상관관계 ID 검증, 보안 응답 헤더 기본값 부여,
+/// fail-closed CORS 처리, 비정상·대용량 본문 조기 차단을 `http.App` 및 `http.HeadGate` 레이어로 표준화하기 위함.
+namespace pump
+
+/// `RequestId` 레이어의 입력 헤더·응답 헤더·검증 정책 설정.
+pub struct RequestIdConfig {
+    /// 클라이언트 요청에서 상관관계 ID를 읽을 헤더 이름(ASCII 대소문자 무시).
+    pub header_name: str = "x-request-id"
+    /// 응답에 결정된 요청 ID를 기록할 헤더 이름.
+    pub response_header: str = "X-Request-Id"
+    /// `true`이면 유효한 클라이언트 제공 ID를 채택하고, `false`이면 항상 서버가 새로 생성한다.
+    pub accept_client_header: bool = true
+    /// 허용할 클라이언트 요청 ID의 최대 바이트 길이.
+    ///
+    /// 제약: `0`이면 클라이언트 ID를 전면 거부하고, `1024`를 초과하면 내부적으로 `1024`로 클램프한다.
+    pub max_len: u64 = 128
+}
+
+/// 클라이언트 요청 ID가 길이 상한과 안전 문자 집합(`[A-Za-z0-9._-]`)을 만족하는지 힙 할당 없이 검사한다.
+///
+/// CRLF, 제어 문자, 공백, 비-ASCII 바이트를 모두 거부해 헤더 주입·로그 위조를 차단한다.
+priv fn is_valid_request_id(id: str, max_len: u64) -> bool {
+    if max_len == 0 {
+        return false
+    }
+    let eff_max: u64 = if max_len > 1024 { 1024 } else { max_len }
+    let n = id.len()
+    if n == 0 || n > eff_max {
+        return false
+    }
+    for i in 0..n {
+        let b = id.byte(i)
+        let ok = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// 요청과 설정으로부터 유효한 요청 ID를 결정하거나 새 고유 ID(`pump-req-<n>`)를 생성한다.
+priv fn resolve_request_id(req: http.Request, config: RequestIdConfig) -> str {
+    let cand_opt: Option<str> = if config.accept_client_header {
+        req.header(config.header_name)
+    } else {
+        .None
+    }
+    match move cand_opt {
+        .Some(cand) => if is_valid_request_id(cand, config.max_len) {
+            cand
+        } else {
+            "pump-req-${std.sync.next_unique_id()}"
+        }
+        .None => "pump-req-${std.sync.next_unique_id()}"
+    }
+}
+
+/// 요청 ID를 결정해 `RequestCtx`와 응답 헤더에 전파하는 `http.App` 미들웨어 레이어.
+///
+/// 부작용 및 주의사항:
+/// - 이전 요청의 트랩으로 슬롯이 잔류했을 가능성에 대비해 진입 시 `RequestCtx.reset()`을 먼저 호출한다.
+/// - 구조적 종료 시 `defer RequestCtx.clear()`로 슬롯을 비워 다음 요청으로의 상태 누출을 막는다.
+/// - 트랩은 `defer`를 건너뛰므로 서버 루프와 조합 시 이 레이어의 진입 `reset()`이 이중 방어선 역할을 한다.
+pub layer RequestId(config: RequestIdConfig): http.App needs { http.App, RequestCtx } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        RequestCtx.reset()
+        defer RequestCtx.clear()
+        let id = resolve_request_id(req, config)
+        RequestCtx.set_request_id(id)
+        let res = http.App.handle(mut req)
+        res.with_header(config.response_header, id)
+    }
+}
+
+/// `SecurityHeaders` 레이어가 기본값으로 부여할 보안 응답 헤더 설정.
+///
+/// 각 필드가 `.None`이면 해당 헤더를 추가하지 않는다.
+pub struct SecurityHeadersConfig {
+    /// `X-Content-Type-Options` 기본값. MIME 스니핑 차단을 위해 `"nosniff"`로 초기화된다.
+    pub content_type_options: Option<str> = .Some("nosniff")
+    /// `X-Frame-Options` 기본값. 클릭재킹 방지를 위해 `"DENY"`로 초기화된다.
+    pub frame_options: Option<str> = .Some("DENY")
+    /// `Referrer-Policy` 기본값. 교차 출처 리퍼러 유출을 막기 위해 `"no-referrer"`로 초기화된다.
+    pub referrer_policy: Option<str> = .Some("no-referrer")
+    /// `Cross-Origin-Opener-Policy` 기본값.
+    pub coop: Option<str> = .Some("same-origin")
+    /// `Strict-Transport-Security` 기본값. 평문 HTTP 테스트 환경을 위해 기본 `.None`.
+    pub hsts: Option<str> = .None
+    /// `Content-Security-Policy` 기본값. 서비스별 정책 편차 때문에 기본 `.None`.
+    pub csp: Option<str> = .None
+}
+
+/// `value`가 `.Some`이고 응답에 동일 이름 헤더가 없을 때만 헤더를 기록한다.
+///
+/// 핸들러가 명시한 더 엄격한 헤더(예: 라우트별 CSP)를 덮어쓰지 않기 위해 존재 여부를 먼저 확인한다.
+priv fn set_header_if_absent(move res: http.Response, name: str, value: Option<str>) -> http.Response {
+    match value {
+        .Some(v) => if res.header(name) is .None {
+            res.with_header(name, v)
+        } else {
+            res
+        }
+        .None => res
+    }
+}
+
+/// 모든 응답(2xx, 4xx, 5xx)에 누락된 보안 헤더 기본값을 부여하는 `http.App` 미들웨어 레이어.
+///
+/// 제약: 하위 핸들러가 이미 설정한 동일 헤더(ASCII 대소문자 무시)는 유지하고 덮어쓰지 않는다.
+pub layer SecurityHeaders(config: SecurityHeadersConfig): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let res = http.App.handle(mut req)
+        let out = set_header_if_absent(move res, "X-Content-Type-Options", config.content_type_options)
+        let out = set_header_if_absent(move out, "X-Frame-Options", config.frame_options)
+        let out = set_header_if_absent(move out, "Referrer-Policy", config.referrer_policy)
+        let out = set_header_if_absent(move out, "Cross-Origin-Opener-Policy", config.coop)
+        let out = set_header_if_absent(move out, "Strict-Transport-Security", config.hsts)
+        set_header_if_absent(move out, "Content-Security-Policy", config.csp)
+    }
+}
+
+/// `http.Request.cors_preflight` 및 `http.Request.apply_cors`에 위임하는 CORS 미들웨어 레이어.
+///
+/// 설계 이유:
+/// - `OPTIONS` preflight 요청은 하위 `http.App.handle`을 호출하지 않고 즉시 응답해
+///   미인증 preflight가 인증·레이트리밋 버킷을 소모하거나 라우트 로직을 실행하지 않도록 차단한다.
+/// - 기본 정책(빈 `allow_origins`)의 fail-closed 동작과 크리덴셜·와일드카드 검증은 `pkg/http` 구현을 그대로 따른다.
+pub layer Cors(config: http.CorsConfig): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.Request.cors_preflight(req, config) is .Some(preflight_res) {
+            return preflight_res
+        }
+        let res = http.App.handle(mut req)
+        http.Request.apply_cors(req, mut res, config)
+        res
+    }
+}
+
+/// `BodyLimit` 및 `BodyLimitHeadGate`의 앱 전역 요청 본문 상한 설정.
+@derive(Copy)
+pub struct BodyLimitConfig {
+    /// 허용할 최대 요청 본문 바이트 수(기본 1 MiB).
+    pub max_bytes: u64 = 1_048_576
+}
+
+/// 헤더의 원시 `Content-Length`와 파싱된 `req.head.content_length`를 트랩 없이 검사한다.
+///
+/// - `Content-Length` 파싱 실패(`std.Malformed`)는 `400` Problem Details로 거부한다.
+/// - `u64` 오버플로(`std.Overflow`) 또는 `max_bytes` 초과는 `413` Problem Details로 거부한다.
+priv fn check_body_limit(req: http.Request, max_bytes: u64) -> Option<http.Response> {
+    if req.header("content-length") is .Some(raw_cl) {
+        let raw_bytes = std.bytes.of_str(raw_cl)
+        let raw_view: [u8] = raw_bytes.view_of()
+        let parsed = try {
+            http.content_length(raw_view, 0, raw_view.len())?
+        } catch {
+            std.Malformed { .. } => return .Some(http.Response.status_problem(400u16))
+            std.Overflow {} => return .Some(http.Response.status_problem(413u16))
+        }
+        if parsed > max_bytes {
+            return .Some(http.Response.status_problem(413u16))
+        }
+    }
+    if req.head.content_length > max_bytes {
+        return .Some(http.Response.status_problem(413u16))
+    }
+    .None
+}
+
+/// 앱 전역 요청 본문 크기를 헤더 및 실제 바이트 길이로 제한하는 `http.App` 미들웨어 레이어.
+///
+/// 참고:
+/// - `pkg/http`는 라우트별 `RoutePolicy.max_body` / `Endpoint.with_max_body` 제한도 제공한다.
+/// - `BodyLimit`과 [[BodyLimitHeadGate]]는 개별 라우트 설정과 무관하게 적용되는 앱 전역 상한을 제공한다.
+/// - `Content-Length`가 없는 chunked 요청도 `req.body_bytes().len()`으로 최종 방어한다.
+pub layer BodyLimit(config: BodyLimitConfig): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if check_body_limit(req, config.max_bytes) is .Some(res) {
+            return res
+        }
+        if req.body_bytes().len() > config.max_bytes {
+            return http.Response.status_problem(413u16)
+        }
+        http.App.handle(mut req)
+    }
+}
+
+/// 본문 수신 전에 헤더와 `req.head.content_length`만으로 초과 요청을 차단하는 `http.HeadGate` 레이어.
+///
+/// 참고:
+/// - `pkg/http`는 라우트별 `RoutePolicy.max_body` / `Endpoint.with_max_body` 제한도 제공한다.
+/// - 본문 바이트가 아직 도착하지 않은 시점이므로 `req.body_bytes()` 길이는 검사하지 않으며,
+///   chunked 요청의 실제 바이트 상한은 [[BodyLimit]] 또는 연결 `http.Config.max_body`가 함께 담당한다.
+pub layer BodyLimitHeadGate(config: BodyLimitConfig): http.HeadGate {
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        match move check_body_limit(req, config.max_bytes) {
+            .Some(res) => http.HeadVerdict.Reply(move res)
+            .None => http.HeadVerdict.for_head(req.head)
+        }
+    }
+}
