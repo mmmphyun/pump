@@ -16,19 +16,23 @@ priv fn finish_drain(drain: pump.DrainState) {
 
 /// 소켓·시그널 없이 `Starting -> Ready -> Draining -> Stopped` 수명주기 전이를 실행하는 헬퍼.
 ///
+/// `Starting` 이외의 상태에서는 콜백을 실행하지 않고 즉시 반환한다.
 /// 콜백이 정상 반환하거나 오류로 실패하더라도 `defer`를 통해 항상 `Draining -> Stopped`로 수렴한다.
 pub fn run_drain_lifecycle(
     drain: pump.DrainState,
     run: () -> () from { run } fails E,
 ) fails E {
+    if !drain.mark_ready() {
+        return
+    }
     defer finish_drain(drain)
-    let _ = drain.mark_ready()
     run()?
 }
 
 /// `drain` 상태를 `Ready`로 전환한 뒤 `http.serve_on_signals`를 실행하고 종료 시 `Stopped`로 마감한다.
 ///
 /// 부작용 및 주의사항:
+/// - `Starting` 이외의 상태(예: 이미 `Draining`·`Stopped`)라면 서버 루프를 시작하지 않고 즉시 반환한다.
 /// - `listener`와 `signals`의 소유권은 호출자가 유지하며 반환 후 호출자가 해제한다.
 /// - `RouteConflict` 또는 `IoError`로 조기 실패해도 `defer finish_drain(drain)`가 `Draining -> Stopped`를 보장한다.
 pub fn serve_with_drain(
@@ -37,7 +41,9 @@ pub fn serve_with_drain(
     signals: std.sys.SignalWatcher,
     options: http.ServeOptions,
 ) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    if !drain.mark_ready() {
+        return
+    }
     defer finish_drain(drain)
-    let _ = drain.mark_ready()
     http.serve_on_signals(listener, signals, options) { _ms: u64 => http.TickAction.Continue }?
 }

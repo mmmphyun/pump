@@ -44,18 +44,34 @@ test "run_drain_lifecycle transitions Starting -> Ready -> Stopped when callback
     assert !drain.is_live()
 }
 
-test "run_drain_lifecycle cannot regress out of Stopped on subsequent run" {
+test "run_drain_lifecycle cannot regress out of Stopped or invoke callback on subsequent run" {
     let drain = pump.DrainState.new()
     defer drain.release()
 
     run_drain_lifecycle(drain) {}
     assert drain.phase() is .Stopped
 
-    let saw_ready_second: bool = false
+    let called_second: bool = false
     run_drain_lifecycle(drain) {
-        saw_ready_second = drain.phase() is .Ready
+        called_second = true
     }
 
-    assert !saw_ready_second
+    assert !called_second
     assert drain.phase() is .Stopped
+}
+
+test "run_drain_lifecycle skips callback without mutating non-Starting Draining state" {
+    let drain = pump.DrainState.new()
+    defer drain.release()
+
+    assert drain.mark_draining()
+    assert drain.phase() is .Draining
+
+    let called: bool = false
+    run_drain_lifecycle(drain) {
+        called = true
+    }
+
+    assert !called
+    assert drain.phase() is .Draining
 }
