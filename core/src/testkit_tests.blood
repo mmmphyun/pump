@@ -1,0 +1,415 @@
+/// `testkit.blood`의 `TestRequest`, `TestResponse`, `TestClient` 통합 테스트.
+namespace pump
+
+/// JSON 왕복 테스트용 요청·응답 페이로드.
+@derive(Eq, Show, std.Json)
+priv struct TestItem {
+    pub id: str = ""
+    pub name: str
+}
+
+/// 에코 응답용 구조체.
+@derive(Eq, Show, std.Json)
+priv struct EchoInfo {
+    pub method: str
+    pub path: str
+    pub bearer: str = ""
+    pub api_key: str = ""
+    pub request_id: str = ""
+    pub body: str = ""
+}
+
+priv const ROUTE_GET_ITEM: u32 = 1u32
+priv const ROUTE_CREATE_ITEM: u32 = 2u32
+priv const ROUTE_PUT_ITEM: u32 = 3u32
+priv const ROUTE_PATCH_ITEM: u32 = 4u32
+priv const ROUTE_DELETE_ITEM: u32 = 5u32
+priv const ROUTE_ECHO: u32 = 6u32
+priv const ROUTE_VALIDATE_FAIL: u32 = 7u32
+priv const ROUTE_INTERNAL_FAIL: u32 = 8u32
+priv const ROUTE_BARE_BAD: u32 = 9u32
+priv const ROUTE_RAW_BODY: u32 = 10u32
+
+/// `TestClient` 테스트용 다중 메서드·오류 응답 스텁 애플리케이션.
+priv layer TestkitApp: http.App needs { RequestCtx } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/items/{id}", ROUTE_GET_ITEM)?
+        b.add(.Post, "/items", ROUTE_CREATE_ITEM)?
+        b.add(.Put, "/items/{id}", ROUTE_PUT_ITEM)?
+        b.add(.Patch, "/items/{id}", ROUTE_PATCH_ITEM)?
+        b.add(.Delete, "/items/{id}", ROUTE_DELETE_ITEM)?
+        b.add(.Get, "/echo", ROUTE_ECHO)?
+        b.add(.Post, "/validate-fail", ROUTE_VALIDATE_FAIL)?
+        b.add(.Get, "/boom", ROUTE_INTERNAL_FAIL)?
+        b.add(.Get, "/bare-bad", ROUTE_BARE_BAD)?
+        b.add(.Post, "/raw", ROUTE_RAW_BODY)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match req.route_id() {
+            ROUTE_GET_ITEM => {
+                let id = req.param(0) ?? ""
+                http.Response.json(200u16, TestItem { id, name: "fetched" })
+            }
+            ROUTE_CREATE_ITEM => {
+                let item = try {
+                    req.json<TestItem>()?
+                } catch {
+                    http.Answered { answer } => return answer
+                }
+                http.Response.json(201u16, TestItem { id: "new-1", name: item.name })
+            }
+            ROUTE_PUT_ITEM => {
+                let id = req.param(0) ?? ""
+                let item = try {
+                    req.json<TestItem>()?
+                } catch {
+                    http.Answered { answer } => return answer
+                }
+                http.Response.json(200u16, TestItem { id, name: item.name })
+            }
+            ROUTE_PATCH_ITEM => {
+                let id = req.param(0) ?? ""
+                let item = try {
+                    req.json<TestItem>()?
+                } catch {
+                    http.Answered { answer } => return answer
+                }
+                http.Response.json(200u16, TestItem { id, name: item.name })
+            }
+            ROUTE_DELETE_ITEM => http.Response.no_content()
+            ROUTE_ECHO => {
+                let path = try {
+                    std.bytes.to_str(req.path())?
+                } catch {
+                    std.Malformed { .. } => return http.Response.status_problem(400u16)
+                }
+                let bearer = req.bearer() ?? ""
+                let api_key = req.header("x-api-key") ?? ""
+                let request_id = RequestCtx.request_id()
+                http.Response.json(200u16, EchoInfo {
+                    method: "GET"
+                    path
+                    bearer
+                    api_key
+                    request_id
+                })
+            }
+            ROUTE_VALIDATE_FAIL => {
+                validation_problem(ValidationError {
+                    detail: "bad item payload"
+                    issues: [
+                        FieldIssue { field: "name", code: "required", message: "name is required" }
+                        FieldIssue { field: "email", code: "format", message: "must be email" }
+                    ]
+                    truncated: false
+                })
+            }
+            ROUTE_INTERNAL_FAIL => http.Response.text(500u16, "db password=super-secret")
+            ROUTE_BARE_BAD => http.Response.text(400u16, "raw internal parser hint")
+            ROUTE_RAW_BODY => {
+                let text = try {
+                    std.bytes.to_str(req.body_bytes())?
+                } catch {
+                    std.Malformed { .. } => return http.Response.status_problem(400u16)
+                }
+                http.Response.ok(text)
+            }
+            _ => match http.unmatched_response(req) {
+                .Some(res) => res
+                .None => http.Response.status(404u16)
+            }
+        }
+    }
+}
+
+/// `TestItem` JSON 디코딩 실패 시 테스트를 즉시 실패시키는 헬퍼.
+priv fn expect_item(res: TestResponse) -> TestItem {
+    try {
+        res.json<TestItem>()?
+    } catch {
+        _err => {
+            assert false
+            TestItem { id: "", name: "" }
+        }
+    }
+}
+
+/// `EchoInfo` JSON 디코딩 실패 시 테스트를 즉시 실패시키는 헬퍼.
+priv fn expect_echo(res: TestResponse) -> EchoInfo {
+    try {
+        res.json<EchoInfo>()?
+    } catch {
+        _err => {
+            assert false
+            EchoInfo { method: "", path: "" }
+        }
+    }
+}
+
+/// `http.ProblemDetails` 디코딩 실패 시 테스트를 즉시 실패시키는 헬퍼.
+priv fn expect_problem(res: TestResponse) -> http.ProblemDetails {
+    try {
+        res.problem()?
+    } catch {
+        _err => {
+            assert false
+            http.ProblemDetails {}
+        }
+    }
+}
+
+/// `ValidationProblem` 디코딩 실패 시 테스트를 즉시 실패시키는 헬퍼.
+priv fn expect_validation_problem(res: TestResponse) -> ValidationProblem {
+    try {
+        res.validation_problem()?
+    } catch {
+        _err => {
+            assert false
+            ValidationProblem {
+                details: http.ProblemDetails {}
+                errors: []
+                truncated: false
+            }
+        }
+    }
+}
+
+/// `body_text` 디코딩 실패 시 테스트를 즉시 실패시키는 헬퍼.
+priv fn expect_body_text(res: TestResponse) -> str {
+    try {
+        res.body_text()?
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            ""
+        }
+    }
+}
+
+/// `TestClient`를 생성하고 실패 시 즉시 테스트를 중단한다.
+priv fn must_new_client() -> Option<TestClient> needs { http.App } {
+    try {
+        .Some(TestClient.new()?)
+    } catch {
+        _err => {
+            assert false
+            .None
+        }
+    }
+}
+
+test "TestClient reuses router and buffer across sequential CRUD requests" {
+    provide { RequestCtx.Empty } {
+        provide { TestkitApp } {
+            let .Some(client) = must_new_client() else { return }
+
+            let r_get = client.send(TestRequest.get("/items/42"))
+            assert r_get.status() == 200u16
+            let got = expect_item(r_get)
+            assert got.id == "42"
+            assert got.name == "fetched"
+
+            let r_post = client.send(TestRequest.post_json("/items", TestItem { name: "created" }))
+            assert r_post.status() == 201u16
+            let created = expect_item(r_post)
+            assert created.id == "new-1"
+            assert created.name == "created"
+
+            let r_put = client.send(TestRequest.put_json("/items/7", TestItem { name: "replaced" }))
+            assert r_put.status() == 200u16
+            let replaced = expect_item(r_put)
+            assert replaced.id == "7"
+            assert replaced.name == "replaced"
+
+            let r_patch = client.send(TestRequest.patch_json("/items/7", TestItem { name: "patched" }))
+            assert r_patch.status() == 200u16
+            let patched = expect_item(r_patch)
+            assert patched.id == "7"
+            assert patched.name == "patched"
+
+            let r_del = client.send(TestRequest.delete("/items/7"))
+            assert r_del.status() == 204u16
+            assert expect_body_text(r_del) == ""
+        }
+    }
+}
+
+test "TestRequest auth headers and fail-closed validation on invalid inputs" {
+    provide { RequestCtx.Empty } {
+        provide { TestkitApp } {
+            let .Some(client) = must_new_client() else { return }
+
+            let ok_req = TestRequest.get("/echo")
+                .with_bearer("tok-abc-123")
+                .with_api_key("X-API-Key", "secret-key")
+                .with_header("X-Custom", "v1")
+            let ok_res = client.send(ok_req)
+            assert ok_res.status() == 200u16
+            let echo = expect_echo(ok_res)
+            assert echo.path == "/echo"
+            assert echo.bearer == "tok-abc-123"
+            assert echo.api_key == "secret-key"
+
+            // 빈 API 키 값은 후속 체이닝이 있어도 반드시 400으로 실패해야 한다.
+            let empty_val = client.send(
+                TestRequest.get("/echo").with_api_key("X-API-Key", "").with_header("Accept", "application/json")
+            )
+            assert empty_val.status() == 400u16
+            assert empty_val.header("content-type") == .Some(http.PROBLEM_MEDIA_TYPE)
+            assert expect_problem(empty_val).status is .Some(400u16)
+
+            // 빈 API 키 헤더 이름도 반드시 400으로 실패해야 한다.
+            let empty_name = client.send(TestRequest.get("/echo").with_api_key("", "secret-key"))
+            assert empty_name.status() == 400u16
+            assert expect_problem(empty_name).status is .Some(400u16)
+
+            // 빈 Bearer 토큰도 트랩 없이 400으로 실패해야 한다.
+            let empty_bearer = client.send(TestRequest.get("/echo").with_bearer(""))
+            assert empty_bearer.status() == 400u16
+            assert expect_problem(empty_bearer).status is .Some(400u16)
+
+            // CRLF 헤더 인젝션 시도는 트랩 없이 400으로 실패해야 한다.
+            let crlf_val = client.send(
+                TestRequest.get("/echo").with_header("X-Test", "ok\r\nInjected: evil")
+            )
+            assert crlf_val.status() == 400u16
+            assert expect_problem(crlf_val).status is .Some(400u16)
+
+            let crlf_name = client.send(
+                TestRequest.get("/echo").with_header("X-Test\r\nEvil", "val")
+            )
+            assert crlf_name.status() == 400u16
+            assert expect_problem(crlf_name).status is .Some(400u16)
+
+            // 빈 대상 경로는 트랩 없이 400으로 실패해야 한다.
+            let empty_target = client.send(TestRequest.get(""))
+            assert empty_target.status() == 400u16
+            assert expect_problem(empty_target).status is .Some(400u16)
+
+            // 잘못된 요청 뒤에도 같은 TestClient와 버퍼가 정상 동작해야 한다.
+            let after = client.send(TestRequest.get("/items/99"))
+            assert after.status() == 200u16
+            assert expect_item(after).id == "99"
+        }
+    }
+}
+
+test "TestClient with_max_body returns 413 problem+json without trapping" {
+    provide { RequestCtx.Empty } {
+        provide { TestkitApp } {
+            let client = try {
+                TestClient.with_max_body(16u64)?
+            } catch {
+                _err => {
+                    assert false
+                    return
+                }
+            }
+
+            let ok_body = client.send(TestRequest.post_json("/raw", "12345678901234"))
+            assert ok_body.status() == 200u16
+            assert expect_body_text(ok_body) == "\"12345678901234\""
+
+            let too_big = client.send(
+                TestRequest.delete("/raw").with_body(b"0123456789abcdefX")
+            )
+            assert too_big.status() == 413u16
+            assert too_big.header("content-type") == .Some(http.PROBLEM_MEDIA_TYPE)
+            let p413 = expect_problem(too_big)
+            assert p413.status is .Some(413u16)
+
+            // 413 거부 후에도 동일 클라이언트·버퍼가 재사용되어야 한다.
+            let recovered = client.send(TestRequest.get("/items/1"))
+            assert recovered.status() == 200u16
+            assert expect_item(recovered).id == "1"
+        }
+    }
+}
+
+test "TestResponse validation_problem and invalid UTF-8 body_text" {
+    provide { RequestCtx.Empty } {
+        provide { TestkitApp } {
+            let .Some(client) = must_new_client() else { return }
+
+            let res = client.send(TestRequest.post_json("/validate-fail", TestItem { name: "" }))
+            assert res.status() == 422u16
+            assert res.header("content-type") == .Some(http.PROBLEM_MEDIA_TYPE)
+            let vp = expect_validation_problem(res)
+            assert vp.details.kind == VALIDATION_PROBLEM_TYPE
+            assert vp.details.status is .Some(422u16)
+            assert vp.details.detail == "bad item payload"
+            assert vp.errors.len() == 2
+            assert vp.errors[0].field == "name"
+            assert vp.errors[1].field == "email"
+            assert !vp.truncated
+
+            let bad_utf8 = TestResponse {
+                inner: http.Response.bytes(200u16, [0xffu8, 0xfeu8])
+            }
+            let failed = try {
+                let _ = bad_utf8.body_text()?
+                false
+            } catch {
+                std.Malformed { .. } => true
+            }
+            assert failed
+        }
+    }
+}
+
+test "TestClient composes with RequestId, SecurityHeaders, and ProblemErrors" {
+    provide { RequestCtx.Slot } {
+        provide { TestkitApp } {
+            provide { ProblemErrors } {
+                provide { SecurityHeaders(SecurityHeadersConfig {}) } {
+                    provide { RequestId(RequestIdConfig {}) } {
+                        let .Some(client) = must_new_client() else { return }
+
+                        // 200 응답: 유효한 클라이언트 X-Request-Id 전파 + 보안 헤더 부여
+                        let ok = client.send(
+                            TestRequest.get("/echo").with_header("X-Request-Id", "req-ok-01")
+                        )
+                        assert ok.status() == 200u16
+                        assert ok.header("x-request-id") == .Some("req-ok-01")
+                        assert ok.header("x-content-type-options") == .Some("nosniff")
+                        assert ok.header("x-frame-options") == .Some("DENY")
+                        assert ok.header("referrer-policy") == .Some("no-referrer")
+                        assert ok.header("cross-origin-opener-policy") == .Some("same-origin")
+                        assert expect_echo(ok).request_id == "req-ok-01"
+
+                        // 404 응답: ProblemErrors 정규화 + 보안 헤더 + 새 X-Request-Id 부여
+                        let missing = client.send(
+                            TestRequest.get("/does-not-exist").with_header("X-Request-Id", "bad id space")
+                        )
+                        assert missing.status() == 404u16
+                        assert missing.header("content-type") == .Some(http.PROBLEM_MEDIA_TYPE)
+                        assert missing.header("x-content-type-options") == .Some("nosniff")
+                        let gen_id = missing.header("x-request-id") ?? ""
+                        assert gen_id.starts_with("pump-req-")
+                        assert expect_problem(missing).status is .Some(404u16)
+
+                        // 400 평문 응답: 내부 파서 힌트 제거 후 RFC 9457 정규화
+                        let bad = client.send(TestRequest.get("/bare-bad"))
+                        assert bad.status() == 400u16
+                        assert bad.header("content-type") == .Some(http.PROBLEM_MEDIA_TYPE)
+                        assert !expect_body_text(bad).contains("raw internal parser hint")
+                        assert expect_problem(bad).status is .Some(400u16)
+
+                        // 500 평문 응답: 비밀 정보 제거 후 RFC 9457 정규화 + 보안 헤더 유지
+                        let boom = client.send(TestRequest.get("/boom"))
+                        assert boom.status() == 500u16
+                        assert boom.header("content-type") == .Some(http.PROBLEM_MEDIA_TYPE)
+                        assert boom.header("x-frame-options") == .Some("DENY")
+                        let boom_text = expect_body_text(boom)
+                        assert !boom_text.contains("super-secret")
+                        assert !boom_text.contains("password")
+                        let p500 = expect_problem(boom)
+                        assert p500.status is .Some(500u16)
+                        assert p500.detail == ""
+                    }
+                }
+            }
+        }
+    }
+}

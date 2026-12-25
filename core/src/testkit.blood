@@ -1,0 +1,198 @@
+/// 소켓 없이 컴파일된 `http.Router`와 수신 버퍼(`std.bytes.Bytes`)를 재사용하는 인메모리 테스트 클라이언트.
+///
+/// 왜 필요한가:
+/// `http.call`은 호출마다 `compile_app()`과 수신 버퍼 할당을 반복한다.
+/// `TestClient`는 생성 시점에 라우터를 1회 컴파일하고 `rx` 버퍼를 요청 간 재사용해
+/// 다중 요청 통합 테스트의 반복 비용을 줄이고 미들웨어 체인 전체를 동일 파이프라인으로 검증하기 위함이다.
+///
+/// 주의:
+/// `Expect: 100-continue`, chunked 전송, `OPTIONS *`, 원시 `%2F` 등 로우 와이어 프레이밍 동작은
+/// `TestClient`가 아닌 `http.call_req` 또는 `http.call_raw`로 직접 검증해야 한다.
+namespace pump
+
+/// `TestClient.new()`가 적용하는 기본 최대 요청 본문 크기(16 MiB).
+pub const DEFAULT_TEST_MAX_BODY: u64 = 16 * 1024 * 1024
+
+/// `TestClient.send`에 전달하는 빌더형 테스트 요청.
+///
+/// 제약:
+/// - `inner`가 잘못된 대상 경로, CRLF, 제어 문자, 빈 Bearer 토큰을 내부 오류로 기록한다.
+/// - `with_api_key`에서 빈 헤더 이름 또는 빈 값이 전달되면 `api_key_error`를 세워
+///   빈 API 키가 조용히 통과하지 않고 `400`으로 fail-closed 거부되도록 보장한다.
+pub struct TestRequest {
+    priv inner: http.TestReq
+    priv api_key_error: bool = false
+}
+
+/// `GET` 요청 빌더를 생성한다.
+pub fn TestRequest.get(target: str) -> TestRequest {
+    TestRequest { inner: http.TestReq.get(target) }
+}
+
+/// JSON 본문과 `Content-Type: application/json`이 설정된 `POST` 요청 빌더를 생성한다.
+pub fn TestRequest.post_json<T: std.Json>(target: str, value: T) -> TestRequest {
+    TestRequest { inner: http.TestReq.post(target).json(value) }
+}
+
+/// JSON 본문과 `Content-Type: application/json`이 설정된 `PUT` 요청 빌더를 생성한다.
+pub fn TestRequest.put_json<T: std.Json>(target: str, value: T) -> TestRequest {
+    TestRequest { inner: http.TestReq.put(target).json(value) }
+}
+
+/// JSON 본문과 `Content-Type: application/json`이 설정된 `PATCH` 요청 빌더를 생성한다.
+pub fn TestRequest.patch_json<T: std.Json>(target: str, value: T) -> TestRequest {
+    TestRequest { inner: http.TestReq.patch(target).json(value) }
+}
+
+/// `DELETE` 요청 빌더를 생성한다.
+pub fn TestRequest.delete(target: str) -> TestRequest {
+    TestRequest { inner: http.TestReq.delete(target) }
+}
+
+/// RFC 9110 헤더 이름·값 검증을 거쳐 요청 헤더를 추가한다(실패 시 오류 기록 후 `400` 반환).
+pub fn TestRequest.with_header(move r: TestRequest, name: str, value: str) -> TestRequest {
+    let TestRequest { inner, api_key_error } = move r
+    TestRequest { inner: inner.header(name, value), api_key_error }
+}
+
+/// `Authorization: Bearer <token>` 헤더를 교체한다(빈 토큰·제어 문자·비-ASCII 거부).
+pub fn TestRequest.with_bearer(move r: TestRequest, token: str) -> TestRequest {
+    let TestRequest { inner, api_key_error } = move r
+    TestRequest { inner: inner.bearer(token), api_key_error }
+}
+
+/// 지정한 헤더 이름으로 API 키를 추가한다.
+///
+/// 제약: `header` 또는 `value`가 비어 있으면 헤더를 저장하지 않고 `api_key_error`를 표시해
+/// 후속 `TestClient.send`가 항상 `400` Problem Details로 거부하게 한다.
+/// 이미 기록된 `api_key_error`는 후속 체이닝에서도 유지된다.
+pub fn TestRequest.with_api_key(move r: TestRequest, header: str, value: str) -> TestRequest {
+    let TestRequest { inner, api_key_error } = move r
+    if header.len() == 0 || value.len() == 0 {
+        return TestRequest { inner, api_key_error: true }
+    }
+    TestRequest { inner: inner.header(header, value), api_key_error }
+}
+
+/// 요청 본문을 지정한 바이트 슬라이스의 복사본으로 설정한다.
+pub fn TestRequest.with_body(move r: TestRequest, bytes: [u8]) -> TestRequest {
+    let TestRequest { inner, api_key_error } = move r
+    TestRequest { inner: inner.body_bytes(bytes), api_key_error }
+}
+
+/// `TestClient.send`가 반환하는 테스트 응답 래퍼.
+pub struct TestResponse {
+    /// 내부 `http.Response` 원본.
+    pub inner: http.Response
+}
+
+/// HTTP 상태 코드를 반환한다.
+pub fn TestResponse.status(r: TestResponse) -> u16 {
+    r.inner.status
+}
+
+/// ASCII 대소문자 무시로 첫 번째 일치 헤더 값을 반환한다.
+pub fn TestResponse.header(r: TestResponse, name: str) -> Option<str> {
+    r.inner.header(name)
+}
+
+/// 응답 본문을 UTF-8 문자열로 반환한다.
+///
+/// 제약: `Body.Bytes`에 잘못된 UTF-8 시퀀스가 있으면 트랩 대신 `std.Malformed`로 실패한다.
+pub fn TestResponse.body_text(r: TestResponse) -> str fails { std.Malformed } {
+    match r.inner.body {
+        .Text(s) => s.clone()
+        .Bytes(b) => std.bytes.to_str(b.view_of())?
+        .Empty | .SizedEmpty(_) => ""
+    }
+}
+
+/// 응답 본문을 UTF-8 JSON으로 검증한 뒤 `T`로 디코딩한다.
+pub fn TestResponse.json<T: std.Json>(r: TestResponse) -> T fails { std.Malformed, std.json.Bad } {
+    let text = r.body_text()?
+    std.json.decode<T>(text)?
+}
+
+/// 응답 본문을 RFC 9457 `http.ProblemDetails`로 디코딩한다.
+pub fn TestResponse.problem(r: TestResponse) -> http.ProblemDetails fails { std.Malformed, std.json.Bad } {
+    r.json<http.ProblemDetails>()?
+}
+
+/// 응답 본문을 `errors`·`truncated` 확장 멤버가 포함된 `ValidationProblem`으로 디코딩한다.
+pub fn TestResponse.validation_problem(r: TestResponse) -> ValidationProblem fails { std.Malformed, std.json.Bad } {
+    r.json<ValidationProblem>()?
+}
+
+/// 컴파일된 `http.Router`와 수신 버퍼 `rx`를 재사용하는 인메모리 테스트 클라이언트.
+///
+/// 제약 및 주의:
+/// - `TestClient.new()` / `TestClient.with_max_body()`는 `http.App` 라우트를 1회만 컴파일한다.
+/// - `TestClient.send()`는 `c.rx`를 비우고 재사용해 `http.Request`로 이전한 뒤
+///   `http.Request.into_rx()`로 회수하므로 동일·더 작은 후속 요청에서 수신 버퍼를 재할당하지 않는다.
+/// - `Expect: 100-continue`, chunked, `OPTIONS *`, 원시 `%2F` 같은 원시 와이어 프레이밍 동작은
+///   `http.call_req` / `http.call_raw`를 직접 사용해야 한다.
+pub struct TestClient {
+    priv router: http.Router
+    priv rx: std.bytes.Bytes
+    priv max_body: u64
+}
+
+/// 기본 최대 본문 크기([[DEFAULT_TEST_MAX_BODY]])로 `TestClient`를 생성한다.
+pub fn TestClient.new() -> TestClient needs { http.App } fails { http.RouteConflict } {
+    TestClient.with_max_body(DEFAULT_TEST_MAX_BODY)?
+}
+
+/// 지정한 `max_body` 바이트 상한으로 `TestClient`를 생성하고 `http.App` 라우트를 컴파일한다.
+pub fn TestClient.with_max_body(max_body: u64) -> TestClient needs { http.App } fails { http.RouteConflict } {
+    let router = http.compile_app()?
+    TestClient {
+        router
+        rx: std.bytes.Bytes.new()
+        max_body
+    }
+}
+
+/// `req`를 HTTP/1.1 와이어 바이트로 직렬화·파싱한 뒤 컴파일된 라우터와 `http.App`으로 디스패치한다.
+///
+/// 부작용 및 경계 처리:
+/// - `api_key_error`가 참이거나 `to_http1_bytes()`가 실패하면 트랩 없이 `400` Problem Details를 반환한다.
+/// - `http.next_request`가 `Refused`를 반환하면 해당 상태 코드의 Problem Details를 반환하고
+///   `c.rx`를 반드시 복원한다.
+/// - `http.next_request`가 `More`(불완전 요청)를 반환하면 `c.rx`를 복원한 뒤 `400` Problem Details를 반환한다.
+pub fn TestClient.send(mut c: TestClient, req: TestRequest) -> TestResponse needs { http.App } {
+    if req.api_key_error {
+        return TestResponse { inner: http.Response.status_problem(400u16) }
+    }
+    let wire: Vec<u8> = try {
+        req.inner.to_http1_bytes()?
+    } catch {
+        http.TestReqError.EmptyTarget
+        | http.TestReqError.BadTargetByte { .. }
+        | http.TestReqError.BadHeader(_)
+        | http.TestReqError.EmptyHost
+        | http.TestReqError.BadHost
+        | http.TestReqError.EmptySni
+        | http.TestReqError.BadSni => return TestResponse { inner: http.Response.status_problem(400u16) }
+    }
+    c.rx.clear()
+    c.rx.push_bytes(wire.view_of())
+    let rx = std.mem.replace(mut c.rx, std.bytes.Bytes.new())
+    let scan: u64 = 0u64
+    let parsed: http.Parsed = http.next_request(rx.view_of(), mut scan, c.max_body)
+    match parsed {
+        .Whole { req: wire_req } => {
+            let r = http.Request.from_wire(wire_req, move rx)
+            let res = http.dispatch(c.router, mut r)
+            c.rx = r.into_rx()
+            TestResponse { inner: res }
+        }
+        .Refused { status, .. } => {
+            c.rx = move rx
+            TestResponse { inner: http.Response.status_problem(status) }
+        }
+        .More => {
+            c.rx = move rx
+            TestResponse { inner: http.Response.status_problem(400u16) }
+        }
+    }
+}
