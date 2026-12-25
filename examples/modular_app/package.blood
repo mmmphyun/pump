@@ -1,0 +1,20 @@
+/// NestJS 스타일의 모듈형 `pump` + `pump.ops` HTTP API 예제 패키지.
+///
+/// 다중 도메인 모듈(`Users`, `Tasks`) 정적 합성, `AuthGuard`, `RateLimit`,
+/// `AccessLog`, `Metrics`, `DrainState` 기반 graceful shutdown을 모두 조합한다.
+Package {
+    name: "example.modular"
+    src: "src"
+    version: "0.1.0"
+    entry: "modular.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "pump", source: .Path { path: "../../core" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "pump.ops", source: .Path { path: "../../ops" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "metrics", source: .Blood }
+        Dep { name: "ratelimit", source: .Blood }
+    ]
+}

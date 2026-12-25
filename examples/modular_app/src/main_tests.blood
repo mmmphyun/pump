@@ -1,0 +1,248 @@
+/// `modular_app` 종단 간 통합 테스트: 정적 모듈 합성, 헬스·드레인, OpenAPI, RBAC,
+/// 미인증 무소모 레이트리밋, 구조화 접근 로그 비밀 미노출, 고정 카디널리티 메트릭을 검증한다.
+namespace modular
+
+/// 테스트용 정적 Bearer 토큰 목록(`bob`: user, `alice`: admin).
+priv fn test_tokens() -> Vec<pump.StaticTokenEntry> {
+    [
+        pump.StaticTokenEntry {
+            token: "test-user-secret-tok"
+            principal: pump.Principal {
+                subject: "bob"
+                roles: ["user"]
+            }
+        }
+        pump.StaticTokenEntry {
+            token: "test-admin-secret-tok"
+            principal: pump.Principal {
+                subject: "alice"
+                roles: ["admin", "user"]
+            }
+        }
+    ]
+}
+
+/// `log.OwnedRecord`에서 키로 필드 값을 조회한다.
+priv fn find_field(rec: log.OwnedRecord, key: str) -> Option<log.OwnedValue> {
+    for f in rec.fields {
+        if f.key == key {
+            return .Some(f.value.clone())
+        }
+    }
+    .None
+}
+
+/// 로그 레코드 전체에 `secret` 문자열이 포함되지 않았는지 검사한다.
+priv fn record_has_secret(rec: log.OwnedRecord, secret: str) -> bool {
+    if rec.msg.contains(secret) || rec.target.contains(secret) {
+        return true
+    }
+    for f in rec.fields {
+        if f.key.contains(secret) {
+            return true
+        }
+        match f.value {
+            .Str(s) => {
+                if s.contains(secret) {
+                    return true
+                }
+            }
+            .Int(_) | .Uint(_) | .Float(_) | .Bool(_) => ()
+        }
+    }
+    false
+}
+
+/// `pump.TestResponse` UTF-8 본문 디코딩 단언 헬퍼.
+priv fn expect_body(res: pump.TestResponse) -> str {
+    try {
+        res.body_text()?
+    } catch {
+        std.Malformed { .. } => {
+            assert false
+            ""
+        }
+    }
+}
+
+test "modular pipeline covers health, drain, openapi, 401/403/404, 201/422/429, access log, and metrics" {
+    let drain = pump.DrainState.new()
+    defer drain.release()
+    let drain_routes = drain.share()
+    defer drain_routes.release()
+
+    let http_metrics = pump.ops.HttpMetrics.new()
+    defer http_metrics.close()
+    let metrics_layer = http_metrics.share()
+    defer metrics_layer.close()
+
+    let log_buf = log.Ring.Buffer.new(64u64)
+    defer log_buf.close()
+
+    let spec = build_spec()
+    let auth_policy = build_auth_policy()
+    let rl_cfg = pump.RateLimitConfig {
+        key: pump.RateLimitKey.PrincipalSub
+        rate: ratelimit.Rate.per_second(1u64)
+        burst: 3u64
+    }
+
+    provide {
+        std.sys.Clock.Test,
+        std.Log.Null,
+        log.Ring(log_buf),
+        pump.RequestCtx.Slot,
+        pump.Authenticator.StaticTokens(move test_tokens()),
+        pump.HealthProbe.AlwaysOk,
+        ModularApp,
+        pump.RateLimit(rl_cfg),
+        pump.AuthGuard(auth_policy),
+        pump.OpenApiRoute(spec, "/openapi.json"),
+        pump.HealthRoutes(drain_routes),
+        pump.BodyLimit(pump.BodyLimitConfig {}),
+        pump.ProblemErrors,
+        pump.Cors(http.CorsConfig {}),
+        pump.SecurityHeaders(pump.SecurityHeadersConfig {}),
+        pump.ops.Metrics(metrics_layer),
+        pump.ops.AccessLog,
+        pump.RequestId(pump.RequestIdConfig {}),
+    } {
+        std.sys.Clock.Test.set_step(std.time.nanos(0u64))
+        let client = try {
+            pump.TestClient.new()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+
+        // 1. 공개 프로브 및 OpenAPI(Starting -> Ready -> Draining 전이 확인)
+        let r_health = client.send(
+            pump.TestRequest.get("/healthz").with_header("X-Request-Id", "req-health-1")
+        )
+        assert r_health.status() == 200u16
+        assert r_health.header("x-request-id") == .Some("req-health-1")
+
+        let r_ready_start = client.send(pump.TestRequest.get("/readyz"))
+        assert r_ready_start.status() == 503u16
+
+        assert drain.mark_ready()
+        let r_ready_ok = client.send(pump.TestRequest.get("/readyz"))
+        assert r_ready_ok.status() == 200u16
+
+        let r_openapi = client.send(pump.TestRequest.get("/openapi.json"))
+        assert r_openapi.status() == 200u16
+        let doc_text = expect_body(r_openapi)
+        assert doc_text.contains("\"openapi\":\"3.1.0\"")
+        assert doc_text.contains("\"/v1/users\"")
+        assert doc_text.contains("\"/v1/tasks\"")
+        assert doc_text.contains("\"/v1/tasks/{id}\"")
+
+        // 2. 미인증 요청은 존재 여부와 무관하게 401(사용자 레이트리밋 토큰 소모 0)
+        let r_unauth_tasks = client.send(pump.TestRequest.get("/v1/tasks"))
+        assert r_unauth_tasks.status() == 401u16
+        assert r_unauth_tasks.header("www-authenticate").is_some()
+
+        let r_unauth_missing = client.send(pump.TestRequest.get("/v1/nonexistent"))
+        assert r_unauth_missing.status() == 401u16
+
+        // 3. 역할 부족 user는 /v1/users에서 403, admin은 없는 경로에서 404
+        let r_forbidden = client.send(
+            pump.TestRequest.get("/v1/users")
+                .with_bearer("test-user-secret-tok")
+                .with_header("X-Request-Id", "req-forbidden-1")
+        )
+        assert r_forbidden.status() == 403u16
+
+        let r_admin_404 = client.send(
+            pump.TestRequest.get("/v1/nonexistent")
+                .with_bearer("test-admin-secret-tok")
+        )
+        assert r_admin_404.status() == 404u16
+
+        // 4. user 버스트(3회) 전량 사용: 201(생성) -> 200(조회) -> 422(검증 오류) -> 429(초과)
+        let r_create_ok = client.send(
+            pump.TestRequest.post_json("/v1/tasks", NewTask { title: "ship pump" })
+                .with_bearer("test-user-secret-tok")
+                .with_header("X-Request-Id", "req-task-create")
+        )
+        assert r_create_ok.status() == 201u16
+        let created = try {
+            r_create_ok.json<TaskItem>()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert created == TaskItem { id: 1u64, owner: "bob", title: "ship pump" }
+
+        let r_get_ok = client.send(
+            pump.TestRequest.get("/v1/tasks/1")
+                .with_bearer("test-user-secret-tok")
+        )
+        assert r_get_ok.status() == 200u16
+
+        let r_create_bad = client.send(
+            pump.TestRequest.post_json("/v1/tasks", NewTask { title: "   " })
+                .with_bearer("test-user-secret-tok")
+        )
+        assert r_create_bad.status() == 422u16
+        assert r_create_bad.header("content-type") == .Some(http.PROBLEM_MEDIA_TYPE)
+        let vprob = try {
+            r_create_bad.validation_problem()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert vprob.errors.len() == 1u64
+        assert vprob.errors[0].field == "title"
+
+        let r_rl_429 = client.send(
+            pump.TestRequest.get("/v1/tasks")
+                .with_bearer("test-user-secret-tok")
+        )
+        assert r_rl_429.status() == 429u16
+        assert r_rl_429.header("retry-after").is_some()
+
+        // 5. Draining 전이 시 /readyz=503, /healthz=200 유지
+        assert drain.mark_draining()
+        let r_ready_drain = client.send(pump.TestRequest.get("/readyz"))
+        assert r_ready_drain.status() == 503u16
+        let r_health_drain = client.send(pump.TestRequest.get("/healthz"))
+        assert r_health_drain.status() == 200u16
+    }
+
+    // 6. 구조화 접근 로그 검증: request_id 포함, Bearer 비밀값 미노출
+    let recs = log_buf.drain()
+    assert recs.len() == 14u64
+    let saw_create_req_id = false
+    for rec in recs {
+        assert !record_has_secret(rec, "test-user-secret-tok")
+        assert !record_has_secret(rec, "test-admin-secret-tok")
+        match find_field(rec, "request_id") {
+            .Some(.Str(id)) => {
+                assert !id.is_empty()
+                if id == "req-task-create" {
+                    saw_create_req_id = true
+                }
+            }
+            _ => assert false
+        }
+    }
+    assert saw_create_req_id
+
+    // 7. 고정 카디널리티 HTTP 메트릭 집계 검증
+    // 총 14건: 2xx=6(/healthz, /readyz ready, /openapi.json, POST 201, GET 200, /healthz drain)
+    //          4xx=6(401, 401, 403, 404, 422, 429)
+    //          5xx=2(/readyz starting, /readyz draining)
+    assert http_metrics.total() == 14u64
+    assert http_metrics.status_2xx() == 6u64
+    assert http_metrics.status_3xx() == 0u64
+    assert http_metrics.status_4xx() == 6u64
+    assert http_metrics.status_5xx() == 2u64
+    assert http_metrics.duration_count() == 14u64
+}

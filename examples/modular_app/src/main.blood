@@ -1,0 +1,376 @@
+/// NestJS 스타일 모듈형 API 예제: 다중 모듈 정적 합성 + 전체 보안·관측성 파이프라인 + 드레인 종료.
+///
+/// 파이프라인 순서(요청 진입 -> 핸들러, `provide` 블록에서는 오른쪽 -> 왼쪽으로 실행):
+/// `RequestId` -> `AccessLog` -> `Metrics` -> `SecurityHeaders` -> `Cors` -> `ProblemErrors`
+/// -> `BodyLimit` -> `HealthRoutes` -> `OpenApiRoute` -> `AuthGuard` -> `RateLimit` -> `ModularApp`.
+///
+/// `HealthRoutes`와 `OpenApiRoute`를 `AuthGuard` 바깥에 두어 `/healthz`·`/readyz`·`/openapi.json`만
+/// 미인증 공개하고, 그 외 모든 요청은 `AuthGuard`에서 `401 -> 404/405 -> 403` 우선순위로 차단한다.
+namespace modular
+
+/// `Users` 모듈의 라우트 ID 시작점.
+priv const USERS_BASE_ID: u32 = 100u32
+
+/// `Tasks` 모듈의 라우트 ID 시작점(`Users` 범위와 비중첩).
+priv const TASKS_BASE_ID: u32 = 200u32
+
+/// 인메모리 작업 저장소의 최대 보관 건수.
+priv const MAX_TASKS: u64 = 1024u64
+
+/// `Users` 모듈 응답 모델.
+@derive(std.Json, Eq, Show)
+pub struct UserSummary {
+    /// 사용자 식별자.
+    pub id: u64
+    /// 표시 이름.
+    pub name: str
+    /// 부여된 역할.
+    pub role: str
+}
+
+/// `Tasks` 모듈 응답 모델.
+@derive(std.Json, Eq, Show)
+pub struct TaskItem {
+    /// 서버가 순차 할당하는 작업 식별자.
+    pub id: u64
+    /// 작업을 생성한 인증 주체(`Principal.subject`).
+    pub owner: str
+    /// 작업 제목(1-128바이트, 공백 전용 불가).
+    pub title: str
+}
+
+/// 작업 생성 요청 본문 모델.
+@derive(std.Json)
+pub struct NewTask {
+    /// 작업 제목.
+    pub title: str
+}
+
+/// `Users` 모듈의 `http.ApiTable` 구현(`/v1/users` 하위 마운트).
+@derive(Copy)
+priv struct UsersTable {
+    list_id: u32
+    param_offset: u8
+}
+
+impl http.ApiTable for UsersTable {
+    fn layout(base_id: u32, param_offset: u8) -> (UsersTable, u32) {
+        (UsersTable { list_id: base_id, param_offset }, base_id + 1u32)
+    }
+
+    fn register(mut b: http.RouterBuilder, base_id: u32) -> (UsersTable, u32) fails { http.RouteConflict } {
+        let param_offset: u8 = b.current_param_count()?
+        b.add(http.Method.Get, "/", base_id)?
+        (UsersTable { list_id: base_id, param_offset }, base_id + 1u32)
+    }
+
+    fn push_endpoints(prefix: str, mut out: Vec<http.EndpointContract>) {
+        out.push(http.EndpointContract {
+            operation: "users.list"
+            method: http.Method.Get
+            path: prefix.clone()
+            summary: "List users (admin only)"
+        })
+    }
+}
+
+/// `Tasks` 모듈의 `http.ApiTable` 구현(`/v1/tasks` 하위 마운트).
+@derive(Copy)
+priv struct TasksTable {
+    list_id: u32
+    get_id: u32
+    create_id: u32
+    param_offset: u8
+}
+
+impl http.ApiTable for TasksTable {
+    fn layout(base_id: u32, param_offset: u8) -> (TasksTable, u32) {
+        (
+            TasksTable {
+                list_id: base_id
+                get_id: base_id + 1u32
+                create_id: base_id + 2u32
+                param_offset
+            },
+            base_id + 3u32
+        )
+    }
+
+    fn register(mut b: http.RouterBuilder, base_id: u32) -> (TasksTable, u32) fails { http.RouteConflict } {
+        let param_offset: u8 = b.current_param_count()?
+        b.add(http.Method.Get, "/", base_id)?
+        b.add(http.Method.Get, "/{id}", base_id + 1u32)?
+        b.add(http.Method.Post, "/", base_id + 2u32)?
+        (
+            TasksTable {
+                list_id: base_id
+                get_id: base_id + 1u32
+                create_id: base_id + 2u32
+                param_offset
+            },
+            base_id + 3u32
+        )
+    }
+
+    fn push_endpoints(prefix: str, mut out: Vec<http.EndpointContract>) {
+        out.push(http.EndpointContract {
+            operation: "tasks.list"
+            method: http.Method.Get
+            path: prefix.clone()
+            summary: "List tasks"
+        })
+        out.push(http.EndpointContract {
+            operation: "tasks.get"
+            method: http.Method.Get
+            path: "${prefix}/{id}"
+            summary: "Get task by id"
+        })
+        out.push(http.EndpointContract {
+            operation: "tasks.create"
+            method: http.Method.Post
+            path: prefix.clone()
+            status: 201u16
+            summary: "Create task"
+        })
+    }
+}
+
+/// `NewTask` 본문을 `pump.Validator`로 선형 시간 검증한다.
+priv fn validate_new_task(input: NewTask) fails { pump.ValidationError } {
+    let v = pump.Validator.new()
+    v.trimmed_non_empty("title", input.title)
+    v.max_bytes("title", input.title, 128u64)
+    v.finish("invalid task payload")?
+}
+
+/// `Users`와 `Tasks` 도메인 모듈 계약을 병합해 OpenAPI 3.1.0 JSON 문서를 생성한다.
+priv fn build_spec() -> str {
+    let user_eps: Vec<http.EndpointContract> = []
+    pump.collect_table_contracts<UsersTable>("/v1/users", mut user_eps)
+    let task_eps: Vec<http.EndpointContract> = []
+    pump.collect_table_contracts<TasksTable>("/v1/tasks", mut task_eps)
+
+    let specs = [
+        pump.ModuleSpec { name: "users", prefix: "/v1/users", endpoints: user_eps }
+        pump.ModuleSpec { name: "tasks", prefix: "/v1/tasks", endpoints: task_eps }
+    ]
+    let contracts = pump.merge_module_contracts(specs)
+    let cfg = pump.OpenApiConfig {
+        info: pump.OpenApiInfo {
+            title: "Modular Pump API"
+            version: "0.1.0"
+            description: "NestJS-style modular pump + pump.ops example"
+        }
+        security_schemes: [
+            pump.SecurityScheme.Bearer {
+                name: "bearerAuth"
+                bearer_format: "token"
+                description: "Bearer token authentication"
+            }
+        ]
+        default_security: ["bearerAuth"]
+    }
+    pump.build_openapi_31(cfg, contracts)
+}
+
+/// `/v1/users` 관리자 전용 인가 규칙이 포함된 `AuthPolicy`를 생성한다.
+priv fn build_auth_policy() -> pump.AuthPolicy {
+    pump.AuthPolicy {
+        rules: [
+            pump.RouteRule {
+                method: http.Method.Get
+                pattern: "/v1/users"
+                any_roles: ["admin"]
+            }
+        ]
+        realm: "modular-api"
+    }
+}
+
+/// `Users` 목록을 반환하는 핸들러.
+priv fn handle_users_list() -> http.Response {
+    let users: Vec<UserSummary> = [
+        UserSummary { id: 1u64, name: "alice", role: "admin" }
+        UserSummary { id: 2u64, name: "bob", role: "user" }
+    ]
+    http.Response.json(200u16, users)
+}
+
+/// 경로 파라미터 `id`를 부호 없는 정수로 안전하게 파싱한다.
+priv fn parse_task_id(req: http.Request) -> Option<u64> {
+    let raw = req.param(0u64)?
+    try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow {} => .None
+    }
+}
+
+/// `Users` 및 `Tasks` 모듈을 정적 `mount_table`로 합성한 최내곽 비즈니스 `http.App` 레이어.
+///
+/// 락 경계: `store` 뮤텍스 내부에서는 조회·복제·추가만 수행하고 JSON 직렬화는 밖에서 처리한다.
+priv layer ModularApp: http.App needs { pump.RequestCtx } {
+    let store: std.sync.Shared<std.sync.Mutex<Vec<TaskItem>>> = std.sync.Shared.new_mutex<Vec<TaskItem>>([])
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let (_, users_range) = pump.mount_table<UsersTable>(mut b, "/v1/users", USERS_BASE_ID)?
+        let _ = users_range
+        let (_, tasks_range) = pump.mount_table<TasksTable>(mut b, "/v1/tasks", TASKS_BASE_ID)?
+        let _ = tasks_range
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status != 200u16 {
+            return http.Response.status_problem(req.match_status)
+        }
+        let (users_tbl, _) = UsersTable.layout(USERS_BASE_ID, 0u8)
+        let (tasks_tbl, _) = TasksTable.layout(TASKS_BASE_ID, 0u8)
+
+        if req.route_id == users_tbl.list_id {
+            return handle_users_list()
+        }
+        if req.route_id == tasks_tbl.list_id {
+            let items = std.sync.Shared.with_mutex(store) { ts => ts.clone() }
+            return http.Response.json(200u16, items)
+        }
+        if req.route_id == tasks_tbl.get_id {
+            let .Some(id) = parse_task_id(req) else {
+                return http.Response.status_problem(400u16)
+            }
+            let found: Option<TaskItem> = std.sync.Shared.with_mutex(store) { ts =>
+                ts.find { t => t.id == id }
+            }
+            return match found {
+                .Some(item) => http.Response.json(200u16, item)
+                .None => http.Response.status_problem(404u16)
+            }
+        }
+        if req.route_id == tasks_tbl.create_id {
+            let .Some(principal) = pump.RequestCtx.principal() else {
+                return http.Response.status_problem(401u16)
+            }
+            let raw_text: str = try {
+                std.text.from_utf8_slice(req.body_bytes())?
+            } catch {
+                std.Malformed { .. } => return http.Response.status_problem(400u16)
+            }
+            let payload: NewTask = try {
+                std.json.decode<NewTask>(raw_text)?
+            } catch {
+                std.json.Bad { .. } => return http.Response.status_problem(400u16)
+            }
+            let ok = try {
+                validate_new_task(payload)?
+                true
+            } catch {
+                err => return pump.validation_problem(move err)
+            }
+            let _ = ok
+            let saved: Option<TaskItem> = std.sync.Shared.with_mutex(store) { mut ts =>
+                if ts.len() >= MAX_TASKS {
+                    .None
+                } else {
+                    let made = TaskItem {
+                        id: ts.len() + 1u64
+                        owner: principal.subject.clone()
+                        title: payload.title.clone()
+                    }
+                    ts.push(made.clone())
+                    .Some(made)
+                }
+            }
+            return match saved {
+                .Some(created) => http.Response.json(201u16, created)
+                .None => http.Response.status_problem(503u16).with_header("Retry-After", "1")
+            }
+        }
+        http.Response.status_problem(404u16)
+    }
+}
+
+/// 환경 변수(또는 로컬 데모 전용 기본값)에서 정적 인증 토큰 목록을 구성한다.
+///
+/// 주의: 기본값 문자열은 로컬 예제 실행 전용이며 운영 배포에서는 반드시 환경 변수로 주입해야 한다.
+priv fn build_runtime_tokens() -> Vec<pump.StaticTokenEntry> needs { std.sys.Env } {
+    let user_tok: str = std.sys.Env.var("PUMP_USER_TOKEN") ?? "demo-user-token"
+    let admin_tok: str = std.sys.Env.var("PUMP_ADMIN_TOKEN") ?? "demo-admin-token"
+    [
+        pump.StaticTokenEntry {
+            token: user_tok
+            principal: pump.Principal {
+                subject: "bob"
+                roles: ["user"]
+            }
+        }
+        pump.StaticTokenEntry {
+            token: admin_tok
+            principal: pump.Principal {
+                subject: "alice"
+                roles: ["admin", "user"]
+            }
+        }
+    ]
+}
+
+/// 전체 보안·관측성·드레인 파이프라인을 조립해 `127.0.0.1:8080`에서 서버를 실행한다.
+///
+/// `provide` 나열 순서는 안쪽 -> 바깥쪽이며 실행은 오른쪽(`RequestId`) -> 왼쪽(`ModularApp`)이다.
+pub fn main() needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+} fails {
+    std.sys.IoError,
+    http.RouteConflict,
+    pump.AuthConfigError,
+    ratelimit.Error,
+} {
+    let drain = pump.DrainState.new()
+    defer drain.release()
+    let drain_routes = drain.share()
+    defer drain_routes.release()
+
+    let http_metrics = pump.ops.HttpMetrics.new()
+    defer http_metrics.close()
+    let metrics_layer = http_metrics.share()
+    defer metrics_layer.close()
+
+    let spec = build_spec()
+    let auth_policy = build_auth_policy()
+    let tokens = build_runtime_tokens()
+    let rl_cfg = pump.RateLimitConfig {
+        key: pump.RateLimitKey.PrincipalSub
+        rate: ratelimit.Rate.per_second(10u64)
+        burst: 20u64
+    }
+
+    let listener = http.listen(8080u16)?
+    defer { let _ = try std.sys.Net.close(move listener) }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try signals.close() }
+
+    provide {
+        std.Log.Null,
+        log.Stderr(log.Stderr.Config {}),
+        pump.RequestCtx.Slot,
+        pump.Authenticator.StaticTokens(move tokens),
+        pump.HealthProbe.AlwaysOk,
+        ModularApp,
+        pump.RateLimit(rl_cfg),
+        pump.AuthGuard(auth_policy),
+        pump.OpenApiRoute(spec, "/openapi.json"),
+        pump.HealthRoutes(drain_routes),
+        pump.BodyLimit(pump.BodyLimitConfig {}),
+        pump.ProblemErrors,
+        pump.Cors(http.CorsConfig {}),
+        pump.SecurityHeaders(pump.SecurityHeadersConfig {}),
+        pump.ops.Metrics(metrics_layer),
+        pump.ops.AccessLog,
+        pump.RequestId(pump.RequestIdConfig {}),
+    } {
+        pump.ops.serve_with_drain(drain, listener, signals, http.ServeOptions {})?
+    }
+}
