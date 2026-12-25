@@ -389,6 +389,12 @@ test "build_openapi_31 sets security [] on public endpoints and maps parameter r
     let pub_op = get_json_field(get_json_field(paths, "/pub/{id}"), "get")
     let pub_sec = get_json_field(pub_op, "security")
     assert json_array_len(pub_sec) == 0u64
+    let pub_responses = get_json_field(pub_op, "responses")
+    assert opt_json_field(pub_responses, "400").is_some()
+    assert opt_json_field(pub_responses, "401").is_none()
+    assert opt_json_field(pub_responses, "403").is_none()
+    assert opt_json_field(pub_responses, "422").is_some()
+    assert opt_json_field(pub_responses, "500").is_some()
 
     let params = get_json_field(pub_op, "parameters")
     assert json_array_len(params) == 5u64
@@ -415,11 +421,25 @@ test "build_openapi_31 sets security [] on public endpoints and maps parameter r
 
     let form_op = get_json_field(get_json_field(paths, "/priv/form"), "post")
     assert opt_json_field(form_op, "security").is_none()
+    let form_responses = get_json_field(form_op, "responses")
+    let form_401_ref = get_json_field(
+        get_json_field(get_json_field(get_json_field(get_json_field(form_responses, "401"), "content"), http.PROBLEM_MEDIA_TYPE), "schema"),
+        "$$ref"
+    )
+    assert parse_json_str(form_401_ref) == "#/components/schemas/ProblemDetails"
+    let form_403_ref = get_json_field(
+        get_json_field(get_json_field(get_json_field(get_json_field(form_responses, "403"), "content"), http.PROBLEM_MEDIA_TYPE), "schema"),
+        "$$ref"
+    )
+    assert parse_json_str(form_403_ref) == "#/components/schemas/ProblemDetails"
     let form_content = get_json_field(get_json_field(form_op, "requestBody"), "content")
     assert opt_json_field(form_content, "application/x-www-form-urlencoded").is_some()
 
     let raw_op = get_json_field(get_json_field(paths, "/priv/raw"), "put")
     assert opt_json_field(raw_op, "security").is_none()
+    let raw_responses = get_json_field(raw_op, "responses")
+    assert opt_json_field(raw_responses, "401").is_some()
+    assert opt_json_field(raw_responses, "403").is_some()
     let raw_content = get_json_field(get_json_field(raw_op, "requestBody"), "content")
     let raw_schema = get_json_field(get_json_field(raw_content, "application/octet-stream"), "schema")
     assert parse_json_str(get_json_field(raw_schema, "type")) == "string"

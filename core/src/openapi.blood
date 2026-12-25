@@ -323,11 +323,13 @@ priv fn write_operation(
     if ep.status != 400u16 {
         write_problem_response(mut w, 400u16, "#/components/schemas/ProblemDetails")
     }
-    if ep.status != 401u16 {
-        write_problem_response(mut w, 401u16, "#/components/schemas/ProblemDetails")
-    }
-    if ep.status != 403u16 {
-        write_problem_response(mut w, 403u16, "#/components/schemas/ProblemDetails")
+    if !ep.is_public {
+        if ep.status != 401u16 {
+            write_problem_response(mut w, 401u16, "#/components/schemas/ProblemDetails")
+        }
+        if ep.status != 403u16 {
+            write_problem_response(mut w, 403u16, "#/components/schemas/ProblemDetails")
+        }
     }
     if ep.status != 422u16 {
         write_problem_response(mut w, 422u16, "#/components/schemas/ValidationProblem")

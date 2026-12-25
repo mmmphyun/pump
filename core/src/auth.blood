@@ -123,7 +123,8 @@ priv fn entry_scheme_matches(cred_header: Option<str>, entry_header: Option<str>
 ///
 /// 보안 이유:
 /// - `std.crypto.ct_eq(cred_bytes, entry_bytes)`에서 신뢰할 수 없는 입력(`cred_bytes`)을 첫 번째 인자로 두어
-///   비밀 길이 조기 분기를 줄이고, `scheme_ok` 판정과 무관하게 모든 항목에 비교를 수행한다.
+///   비밀 길이 조기 분기를 줄이고, `&&` 단락 평가 없이 비트 연산 AND로 결합해
+///   `std.crypto.ct_eq`와 `entry_scheme_matches`를 모든 항목에서 무조건 실행한다.
 /// - `break`/`return`으로 루프를 탈출하지 않고 `ct_select_u64`로 최초 일치 인덱스를 누적한다.
 priv fn match_static_token(
     entries: Vec<StaticTokenEntry>,
@@ -143,7 +144,10 @@ priv fn match_static_token(
         let entry_bytes: [u8] = entry.token
         let eq = std.crypto.ct_eq(cred_bytes, entry_bytes)
         let scheme_ok = entry_scheme_matches(cred_header, entry.api_key_header)
-        let hit_bit: u64 = if eq && scheme_ok { 1u64 } else { 0u64 }
+        let eq_u: u64 = if eq { 1u64 } else { 0u64 }
+        let scheme_u: u64 = if scheme_ok { 1u64 } else { 0u64 }
+        let matched: bool = (eq_u & scheme_u) == 1u64
+        let hit_bit: u64 = if matched { 1u64 } else { 0u64 }
         let take_bit: u64 = hit_bit & (1u64 - found)
         matched_idx = std.crypto.ct_select_u64(take_bit, i, matched_idx)
         found = found | hit_bit

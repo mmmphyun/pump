@@ -4,9 +4,12 @@
 /// 왜 필요한가:
 /// - 단일 전역 버킷(`Global`)은 락프리 `ratelimit.AtomicLimiter`로 처리하고,
 ///   인증 주체(`PrincipalSub`, `PrincipalTenant`) 및 헤더(`Header`) 기반 제한은
-///   상한(`max_keys`, `max_len <= 55`)이 강제된 `ratelimit.KeyedLimiter`로 격리하기 위함.
+///   `max_keys` 상한이 강제된 `ratelimit.KeyedLimiter`로 격리하기 위함.
 /// - `ratelimit.KeyedLimiter`는 비시드(unseeded) `std.Map`을 사용하므로 HashDoS 방어선으로
-///   `max_keys` 상한과 `MAX_RATE_LIMIT_HEADER_LEN`(55바이트) 키 길이 상한을 강제한다.
+///   모든 키 기반 모드에 `max_keys` 상한을 강제한다.
+/// - `MAX_RATE_LIMIT_HEADER_LEN`(55바이트)은 신뢰할 수 없는 `RateLimitKey.Header` 키에만 적용되어
+///   절단 충돌을 막고 빠른 인라인 키 길이를 유지한다.
+///   `PrincipalSub`·`PrincipalTenant`는 서버가 인증한 식별자이며 OIDC `sub` 등 55바이트를 초과할 수 있다.
 namespace pump
 
 /// `RateLimitConfig.max_keys`가 `0`이거나 생략될 때 적용하는 동시 추적 키 기본 상한.
@@ -31,7 +34,10 @@ pub enum RateLimitKey {
     /// 미인증 요청은 `401`, 테넌트가 없거나 빈 문자열인 인증 주체는 `400`으로 거부한다.
     PrincipalTenant
     /// 지정한 요청 헤더 값을 키로 사용한다(누락·빈 값·길이 초과는 `400`으로 fail-closed 거부).
-    /// `max_len`은 내부적으로 [[MAX_RATE_LIMIT_HEADER_LEN]](55) 이하로 클램프된다.
+    /// `max_len`은 내부적으로 [[MAX_RATE_LIMIT_HEADER_LEN]](55) 이하로 클램프되어 절단 충돌을 막고
+    /// 빠른 인라인 키 길이를 유지한다.
+    /// 주의: 신뢰할 수 없는 클라이언트가 고유한 헤더 값을 대량 전송하면 `max_keys`가 포화되어
+    /// 정상 요청까지 fail-closed `503`으로 거부되는 DoS가 발생할 수 있다.
     Header { name: str, max_len: u64 = 55 }
     /// 모든 요청이 단일 락프리 `ratelimit.AtomicLimiter` 버킷을 공유한다.
     Global
@@ -168,8 +174,10 @@ priv fn init_keyed_limiter(
 /// - `Global` 모드는 락프리 `ratelimit.AtomicLimiter`를 사용한다.
 /// - 키 기반 모드는 `std.sync.Shared<std.sync.Mutex<ratelimit.KeyedLimiter<str>>>`를 사용하며,
 ///   시각 조회(`std.sys.Clock.now()`), 키 추출, 하위 `http.App.handle` 호출은 모두 뮤텍스 밖에서 수행한다.
-/// - `ratelimit.KeyedLimiter`는 비시드 `std.Map`을 사용하므로 `max_keys`(기본 `4096`)와
-///   `max_len <= 55` 상한을 HashDoS 방어선으로 강제한다.
+/// - `ratelimit.KeyedLimiter`는 비시드 `std.Map`을 사용하므로 `max_keys`(기본 `4096`)를
+///   전 키 기반 모드의 HashDoS 방어선으로 강제하고, `RateLimitKey.Header`에는 절단 충돌 방지 및
+///   인라인 키 길이 유지를 위해 `max_len <= 55` 상한을 추가로 적용한다.
+///   (`PrincipalSub`·`PrincipalTenant`는 서버 인증 주체이므로 55바이트를 초과할 수 있다.)
 /// - `ShardedKeyedLimiter`는 `layer`에 drop 훅이 없어 선형 자원 누수가 생기므로 사용하지 않는다.
 pub layer RateLimit(config: RateLimitConfig): http.App needs { http.App, RequestCtx, std.sys.Clock } fails { ratelimit.Error } {
     let global_lim: ratelimit.AtomicLimiter = init_global_limiter(config)
