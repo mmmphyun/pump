@@ -129,12 +129,18 @@ pub service RequestCtx {
 pub layer RequestCtx.Slot: RequestCtx {
     let slot: std.sync.Shared<std.sync.Mutex<RequestState>> =
         std.sync.Shared.new_mutex(RequestState.empty())
+    // 빈 슬롯에서 AuthGuard가 진입·종료마다 호출하는 clear_principal()의 불필요한 뮤텍스 획득을 생략한다.
+    let has_principal: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new_atomic(false)
 
     fn reset() {
         std.sync.Shared.with_mutex(slot) { mut s =>
             s.request_id = ""
             s.route_pattern = ""
             s.principal = .None
+            std.sync.Shared.with(has_principal) { atom =>
+                std.sync.Atomic.store(atom, false, std.sync.Ordering.Release)
+            }
         }
     }
 
@@ -143,6 +149,9 @@ pub layer RequestCtx.Slot: RequestCtx {
             s.request_id = ""
             s.route_pattern = ""
             s.principal = .None
+            std.sync.Shared.with(has_principal) { atom =>
+                std.sync.Atomic.store(atom, false, std.sync.Ordering.Release)
+            }
         }
     }
 
@@ -175,12 +184,24 @@ pub layer RequestCtx.Slot: RequestCtx {
     fn set_principal(move p: Principal) {
         std.sync.Shared.with_mutex(slot) { mut s =>
             s.principal = .Some(move p)
+            std.sync.Shared.with(has_principal) { atom =>
+                std.sync.Atomic.store(atom, true, std.sync.Ordering.Release)
+            }
         }
     }
 
     fn clear_principal() {
+        let present: bool = std.sync.Shared.with(has_principal) { atom =>
+            std.sync.Atomic.load(atom, std.sync.Ordering.Acquire)
+        }
+        if !present {
+            return
+        }
         std.sync.Shared.with_mutex(slot) { mut s =>
             s.principal = .None
+            std.sync.Shared.with(has_principal) { atom =>
+                std.sync.Atomic.store(atom, false, std.sync.Ordering.Release)
+            }
         }
     }
 
@@ -196,6 +217,9 @@ pub layer RequestCtx.Slot: RequestCtx {
             s.request_id = move next
             s.route_pattern = ""
             s.principal = .None
+            std.sync.Shared.with(has_principal) { atom =>
+                std.sync.Atomic.store(atom, false, std.sync.Ordering.Release)
+            }
         }
     }
 
@@ -204,6 +228,9 @@ pub layer RequestCtx.Slot: RequestCtx {
         std.sync.Shared.with_mutex(slot) { mut s =>
             s.route_pattern = move next_pattern
             s.principal = .Some(move p)
+            std.sync.Shared.with(has_principal) { atom =>
+                std.sync.Atomic.store(atom, true, std.sync.Ordering.Release)
+            }
         }
     }
 

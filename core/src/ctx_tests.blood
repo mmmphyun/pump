@@ -256,3 +256,32 @@ test "RequestCtx Slot principal_subject and principal_tenant_id handle all auth 
         assert RequestCtx.principal_tenant_id().is_none()
     }
 }
+
+test "RequestCtx Slot clear_principal atomic flag stays consistent across all transitions" {
+    provide { RequestCtx.Slot } {
+        // 초기 빈 슬롯에서 연속 clear_principal 호출은 무락 경로로 안전하게 no-op
+        RequestCtx.clear_principal()
+        RequestCtx.clear_principal()
+        assert RequestCtx.principal().is_none()
+
+        // set_auth_context -> clear_principal -> 반복 clear_principal
+        RequestCtx.set_auth_context("/v1/tasks/{id}", sample_principal("alice"))
+        assert RequestCtx.principal_subject() == .Some("alice")
+        RequestCtx.clear_principal()
+        assert RequestCtx.principal().is_none()
+        assert RequestCtx.principal_subject().is_none()
+        RequestCtx.clear_principal()
+        assert RequestCtx.principal().is_none()
+
+        // set_principal -> begin_request -> clear_principal -> set_principal 복원
+        RequestCtx.set_principal(sample_principal("bob"))
+        RequestCtx.begin_request("req-atomic-2")
+        assert RequestCtx.principal().is_none()
+        RequestCtx.clear_principal()
+        assert RequestCtx.request_id() == "req-atomic-2"
+        RequestCtx.set_principal(sample_principal("carol"))
+        assert RequestCtx.principal_subject() == .Some("carol")
+        RequestCtx.clear_principal()
+        assert RequestCtx.principal().is_none()
+    }
+}
