@@ -99,7 +99,7 @@ jobs:
       - name: Verify modular_app startup gates, endpoints, and in-flight SIGTERM drain
         run: python3 scripts/verify_graceful_drain.py --binary target/modular_app
 
-      - name: Verify external consumer package install (pump, pump+pump.ops, standalone pump.ops)
+      - name: Verify external consumer package install (5 consumers)
         shell: bash
         env:
           BLOOD_PKG_ALLOW_LOCAL: "1"
@@ -109,7 +109,7 @@ jobs:
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
 
-          mkdir -p "${tmp}/core_only/src" "${tmp}/with_ops/src" "${tmp}/ops_only/src"
+          mkdir -p "${tmp}/core_only/src" "${tmp}/with_ops/src" "${tmp}/ops_only/src" "${tmp}/with_jwt/src" "${tmp}/with_redis/src"
 
           python3 - "${tmp}" "${GITHUB_WORKSPACE}" "${rev}" <<'PY'
           import json
@@ -179,6 +179,48 @@ jobs:
               ]
               grants: [
                   Grant {{ via: ["pump.ops", "pump"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }}
+                  Grant {{ via: ["http", "schedule"], caps: [.Clock] }}
+                  Grant {{ via: ["http", "tls"], caps: [.Fs] }}
+                  Grant {{ via: ["http", "tls.io"], caps: [.Fs, .Net] }}
+              ]
+          }}
+          """, encoding="utf-8")
+
+          pathlib.Path(tmp, "with_jwt", "package.blood").write_text(f"""Package {{
+              name: "consumer.jwt"
+              src: "src"
+              version: "0.1.0"
+              caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+              test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+              deps: [
+                  Dep {{ name: "pump", source: .Git {{ url: {url_lit}, rev: {rev_lit}, path: "core" }}, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }}
+                  Dep {{ name: "pump.jwt", source: .Git {{ url: {url_lit}, rev: {rev_lit}, path: "auth_jwt" }}, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }}
+                  Dep {{ name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }}
+                  Dep {{ name: "jwt", source: .Blood }}
+                  Dep {{ name: "ratelimit", source: .Blood }}
+              ]
+              grants: [
+                  Grant {{ via: ["http", "schedule"], caps: [.Clock] }}
+                  Grant {{ via: ["http", "tls"], caps: [.Fs] }}
+                  Grant {{ via: ["http", "tls.io"], caps: [.Fs, .Net] }}
+              ]
+          }}
+          """, encoding="utf-8")
+
+          pathlib.Path(tmp, "with_redis", "package.blood").write_text(f"""Package {{
+              name: "consumer.redis"
+              src: "src"
+              version: "0.1.0"
+              caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+              test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+              deps: [
+                  Dep {{ name: "pump", source: .Git {{ url: {url_lit}, rev: {rev_lit}, path: "core" }}, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }}
+                  Dep {{ name: "pump.redis", source: .Git {{ url: {url_lit}, rev: {rev_lit}, path: "store_redis" }}, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }}
+                  Dep {{ name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }}
+                  Dep {{ name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }}
+                  Dep {{ name: "ratelimit", source: .Blood }}
+              ]
+              grants: [
                   Grant {{ via: ["http", "schedule"], caps: [.Clock] }}
                   Grant {{ via: ["http", "tls"], caps: [.Fs] }}
                   Grant {{ via: ["http", "tls.io"], caps: [.Fs, .Net] }}
@@ -267,7 +309,126 @@ jobs:
           }
           EOF
 
-          for dir in core_only with_ops ops_only; do
+          cat > "${tmp}/with_jwt/src/main_tests.blood" <<'EOF'
+          namespace consumer_jwt
+
+          priv layer FixedWallClock(wall_ns: i64): std.sys.Clock {
+              fn now() -> u64 { 0u64 }
+              fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: wall_ns } }
+              fn sleep(_d: std.time.Duration) {}
+              fn zone_offset(_ts: std.time.Timestamp) -> i64 { 0i64 }
+          }
+
+          @derive(std.Json)
+          priv struct SmokeClaims {
+              pub sub: str = "ext-user"
+              pub exp: i64 = 1_700_003_600i64
+          }
+
+          priv layer SecretApp: http.App needs { pump.RequestCtx } {
+              fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+                  b.add(http.Method.Get, "/secret", 1u32)?
+              }
+              fn handle(mut _req: http.Request) -> http.Response {
+                  http.Response.ok(pump.RequestCtx.principal_subject() ?? "")
+              }
+          }
+
+          test "pump + pump.jwt consumer signs and verifies HS256 JWT through AuthGuard" {
+              let secret: [u8; 32] = [7u8; 32]
+              let sk = try { jwt.SigningKey.hs256(secret)? } catch { _ => { assert false; return } }
+              let vk = try { jwt.VerifyingKey.hs256(secret)? } catch { _ => { assert false; return } }
+              let tok = try {
+                  jwt.sign_typed(jwt.Header { alg: .HS256, kid: .Some("k1") }, SmokeClaims {}, sk)?
+              } catch { _ => { assert false; return } }
+              let cfg = pump.jwt.AuthConfig {
+                  keys: [pump.jwt.KeyEntry { kid: .Some("k1"), key: vk }]
+                  allowed_algorithms: jwt.AlgorithmSet.only(.HS256)
+              }
+              let ok = try {
+                  provide {
+                      FixedWallClock(1_700_000_000_000_000_000i64)
+                      pump.RequestCtx.Slot
+                      pump.jwt.JwtAuthenticator(cfg)
+                      SecretApp
+                      pump.AuthGuard(pump.AuthPolicy { realm: "smoke" })
+                  } {
+                      let client = try { pump.TestClient.new()? } catch { _ => { assert false; return } }
+                      let unauth = client.send(pump.TestRequest.get("/secret"))
+                      assert unauth.status() == 401u16
+                      let authed = client.send(pump.TestRequest.get("/secret").with_header("Authorization", "Bearer ${tok}"))
+                      assert authed.status() == 200u16
+                      assert authed.body_text() == "ext-user"
+                  }
+                  true
+              } catch {
+                  pump.jwt.JwtAuthConfigError.EmptyKeys
+                  | pump.jwt.JwtAuthConfigError.TooManyKeys
+                  | pump.jwt.JwtAuthConfigError.EmptyKid
+                  | pump.jwt.JwtAuthConfigError.DuplicateKey
+                  | pump.jwt.JwtAuthConfigError.EmptyAllowedAlgorithms
+                  | pump.jwt.JwtAuthConfigError.ZeroMaxRoles
+                  | pump.jwt.JwtAuthConfigError.ZeroMaxScopes
+                  | pump.jwt.JwtAuthConfigError.InvalidApiKeyHeader
+                  | pump.jwt.JwtAuthConfigError.ExcessiveLeeway => false
+              }
+              assert ok
+          }
+          EOF
+
+          cat > "${tmp}/with_redis/src/main_tests.blood" <<'EOF'
+          namespace consumer_redis
+
+          test "pump + pump.redis consumer derives key, validates config, and fails closed" {
+              let scope = pump.IdempotencyScope {
+                  tenant_id: .Some("t1")
+                  subject: "ext-user"
+                  method: http.Method.Post
+                  route_pattern: "/orders"
+                  key: "k1"
+              }
+              assert pump.redis.derive_redis_key("smoke:", scope).starts_with("smoke:")
+
+              provide {
+                  std.sim.SimTapeStore
+                  std.sim.SimClockStore
+                  std.sim.SimNetStore
+                  std.sim.NetEnv
+                  std.sys.Dns.Memory
+                  std.sys.Random.Fixed
+                  std.sys.TlsRoots.Empty
+              } {
+                  let bad = try {
+                      let cfg = pump.redis.Config { redis: pump.redis.Config.basic("127.0.0.1", 6379u16).redis, key_prefix: "bad prefix" }
+                      provide { pump.redis.RedisIdempotencyStore(cfg) } {}
+                      false
+                  } catch {
+                      pump.redis.ConfigError.InvalidKeyPrefix => true
+                      pump.redis.ConfigError.InvalidTimeout
+                      | pump.redis.ConfigError.ZeroMaxCachedBodyBytes
+                      | pump.redis.ConfigError.RandomUnavailable => false
+                  }
+                  assert bad
+
+                  let ok = try {
+                      provide { pump.redis.RedisIdempotencyStore(pump.redis.Config.basic("127.0.0.1", 6379u16)) } {
+                          let policy = pump.IdempotencyStorePolicy { ttl_ns: pump.DEFAULT_IDEMPOTENCY_TTL_NS, inflight_lease_ns: 0u64 }
+                          assert pump.IdempotencyStore.acquire(scope, [1u8; 32], 1u64, 0u64, policy) is .Unavailable503
+                      }
+                      true
+                  } catch {
+                      pump.redis.ConfigError.InvalidKeyPrefix
+                      | pump.redis.ConfigError.InvalidTimeout
+                      | pump.redis.ConfigError.ZeroMaxCachedBodyBytes
+                      | pump.redis.ConfigError.RandomUnavailable => false
+                  }
+                  assert ok
+                  assert std.sim.NetCtrl.open_socket_count() == 0
+              }
+          }
+          EOF
+
+          for dir in core_only with_ops ops_only with_jwt with_redis; do
             (
               cd "${tmp}/${dir}"
               blood pkg lock
@@ -316,11 +477,18 @@ jobs:
         working-directory: bench/baselines/node_app
         run: npm ci --no-audit --no-fund
 
+      - name: Build Go net/http baseline
+        working-directory: bench/baselines/go_app
+        run: |
+          go version
+          go vet ./...
+          go build -trimpath -ldflags="-s -w" -o ../../../target/go_bench_server .
+
       - name: Run cross-language benchmark suite
         run: |
           uv run python bench/run_bench.py \
             --concurrency 16 \
-            --client-procs 4 \
+            --client-procs 3 \
             --warmup 1.0 \
             --duration 3.0 \
             --cold-runs 10
