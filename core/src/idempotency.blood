@@ -1178,11 +1178,6 @@ priv fn build_public_replay_response(move resp: IdempotencyCachedResponse) -> ht
     build_replay_response(to_internal_cached_response(move resp))
 }
 
-/// `defer`의 단일 비제네릭 직접 호출 제약을 맞추기 위한 `abort` 래퍼.
-priv fn abort_store_slot(scope: IdempotencyScope, token: u64) needs { IdempotencyStore } {
-    IdempotencyStore.abort(scope, token)
-}
-
 /// 기존 인메모리 슬롯 저장소를 `IdempotencyStore` 서비스로 제공하는 기본 구현.
 pub layer IdempotencyStore.InMemory(config: IdempotencyConfig): IdempotencyStore fails { IdempotencyConfigError } {
     let cfg: ValidatedConfig = validate_idempotency_config(config)?
@@ -1335,17 +1330,25 @@ pub layer IdempotencyWithStore(config: IdempotencyConfig): http.App needs { http
             .Unavailable503 =>
                 return http.Response.status_problem(503u16).with_header("Retry-After", "1")
         }
-        defer abort_store_slot(scope.clone(), token)
+        let committed: bool = false
+        defer {
+            if !committed {
+                IdempotencyStore.abort(scope.clone(), token)
+            }
+        }
 
         let res = http.App.handle(mut req)
         match move build_cached_response(res, cfg.max_cached_body_bytes) {
             .Uncacheable => res
             .TooLarge => {
+                // 부작용이 이미 실행되었으므로 complete 실패 시에도 abort 대신 임대 TTL 만료에 위임한다.
+                committed = true
                 let completed_ns = std.sys.Clock.now()
                 IdempotencyStore.complete(scope.clone(), token, req_fp, IdempotencyCompletion.TooLarge, completed_ns, policy)
                 res
             }
             .Cached(cached) => {
+                committed = true
                 let completed_ns = std.sys.Clock.now()
                 let pub_cached = to_public_cached_response(move cached)
                 IdempotencyStore.complete(scope.clone(), token, req_fp, IdempotencyCompletion.Cached(move pub_cached), completed_ns, policy)

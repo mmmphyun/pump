@@ -1513,3 +1513,122 @@ test "IdempotencyWithStore replays via InMemoryIdempotencyState.InMemory and rej
     }
     assert ok
 }
+
+@derive(Copy)
+priv struct StoreSpyCounts {
+    acquire: u64
+    complete: u64
+    abort: u64
+}
+
+priv layer SpyIdempotencyStore(counts: std.sync.Shared<std.sync.Mutex<StoreSpyCounts>>): IdempotencyStore {
+    fn acquire(
+        _scope: IdempotencyScope,
+        _fingerprint: [u8; 32],
+        _token: u64,
+        _now_ns: u64,
+        _policy: IdempotencyStorePolicy
+    ) -> IdempotencyAcquireResult {
+        std.sync.Shared.with_mutex(counts) { mut c => c.acquire += 1u64 }
+        IdempotencyAcquireResult.Proceed
+    }
+
+    fn complete(
+        _scope: IdempotencyScope,
+        _token: u64,
+        _fingerprint: [u8; 32],
+        _entry: IdempotencyCompletion,
+        _completed_ns: u64,
+        _policy: IdempotencyStorePolicy
+    ) {
+        std.sync.Shared.with_mutex(counts) { mut c => c.complete += 1u64 }
+    }
+
+    fn abort(_scope: IdempotencyScope, _token: u64) {
+        std.sync.Shared.with_mutex(counts) { mut c => c.abort += 1u64 }
+    }
+}
+
+priv layer Status500App: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/fail", 1u32)?
+    }
+    fn handle(mut _req: http.Request) -> http.Response {
+        http.Response.status_problem(500u16)
+    }
+}
+
+test "IdempotencyWithStore skips abort after complete and aborts on non-2xx" {
+    let counts_ok = std.sync.Shared.new_mutex(StoreSpyCounts { acquire: 0u64, complete: 0u64, abort: 0u64 })
+    defer std.sync.Shared.release_mutex(move counts_ok)
+    let ok_2xx = try {
+        provide {
+            IdemTestClock
+            RequestCtx.Slot
+            IdemAppCtl.Slot
+            IdemTestApp
+            SpyIdempotencyStore(counts_ok)
+            IdempotencyWithStore(IdempotencyConfig {})
+        } {
+            RequestCtx.set_principal(Principal { subject: "spy-user" })
+            let r = idem_build_raw_req(
+                http.Method.Post,
+                "/orders",
+                "{\"item\":\"book\"}",
+                std.bytes.of_str("Content-Type: application/json\r\nIdempotency-Key: spy-ok\r\n").view_of(),
+                [],
+                true,
+                "/orders"
+            )
+            assert http.App.handle(mut r).status == 201u16
+        }
+        true
+    } catch {
+        IdempotencyConfigError.InvalidHeaderName
+        | IdempotencyConfigError.ZeroMaxKeyLen
+        | IdempotencyConfigError.ZeroTtl
+        | IdempotencyConfigError.ZeroMaxEntries
+        | IdempotencyConfigError.ZeroMaxPerPrincipal
+        | IdempotencyConfigError.ZeroMaxTotalBytes => false
+    }
+    assert ok_2xx
+    std.sync.Shared.with_mutex(counts_ok) { c =>
+        assert c.acquire == 1u64 && c.complete == 1u64 && c.abort == 0u64
+    }
+
+    let counts_err = std.sync.Shared.new_mutex(StoreSpyCounts { acquire: 0u64, complete: 0u64, abort: 0u64 })
+    defer std.sync.Shared.release_mutex(move counts_err)
+    let ok_500 = try {
+        provide {
+            IdemTestClock
+            RequestCtx.Slot
+            Status500App
+            SpyIdempotencyStore(counts_err)
+            IdempotencyWithStore(IdempotencyConfig {})
+        } {
+            RequestCtx.set_principal(Principal { subject: "spy-user" })
+            let r = idem_build_raw_req(
+                http.Method.Post,
+                "/fail",
+                "{}",
+                std.bytes.of_str("Content-Type: application/json\r\nIdempotency-Key: spy-fail\r\n").view_of(),
+                [],
+                true,
+                "/fail"
+            )
+            assert http.App.handle(mut r).status == 500u16
+        }
+        true
+    } catch {
+        IdempotencyConfigError.InvalidHeaderName
+        | IdempotencyConfigError.ZeroMaxKeyLen
+        | IdempotencyConfigError.ZeroTtl
+        | IdempotencyConfigError.ZeroMaxEntries
+        | IdempotencyConfigError.ZeroMaxPerPrincipal
+        | IdempotencyConfigError.ZeroMaxTotalBytes => false
+    }
+    assert ok_500
+    std.sync.Shared.with_mutex(counts_err) { c =>
+        assert c.acquire == 1u64 && c.complete == 0u64 && c.abort == 1u64
+    }
+}
