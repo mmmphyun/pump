@@ -1,0 +1,209 @@
+/// `access_log.blood`의 헤더 마스킹 및 `AccessLog` 구조화 로그 격리 테스트.
+namespace pump.ops
+
+/// 테스트용 응답을 반환하는 단순 `http.App` 구현.
+priv layer AccessLogTestApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/users/{id}", 1u32)?
+        b.add(http.Method.Get, "/ping", 2u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status != 200u16 {
+            return http.Response.status_problem(req.match_status)
+        }
+        match req.route_id {
+            1u32 => http.Response.text(200u16, "ok-secret-response-token")
+            2u32 => http.Response.text(200u16, "pong")
+            _ => http.Response.status_problem(404u16)
+        }
+    }
+}
+
+/// `log.OwnedRecord`에서 지정한 키의 필드를 검색한다.
+priv fn find_log_field(rec: log.OwnedRecord, key: str) -> Option<log.OwnedValue> {
+    for f in rec.fields {
+        if f.key == key {
+            return .Some(f.value.clone())
+        }
+    }
+    .None
+}
+
+/// 문자열이 `needle` 부분 문자열을 포함하는지 바이트 단위로 검사한다.
+priv fn str_contains(haystack: str, needle: str) -> bool {
+    let h_len: u64 = haystack.len()
+    let n_len: u64 = needle.len()
+    if n_len == 0u64 {
+        return true
+    }
+    if n_len > h_len {
+        return false
+    }
+    let last_start: u64 = h_len - n_len
+    for i in 0u64..(last_start + 1u64) {
+        let matched: bool = true
+        for j in 0u64..n_len {
+            if haystack.byte(i + j) != needle.byte(j) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+/// `log.OwnedRecord`의 메시지·타깃·모든 필드 키와 문자열 값 어디에도 `secret`이 없는지 검사한다.
+priv fn record_contains_secret(rec: log.OwnedRecord, secret: str) -> bool {
+    if str_contains(rec.msg, secret) || str_contains(rec.target, secret) {
+        return true
+    }
+    for f in rec.fields {
+        if str_contains(f.key, secret) {
+            return true
+        }
+        match f.value {
+            .Str(s) => {
+                if str_contains(s, secret) {
+                    return true
+                }
+            }
+            .Int(_) | .Uint(_) | .Float(_) | .Bool(_) => ()
+        }
+    }
+    false
+}
+
+test "is_sensitive_header flags required headers case-insensitively and redact_header_value masks them" {
+    assert is_sensitive_header("Authorization")
+    assert is_sensitive_header("authorization")
+    assert is_sensitive_header("AUTHORIZATION")
+    assert is_sensitive_header("Cookie")
+    assert is_sensitive_header("cookie")
+    assert is_sensitive_header("Set-Cookie")
+    assert is_sensitive_header("sEt-CoOkIe")
+    assert is_sensitive_header("X-Api-Key")
+    assert is_sensitive_header("x-api-key")
+    assert is_sensitive_header("Proxy-Authorization")
+    assert is_sensitive_header("proxy-authorization")
+
+    assert !is_sensitive_header("Content-Type")
+    assert !is_sensitive_header("X-Request-Id")
+    assert !is_sensitive_header("")
+
+    assert redact_header_value("Authorization", "Bearer tok") == "[REDACTED]"
+    assert redact_header_value("cookie", "session=xyz") == "[REDACTED]"
+    assert redact_header_value("SET-COOKIE", "sid=1; HttpOnly") == "[REDACTED]"
+    assert redact_header_value("x-api-key", "sk-1234") == "[REDACTED]"
+    assert redact_header_value("Proxy-Authorization", "Basic abc") == "[REDACTED]"
+    assert redact_header_value("Accept", "application/json") == "application/json"
+}
+
+test "AccessLog records structured fields without leaking sensitive headers, query, or body" {
+    let buf = log.Ring.Buffer.new(16u64)
+    defer buf.close()
+    provide {
+        std.sys.Clock.Test,
+        std.Log.Null,
+        log.Ring(buf),
+        pump.RequestCtx.Slot,
+        AccessLogTestApp,
+        AccessLog,
+        pump.RequestId(pump.RequestIdConfig {}),
+    } {
+        std.sys.Clock.Test.set_step(std.time.nanos(5_000u64))
+        let client = try {
+            pump.TestClient.new()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let req = pump.TestRequest.post_json("/users/42?token=query-secret", "unused")
+            .with_header("X-Request-Id", "req-abc-123")
+            .with_header("Authorization", "Bearer super-secret-jwt")
+            .with_header("Cookie", "session=abc")
+            .with_header("X-Api-Key", "secret-key")
+            .with_header("Proxy-Authorization", "Basic proxy-secret")
+            .with_body(b"password=hunter2")
+        let res = client.send(req)
+        assert res.status() == 200u16
+    }
+    let recs = buf.drain()
+    assert recs.len() == 1u64
+    let rec = recs[0]
+    assert rec.kind is .Event
+    assert rec.level is .Info
+    assert rec.msg == "http.request"
+    assert rec.fields.len() == 5u64
+
+    match find_log_field(rec, "method") {
+        .Some(.Str(m)) => assert m == "POST"
+        _ => assert false
+    }
+    match find_log_field(rec, "route") {
+        .Some(.Str(r)) => assert r == "/users/{id}"
+        _ => assert false
+    }
+    match find_log_field(rec, "status") {
+        .Some(.Uint(s)) => assert s == 200u64
+        _ => assert false
+    }
+    match find_log_field(rec, "duration_ns") {
+        .Some(.Uint(d)) => assert d == 5_000u64
+        _ => assert false
+    }
+    match find_log_field(rec, "request_id") {
+        .Some(.Str(id)) => assert id == "req-abc-123"
+        _ => assert false
+    }
+
+    assert !record_contains_secret(rec, "super-secret-jwt")
+    assert !record_contains_secret(rec, "session=abc")
+    assert !record_contains_secret(rec, "secret-key")
+    assert !record_contains_secret(rec, "proxy-secret")
+    assert !record_contains_secret(rec, "password=hunter2")
+    assert !record_contains_secret(rec, "query-secret")
+    assert !record_contains_secret(rec, "ok-secret-response-token")
+}
+
+test "AccessLog logs unmatched for routes without a matched pattern" {
+    let buf = log.Ring.Buffer.new(16u64)
+    defer buf.close()
+    provide {
+        std.sys.Clock.Test,
+        std.Log.Null,
+        log.Ring(buf),
+        pump.RequestCtx.Slot,
+        AccessLogTestApp,
+        AccessLog,
+        pump.RequestId(pump.RequestIdConfig {}),
+    } {
+        let client = try {
+            pump.TestClient.new()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let res = client.send(pump.TestRequest.get("/no/such/path?leak=do-not-log"))
+        assert res.status() == 404u16
+    }
+    let recs = buf.drain()
+    assert recs.len() == 1u64
+    let rec = recs[0]
+    match find_log_field(rec, "route") {
+        .Some(.Str(r)) => assert r == "unmatched"
+        _ => assert false
+    }
+    match find_log_field(rec, "status") {
+        .Some(.Uint(s)) => assert s == 404u64
+        _ => assert false
+    }
+    assert !record_contains_secret(rec, "do-not-log")
+}
