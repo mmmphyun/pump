@@ -37,7 +37,7 @@ priv fn validate_new_note(input: NewNote) fails { pump.ValidationError } {
     v.finish("invalid note payload")?
 }
 
-/// 노트 CRUD 최소 계약. `@derive(http.Api)`가 `Notes.App` 및 `Notes.contract()`를 생성한다.
+/// 노트 CRUD 최소 계약. `@derive(http.Api)`가 `Notes.Http.App` 및 `Notes.contract()`를 생성한다.
 ///
 /// `create`가 `http.Response`를 직접 반환하는 이유:
 /// `http.Problem` 트레이트는 요약 `ProblemDetails`만 투영하므로 `errors`·`truncated` 배열이 담긴
@@ -109,17 +109,17 @@ priv fn build_spec() -> str {
             description: "FastAPI-style minimal pump example"
         }
     }
-    pump.build_openapi_31(cfg, [Notes.contract()])
+    pump.build_openapi_31(cfg, [Notes.Http.contract()])
 }
 
 /// `127.0.0.1:8080`에서 최소 노트 API와 `/openapi.json` 문서를 실행한다.
 ///
-/// `provide` 나열 순서는 안쪽 -> 바깥쪽이며 실행은 오른쪽(`ProblemErrors`) -> 왼쪽(`Notes.App`)이다.
+/// `provide` 나열 순서는 안쪽 -> 바깥쪽이며 실행은 오른쪽(`ProblemErrors`) -> 왼쪽(`Notes.Http.App`)이다.
 pub fn main() needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
     let spec = build_spec()
     provide {
         NotesInMemory,
-        Notes.App,
+        Notes.Http.App,
         pump.OpenApiRoute(spec, "/openapi.json"),
         pump.ProblemErrors,
     } {

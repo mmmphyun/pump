@@ -17,7 +17,7 @@ test "GET /notes, POST /notes valid (201), and GET /notes/{id} round-trip" {
     let spec = build_spec()
     provide {
         NotesInMemory,
-        Notes.App,
+        Notes.Http.App,
         pump.OpenApiRoute(spec, "/openapi.json"),
         pump.ProblemErrors,
     } {
@@ -69,7 +69,7 @@ test "POST /notes invalid payload returns 422 RFC 9457 ValidationProblem" {
     let spec = build_spec()
     provide {
         NotesInMemory,
-        Notes.App,
+        Notes.Http.App,
         pump.OpenApiRoute(spec, "/openapi.json"),
         pump.ProblemErrors,
     } {
@@ -110,7 +110,7 @@ test "GET /openapi.json returns OpenAPI 3.1.0 spec and GET /missing returns 404 
     let spec = build_spec()
     provide {
         NotesInMemory,
-        Notes.App,
+        Notes.Http.App,
         pump.OpenApiRoute(spec, "/openapi.json"),
         pump.ProblemErrors,
     } {

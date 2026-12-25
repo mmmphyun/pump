@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: "0.0.22"
-  BLOOD_LINUX_SHA256: "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b"
+  BLOOD_VERSION: "0.0.23"
+  BLOOD_LINUX_SHA256: "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
 
 jobs:
   linux-x86_64:
@@ -59,7 +59,8 @@ jobs:
       - name: Cache Blood package cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/blood
+          path: |
+            ~/.cache/blood/v1/pkgs
           key: blood-pkgs-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
 
       - name: Fetch locked Blood packages
