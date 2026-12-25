@@ -444,10 +444,7 @@ pub layer AuthGuard(policy: AuthPolicy): http.App needs { http.App, Authenticato
         defer RequestCtx.clear_principal()
 
         let method = req.method()
-        let matched_pattern: Option<str> = match req.route_pattern() {
-            .Some(pat) => .Some(pat.to_owned())
-            .None => .None
-        }
+        let matched_pattern: Option<view str> = req.route_pattern()
         let match_kind = if req.match_status == 200u16 && matched_pattern is .Some(_) {
             RouteMatchKind.Matched
         } else if req.match_status == 405u16 {
@@ -488,7 +485,7 @@ pub layer AuthGuard(policy: AuthPolicy): http.App needs { http.App, Authenticato
         match outcome {
             .Allow => {
                 match matched_pattern {
-                    .Some(pat) => RequestCtx.set_auth_context(pat, move principal)
+                    .Some(pat) => RequestCtx.set_auth_context(pat.to_owned(), move principal)
                     .None => RequestCtx.set_principal(move principal)
                 }
                 http.App.handle(mut req)

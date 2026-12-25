@@ -46,6 +46,43 @@ priv fn is_valid_request_id(id: str, max_len: u64) -> bool {
     true
 }
 
+/// `"pump-req-<n>"` 요청 ID를 문자열 보간 없이 32바이트 스택 버퍼에 포맷한다.
+///
+/// `"pump-req-"`(9B) + `u64` 최대 20자리 = 최대 29바이트로 항상 버퍼 내에 수납되며,
+/// 14자리 이하 ID는 23바이트 인라인 SSO 문자열로 반환된다.
+priv fn format_generated_request_id() -> str {
+    let prefix: [u8; 9] = ['p', 'u', 'm', 'p', '-', 'r', 'e', 'q', '-']
+    let buf: [u8; 32] = [0u8; 32]
+    for i in 0u64..9u64 {
+        buf[i] = prefix[i]
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let dlen: u64 = 0u64
+    let n: u64 = std.sync.next_unique_id()
+    if n == 0u64 {
+        digits[0u64] = '0'
+        dlen = 1u64
+    } else {
+        loop (v: u64 = n) {
+            if v == 0u64 {
+                break
+            }
+            digits[dlen] = ('0' + (v % 10u64).to_u8())
+            dlen += 1u64
+            continue(v / 10u64)
+        }
+    }
+    let pos: u64 = 9u64
+    for j in 0u64..dlen {
+        buf[pos] = digits[dlen - 1u64 - j]
+        pos += 1u64
+    }
+    match (try std.bytes.to_str(buf[0u64..pos])).ok() {
+        .Some(s) => s
+        .None => "pump-req-0"
+    }
+}
+
 /// 요청과 설정으로부터 유효한 요청 ID를 결정하거나 새 ID(`pump-req-<n>`)를 생성한다.
 ///
 /// 주의: `pump-req-<n>`은 로그 상관관계 추적 전용 순차 ID이며 예측 가능하므로,
@@ -60,9 +97,54 @@ priv fn resolve_request_id(req: http.Request, config: RequestIdConfig) -> str {
         .Some(cand) => if is_valid_request_id(cand, config.max_len) {
             cand
         } else {
-            "pump-req-${std.sync.next_unique_id()}"
+            format_generated_request_id()
         }
-        .None => "pump-req-${std.sync.next_unique_id()}"
+        .None => format_generated_request_id()
+    }
+}
+
+/// 고속 추가 경로용 `"<response_header>: "` 접두 문자열을 초기화 시점에 사전 검증·생성한다.
+///
+/// 헤더 이름이 비어 있거나 비-`tchar`이거나 `"content-type"`이면 빈 문자열을 반환해
+/// 기존 `res.with_header` 경로로 폴백시킨다.
+priv fn build_request_id_header_prefix(config: RequestIdConfig) -> str {
+    let name: str = config.response_header
+    let raw: [u8] = name
+    let n: u64 = raw.len()
+    if n == 0u64 || http.token_end(raw, 0u64, n) != n || name.eq_ignore_ascii_case("content-type") {
+        return ""
+    }
+    let out: str = ""
+    out.push(name)
+    out.push(": ")
+    out
+}
+
+/// 응답 헤더 문자열에 `name`(ASCII 대소문자 무시) 헤더가 이미 있는지 힙 할당 없이 스캔한다.
+///
+/// 비정상 줄이 발견되면 안전하게 `true`를 반환해 `res.with_header` 폴백을 사용한다.
+priv fn has_response_header(headers: str, name: str) -> bool {
+    let raw: [u8] = headers
+    let end: u64 = raw.len()
+    loop (at: u64 = 0u64) {
+        if at >= end {
+            return false
+        }
+        let lf: u64 = std.bytes.find_byte(raw, at, end, 10u8)
+        let line_end: u64 = if lf < end && lf > at && raw[lf - 1u64] == 13u8 {
+            lf - 1u64
+        } else {
+            lf
+        }
+        let next_at: u64 = if lf < end { lf + 1u64 } else { end }
+        let colon: u64 = std.bytes.find_byte(raw, at, line_end, 58u8)
+        if colon == at || colon >= line_end {
+            return true
+        }
+        if std.bytes.eq_ignore_ascii_case(raw, at, colon, name) {
+            return true
+        }
+        continue(next_at)
     }
 }
 
@@ -74,6 +156,8 @@ priv fn resolve_request_id(req: http.Request, config: RequestIdConfig) -> str {
 /// - 구조적 종료 시 `defer RequestCtx.clear()`로 슬롯을 비워 다음 요청으로의 상태 누출을 막는다.
 /// - 트랩은 `defer`를 건너뛰므로 서버 루프와 조합 시 이 레이어의 진입 `begin_request()`가 이중 방어선 역할을 한다.
 pub layer RequestId(config: RequestIdConfig): http.App needs { http.App, RequestCtx } {
+    let fast_header_prefix: str = build_request_id_header_prefix(config)
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
     }
@@ -83,6 +167,12 @@ pub layer RequestId(config: RequestIdConfig): http.App needs { http.App, Request
         let id = resolve_request_id(req, config)
         RequestCtx.begin_request(id)
         let res = http.App.handle(mut req)
+        if !fast_header_prefix.is_empty() && !has_response_header(res.headers, config.response_header) {
+            res.headers.push(fast_header_prefix)
+            res.headers.push(id)
+            res.headers.push("\r\n")
+            return res
+        }
         res.with_header(config.response_header, id)
     }
 }
