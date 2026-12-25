@@ -1,0 +1,33 @@
+name: Bug report
+description: Report a bug, panic/trap, or security boundary flaw in pump
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Concise description of the defect and expected behavior.
+    validations:
+      required: true
+  - type: input
+    id: blood_version
+    attributes:
+      label: Blood version
+      placeholder: "0.0.22"
+    validations:
+      required: true
+  - type: input
+    id: os_arch
+    attributes:
+      label: OS and CPU architecture
+      placeholder: "Linux x86-64 / Windows 11 x86-64"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Minimal code or command reproducing the failure.
+    validations:
+      required: true

@@ -1,0 +1,8 @@
+/// `pump.ops`: optional structured access logging, Prometheus metrics, and graceful runner.
+Package {
+    name: "pump.ops"
+    src: "src"
+    version: "0.1.0"
+    caps: [.Clock, .Stdio]
+    test_caps: [.Clock, .Scheduler, .Stdio]
+}

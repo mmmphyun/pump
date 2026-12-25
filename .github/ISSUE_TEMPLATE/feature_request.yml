@@ -1,0 +1,19 @@
+name: Feature request
+description: Propose a new middleware layer, validation rule, or module utility
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: Describe the concrete gap not already covered by std or pkg/http.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API and capability impact
+      description: Specify exact caps impact and whether it belongs in pump or pump.ops.
+    validations:
+      required: true

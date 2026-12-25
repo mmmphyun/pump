@@ -1,0 +1,5 @@
+/// Workspace root for `pump` and its optional extension packages.
+Workspace {
+    toolchain: "0.0.22"
+    members: [".", "ops"]
+}

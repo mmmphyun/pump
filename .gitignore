@@ -1,0 +1,22 @@
+# Blood compiler store & build artifacts
+.blood/
+target/
+dist/
+*.exe
+*.pdb
+*.obj
+*.lib
+*.exp
+*.dll
+*.so
+*.dylib
+*.out
+
+# Local upstream language reference snapshot (fetched per dev environment)
+docs/reference/blood-v0.0.22/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
