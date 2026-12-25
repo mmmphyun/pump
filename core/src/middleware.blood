@@ -128,6 +128,9 @@ priv fn has_response_header(headers: str, name: str) -> bool {
     let raw: [u8] = headers
     let end: u64 = raw.len()
     loop (at: u64 = 0u64) {
+        if at + 1u64 < end && raw[at] == 13u8 && raw[at + 1u64] == 10u8 {
+            return true
+        }
         match next_raw_header_line(raw, at, end) {
             .Done => return false
             .Malformed => return true
@@ -280,6 +283,9 @@ priv fn has_any_security_header(headers: str, config: SecurityHeadersConfig) -> 
     let raw: [u8] = headers
     let end: u64 = raw.len()
     loop (at: u64 = 0u64) {
+        if at + 1u64 < end && raw[at] == 13u8 && raw[at + 1u64] == 10u8 {
+            return true
+        }
         match next_raw_header_line(raw, at, end) {
             .Done => return false
             .Malformed => return true

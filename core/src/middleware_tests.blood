@@ -1286,12 +1286,16 @@ test "Fast-path response header scanners fall back on malformed lines and check_
     assert has_any_security_header("X-Foo: bar\rX-Frame-Options: ALLOW\r\n", sec_cfg)
     assert has_any_security_header("X-Foo: bar\n", sec_cfg)
     assert has_any_security_header("X-Frame-Options\t: \r\n", sec_cfg)
+    assert has_any_security_header("\r\n", sec_cfg)
+    assert has_any_security_header("X-Foo: bar\r\n\r\n", sec_cfg)
     assert !has_any_security_header("X-Foo: bar\r\n", sec_cfg)
 
     assert has_response_header("X-Foo: bar", "X-Request-Id")
     assert has_response_header("X-Foo: bar\rX-Request-Id: spoof\r\n", "X-Request-Id")
     assert has_response_header("X-Foo: bar\n", "X-Request-Id")
     assert has_response_header("X-Request-Id : spoof\r\n", "X-Request-Id")
+    assert has_response_header("\r\n", "X-Request-Id")
+    assert has_response_header("X-Foo: bar\r\n\r\n", "X-Request-Id")
     assert !has_response_header("X-Foo: bar\r\n", "X-Request-Id")
 
     assert build_request_id_header_prefix(RequestIdConfig { response_header: "" }) == ""
@@ -1324,4 +1328,14 @@ test "Fast-path response header scanners fall back on malformed lines and check_
         true
     )
     assert check_body_limit(non_chunked_te, 1024u64) is .Some(res) && res.status == 400u16
+
+    let te_nonzero_cl = build_raw_request(
+        http.Method.Post,
+        "/echo",
+        "Transfer-Encoding: chunked\r\n",
+        "12345",
+        5u64,
+        true
+    )
+    assert check_body_limit(te_nonzero_cl, 1024u64) is .Some(res) && res.status == 400u16
 }
