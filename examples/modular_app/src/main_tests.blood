@@ -513,7 +513,7 @@ test "parse_runtime_port defaults to 8080 and rejects invalid or out-of-range va
         assert parse_runtime_port() == .Some(65535u16)
     }
 
-    let invalid_ports: Vec<str> = ["0", "65536", "", "abc", "123456"]
+    let invalid_ports: Vec<str> = ["0", "00080", "+8080", " 8080", "8080 ", "80_80", "65536", "", "abc", "123456"]
     for raw in invalid_ports {
         let env_map = try {
             std.sys.EnvMap.from([("PORT", raw.clone())])?

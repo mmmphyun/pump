@@ -366,13 +366,20 @@ priv fn build_runtime_tokens() -> Option<Vec<pump.StaticTokenEntry>> needs { std
 ///
 /// 제약:
 /// - 미설정(`.None`)일 때만 `DEFAULT_PORT`를 반환한다.
-/// - 빈 값, 5바이트 초과, 파싱 오류, 범위(`1-65535`) 밖 값은 모두 `.None`으로 fail-closed 거부한다.
+/// - 빈 값, 5바이트 초과, 선행 `'0'`, 비-ASCII 숫자(`+`, 공백, `_` 등), 범위(`1-65535`) 밖 값은 모두 `.None`으로 fail-closed 거부한다.
 priv fn parse_runtime_port() -> Option<u16> needs { std.sys.Env } {
     match std.sys.Env.var("PORT") {
         .None => .Some(DEFAULT_PORT)
         .Some(raw) => {
-            if raw.is_empty() || raw.len() > 5u64 {
+            let n = raw.len()
+            if n == 0u64 || n > 5u64 || raw.byte(0u64) == '0' {
                 return .None
+            }
+            for i in 0u64..n {
+                let b = raw.byte(i)
+                if b < '0' || b > '9' {
+                    return .None
+                }
             }
             let parsed: u64 = try {
                 std.num.parse_u64(raw)?
