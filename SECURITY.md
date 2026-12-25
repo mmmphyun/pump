@@ -8,7 +8,7 @@
 
 ## Trust Boundary Invariants
 
-1. **Auth & Throttle Precedence (`401 -> 404 -> 403`):**
+1. **Auth & Throttle Precedence (`401 -> 404/405 -> 403`):**
    - Non-public routes authenticate credentials before checking route existence (`404`/`405`), before checking roles/scopes (`403`), and before deducting per-principal rate-limit tokens (`429`).
    - Public routes are fail-closed by default: zero routes are public unless explicitly allowlisted.
 2. **Server-Enforced Identity:**
