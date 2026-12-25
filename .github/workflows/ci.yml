@@ -358,7 +358,8 @@ jobs:
                       assert unauth.status() == 401u16
                       let authed = client.send(pump.TestRequest.get("/secret").with_header("Authorization", "Bearer ${tok}"))
                       assert authed.status() == 200u16
-                      assert authed.body_text() == "ext-user"
+                      let text = try { authed.body_text()? } catch { std.Malformed { .. } => "" }
+                      assert text == "ext-user"
                   }
                   true
               } catch {
