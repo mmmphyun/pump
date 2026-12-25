@@ -37,7 +37,7 @@ priv fn validate_new_note(input: NewNote) fails { pump.ValidationError } {
     v.finish("invalid note payload")?
 }
 
-/// 노트 CRUD 최소 계약. `@derive(http.Api)`가 `Notes.Http.App` 및 `Notes.contract()`를 생성한다.
+/// 노트 CRUD 최소 계약. `@derive(http.Api)`가 `Notes.Http.App` 및 `Notes.Http.contract()`를 생성한다.
 ///
 /// `create`가 `http.Response`를 직접 반환하는 이유:
 /// `http.Problem` 트레이트는 요약 `ProblemDetails`만 투영하므로 `errors`·`truncated` 배열이 담긴
@@ -73,13 +73,11 @@ priv layer NotesInMemory: Notes {
     }
 
     fn create(note: NewNote) -> http.Response {
-        let valid = try {
+        try {
             validate_new_note(note)?
-            true
         } catch {
             err => return pump.validation_problem(move err)
         }
-        let _ = valid
         let saved: Option<Note> = std.sync.Shared.with_mutex(store) { mut ns =>
             if ns.len() >= MAX_NOTES {
                 .None

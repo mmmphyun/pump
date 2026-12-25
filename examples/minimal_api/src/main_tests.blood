@@ -146,3 +146,61 @@ test "GET /openapi.json returns OpenAPI 3.1.0 spec and GET /missing returns 404 
         assert miss_prob.status == .Some(404u16)
     }
 }
+
+test "GET /notes/999 returns 404, oversized title/body return 422, and 1025th note returns 503" {
+    let spec = build_spec()
+    provide {
+        NotesInMemory,
+        Notes.Http.App,
+        pump.OpenApiRoute(spec, "/openapi.json"),
+        pump.ProblemErrors,
+    } {
+        let client = try {
+            pump.TestClient.new()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+
+        let missing_note = client.send(pump.TestRequest.get("/notes/999"))
+        assert missing_note.status() == 404u16
+        assert missing_note.header("content-type") == .Some(http.PROBLEM_MEDIA_TYPE)
+
+        let long_title = "a".repeat(129u64)
+        let title_res = client.send(
+            pump.TestRequest.post_json("/notes", NewNote {
+                title: long_title
+                body: "ok"
+            })
+        )
+        assert title_res.status() == 422u16
+        assert title_res.header("content-type") == .Some(http.PROBLEM_MEDIA_TYPE)
+
+        let long_body = "b".repeat(4097u64)
+        let body_res = client.send(
+            pump.TestRequest.post_json("/notes", NewNote {
+                title: "ok"
+                body: long_body
+            })
+        )
+        assert body_res.status() == 422u16
+        assert body_res.header("content-type") == .Some(http.PROBLEM_MEDIA_TYPE)
+
+        // MAX_NOTES(1024)까지 채운 뒤 추가 생성 시 503 + Retry-After: 1을 반환해야 함
+        for _ in 0u64..MAX_NOTES {
+            let res = Notes.create(NewNote { title: "n", body: "" })
+            assert res.status == 201u16
+        }
+        let full_res = client.send(
+            pump.TestRequest.post_json("/notes", NewNote {
+                title: "overflow"
+                body: ""
+            })
+        )
+        assert full_res.status() == 503u16
+        assert full_res.header("retry-after") == .Some("1")
+        assert full_res.header("content-type") == .Some(http.PROBLEM_MEDIA_TYPE)
+    }
+}
