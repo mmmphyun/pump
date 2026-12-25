@@ -123,7 +123,8 @@ test "JwtAuthenticator verifies valid Bearer and configured gateway ApiKey JWT" 
         | JwtAuthConfigError.EmptyAllowedAlgorithms
         | JwtAuthConfigError.ZeroMaxRoles
         | JwtAuthConfigError.ZeroMaxScopes
-        | JwtAuthConfigError.InvalidApiKeyHeader => false
+        | JwtAuthConfigError.InvalidApiKeyHeader
+        | JwtAuthConfigError.ExcessiveLeeway => false
     }
     assert ok
 }
@@ -169,7 +170,8 @@ test "JwtAuthenticator rejects alg none, algorithm confusion, bad exp/nbf/iss/au
         | JwtAuthConfigError.EmptyAllowedAlgorithms
         | JwtAuthConfigError.ZeroMaxRoles
         | JwtAuthConfigError.ZeroMaxScopes
-        | JwtAuthConfigError.InvalidApiKeyHeader => false
+        | JwtAuthConfigError.InvalidApiKeyHeader
+        | JwtAuthConfigError.ExcessiveLeeway => false
     }
     assert ok
 }
@@ -215,7 +217,8 @@ test "JwtAuthenticator supports kid rotation and rejects unknown kid, blank sub,
         | JwtAuthConfigError.EmptyAllowedAlgorithms
         | JwtAuthConfigError.ZeroMaxRoles
         | JwtAuthConfigError.ZeroMaxScopes
-        | JwtAuthConfigError.InvalidApiKeyHeader => false
+        | JwtAuthConfigError.InvalidApiKeyHeader
+        | JwtAuthConfigError.ExcessiveLeeway => false
     }
     assert ok
 }
@@ -234,7 +237,8 @@ test "JwtAuthenticator rejects empty keys, empty allowed algorithms, and duplica
         | JwtAuthConfigError.EmptyAllowedAlgorithms
         | JwtAuthConfigError.ZeroMaxRoles
         | JwtAuthConfigError.ZeroMaxScopes
-        | JwtAuthConfigError.InvalidApiKeyHeader => false
+        | JwtAuthConfigError.InvalidApiKeyHeader
+        | JwtAuthConfigError.ExcessiveLeeway => false
     }
     assert empty_keys
 
@@ -249,7 +253,8 @@ test "JwtAuthenticator rejects empty keys, empty allowed algorithms, and duplica
         | JwtAuthConfigError.DuplicateKey
         | JwtAuthConfigError.ZeroMaxRoles
         | JwtAuthConfigError.ZeroMaxScopes
-        | JwtAuthConfigError.InvalidApiKeyHeader => false
+        | JwtAuthConfigError.InvalidApiKeyHeader
+        | JwtAuthConfigError.ExcessiveLeeway => false
     }
     assert empty_algs
 
@@ -270,7 +275,63 @@ test "JwtAuthenticator rejects empty keys, empty allowed algorithms, and duplica
         | JwtAuthConfigError.EmptyAllowedAlgorithms
         | JwtAuthConfigError.ZeroMaxRoles
         | JwtAuthConfigError.ZeroMaxScopes
-        | JwtAuthConfigError.InvalidApiKeyHeader => false
+        | JwtAuthConfigError.InvalidApiKeyHeader
+        | JwtAuthConfigError.ExcessiveLeeway => false
     }
     assert dup_kid
+}
+
+test "JwtAuthenticator rejects excessive leeway and ASCII control characters in claims" {
+    let sk = try { jwt.SigningKey.hs256(hs256_secret_a())? } catch { _ => { assert false; return } }
+    let vk = try { jwt.VerifyingKey.hs256(hs256_secret_a())? } catch { _ => { assert false; return } }
+
+    let bad_leeway = try {
+        provide {
+            FixedWallClock(TEST_NOW_NS)
+            JwtAuthenticator(AuthConfig {
+                keys: [KeyEntry { key: vk.clone() }]
+                allowed_algorithms: jwt.AlgorithmSet.only(.HS256)
+                leeway_secs: MAX_JWT_LEEWAY_SECS + 1u64
+            })
+        } {}
+        false
+    } catch {
+        JwtAuthConfigError.ExcessiveLeeway => true
+        JwtAuthConfigError.EmptyKeys
+        | JwtAuthConfigError.TooManyKeys
+        | JwtAuthConfigError.EmptyKid
+        | JwtAuthConfigError.DuplicateKey
+        | JwtAuthConfigError.EmptyAllowedAlgorithms
+        | JwtAuthConfigError.ZeroMaxRoles
+        | JwtAuthConfigError.ZeroMaxScopes
+        | JwtAuthConfigError.InvalidApiKeyHeader => false
+    }
+    assert bad_leeway
+
+    let hdr = jwt.Header { alg: .HS256, typ: .Some("at+jwt"), kid: .Some("k1") }
+    let sub_crlf = sign_test_token(hdr, TestJwtPayload { sub: "alice\r\nbad" }, sk)
+    let tenant_lf = sign_test_token(hdr, TestJwtPayload { tenant_id: .Some("t1\nevil") }, sk)
+    let role_ctrl = sign_test_token(hdr, TestJwtPayload { roles: ["adm\tin"] }, sk)
+    let scope_ctrl = sign_test_token(hdr, TestJwtPayload { scope: .Some("read\rwrite") }, sk)
+
+    let ok = try {
+        provide { FixedWallClock(TEST_NOW_NS), JwtAuthenticator(base_hs256_config()) } {
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(sub_crlf)) is .Err(pump.AuthFailure.InvalidCredentials)
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(tenant_lf)) is .Err(pump.AuthFailure.InvalidCredentials)
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(role_ctrl)) is .Err(pump.AuthFailure.InvalidCredentials)
+            assert pump.Authenticator.authenticate(pump.Credentials.Bearer(scope_ctrl)) is .Err(pump.AuthFailure.InvalidCredentials)
+        }
+        true
+    } catch {
+        JwtAuthConfigError.EmptyKeys
+        | JwtAuthConfigError.TooManyKeys
+        | JwtAuthConfigError.EmptyKid
+        | JwtAuthConfigError.DuplicateKey
+        | JwtAuthConfigError.EmptyAllowedAlgorithms
+        | JwtAuthConfigError.ZeroMaxRoles
+        | JwtAuthConfigError.ZeroMaxScopes
+        | JwtAuthConfigError.InvalidApiKeyHeader
+        | JwtAuthConfigError.ExcessiveLeeway => false
+    }
+    assert ok
 }
