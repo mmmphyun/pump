@@ -1,0 +1,301 @@
+/// `pump` 의존성 없이 순수 `pkg/http` `http.App`으로 S1-S4를 처리하는 비교군 서버.
+///
+/// 목적: `bench/pump_server`와 동일 엔드포인트·인증·검증을 수행해 `pump` 미들웨어 계층 오버헤드를 분리한다.
+namespace bench_raw
+
+/// `PORT` 환경 변수 미설정·파싱 실패 시 사용하는 기본 포트.
+priv const DEFAULT_PORT: u16 = 18081u16
+
+/// S1-S4 벤치마크 하니스와 공유하는 고정 Bearer 토큰(로컬 측정 전용).
+priv const BENCH_TOKEN: str = "pump-bench-bearer-token-2026"
+
+/// 인메모리 작업 저장소의 최대 보관 건수(ID `1` 고정 + 순환 슬롯 `1023`개).
+priv const MAX_BENCH_TASKS: u64 = 1024u64
+
+/// 단일 Bearer 자격 증명 최대 길이(상수 시간 비교 비용 상한).
+priv const MAX_TOKEN_LEN: u64 = 4096u64
+
+/// 조회·생성 응답으로 직렬화되는 작업 모델.
+@derive(std.Json, Eq, Show)
+pub struct Task {
+    /// 작업 식별자.
+    pub id: u64
+    /// 작업 제목.
+    pub title: str
+    /// 우선순위.
+    pub priority: i64
+}
+
+/// 작업 생성 요청 본문 모델.
+@derive(std.Json)
+pub struct TaskInput {
+    /// 작업 제목.
+    pub title: str
+    /// 우선순위.
+    pub priority: i64
+}
+
+/// 422 응답 확장 멤버의 단일 검증 오류 항목.
+@derive(std.Json)
+priv struct RawIssue {
+    field: str
+    code: str
+    message: str
+}
+
+/// RFC 9457 422 검증 실패 응답 모델.
+@derive(std.Json)
+priv struct RawValidationProblem {
+    @std.Json(flatten: true)
+    details: http.ProblemDetails
+    errors: Vec<RawIssue>
+    truncated: bool = false
+}
+
+/// 상한이 고정된 벤치마크용 인메모리 작업 저장소.
+priv struct TaskStore {
+    tasks: Vec<Task>
+    next_id: u64
+}
+
+/// ID `1` 기본 항목이 적재된 초기 저장소를 생성한다.
+priv fn init_task_store() -> TaskStore {
+    TaskStore {
+        tasks: [Task { id: 1u64, title: "alpha", priority: 2i64 }]
+        next_id: 2u64
+    }
+}
+
+/// `PORT` 환경 변수를 범위 검증(`1..=65535`) 후 파싱하고 실패 시 기본 포트를 반환한다.
+priv fn parse_port() -> u16 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("PORT") else {
+        return DEFAULT_PORT
+    }
+    if raw.is_empty() || raw.len() > 5u64 {
+        return DEFAULT_PORT
+    }
+    let parsed = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } | std.Overflow {} => return DEFAULT_PORT
+    }
+    if parsed == 0u64 || parsed > 65535u64 {
+        DEFAULT_PORT
+    } else {
+        parsed.to_u16()
+    }
+}
+
+/// 경로 파라미터 `id`를 부호 없는 정수로 트랩 없이 파싱한다.
+priv fn parse_task_id(req: http.Request) -> Option<u64> {
+    let raw = req.param(0u64)?
+    try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow {} => .None
+    }
+}
+
+/// `Authorization: Bearer` 토큰을 상수 시간(`std.crypto.ct_eq`)으로 검증한다.
+priv fn is_authorized(req: http.Request) -> bool {
+    match http.bearer_token(req.wire(), req.rx.view_of()) {
+        .Some(tok) => {
+            if tok.len() == 0u64 || tok.len() > MAX_TOKEN_LEN {
+                return false
+            }
+            let cand: [u8] = tok
+            let expected: [u8] = BENCH_TOKEN
+            std.crypto.ct_eq(cand, expected)
+        }
+        .None => false
+    }
+}
+
+/// `401 Unauthorized` RFC 9457 응답을 생성한다.
+priv fn unauthorized_401() -> http.Response {
+    http.Response.status_problem(401u16)
+        .with_header("WWW-Authenticate", "Bearer realm=\"bench\"")
+}
+
+/// `Cache-Control: no-store`가 포함된 헬스·준비 JSON 응답을 생성한다.
+priv fn health_json(move body: str) -> http.Response {
+    http.Response {
+        status: 200u16
+        content_type: "application/json"
+        headers: ""
+        body: http.Body.Text(body)
+    }
+    .with_header("Cache-Control", "no-store")
+}
+
+/// `title`에 유니코드 공백 외 문자가 1개 이상 있는지 확인한다.
+priv fn has_non_blank_char(s: str) -> bool {
+    for cp in s.chars() {
+        let is_ws = match std.text.Char.check(cp) {
+            .Some(ch) => std.text.is_whitespace(ch)
+            .None => false
+        }
+        if !is_ws {
+            return true
+        }
+    }
+    false
+}
+
+/// `title`의 유니코드 스칼라 개수가 `max` 이하인지 확인한다.
+priv fn chars_at_most(s: str, max: u64) -> bool {
+    let count: u64 = 0u64
+    for _ in s.chars() {
+        if count == max {
+            return false
+        }
+        count += 1u64
+    }
+    true
+}
+
+/// `TaskInput`을 인라인 검증해 오류 목록이 있으면 `422` Problem Details 응답을 반환한다.
+priv fn validate_inline(input: TaskInput) -> Option<http.Response> {
+    let issues: Vec<RawIssue> = []
+    if !has_non_blank_char(input.title) {
+        issues.push(RawIssue {
+            field: "title"
+            code: "required"
+            message: "must not be blank"
+        })
+    } else if !chars_at_most(input.title, 120u64) {
+        issues.push(RawIssue {
+            field: "title"
+            code: "max_len"
+            message: "exceeds maximum length"
+        })
+    }
+    if input.priority < 1i64 || input.priority > 5i64 {
+        issues.push(RawIssue {
+            field: "priority"
+            code: "out_of_range"
+            message: "must be within allowed range"
+        })
+    }
+    if issues.is_empty() {
+        return .None
+    }
+    let body = RawValidationProblem {
+        details: http.ProblemDetails {
+            kind: "https://pump.blood/problems/validation-error"
+            title: "Validation Failed"
+            status: .Some(422u16)
+            detail: "request validation failed"
+        }
+        errors: issues
+        truncated: false
+    }
+    .Some(http.Response.problem_json(422u16, body))
+}
+
+/// ID `1`을 보존하면서 최대 `1024`개 순환 슬롯에 작업을 저장한다.
+priv fn save_task_bounded(mut st: TaskStore, payload: TaskInput) -> Task {
+    let id = st.next_id
+    let next = std.u64.wrapping_add(id, 1u64)
+    st.next_id = if next < 2u64 { 2u64 } else { next }
+
+    let offset = if id >= 2u64 { (id - 2u64) % (MAX_BENCH_TASKS - 1u64) } else { 0u64 }
+    let slot_idx = 1u64 + offset
+    let made = Task {
+        id
+        title: payload.title.clone()
+        priority: payload.priority
+    }
+    if slot_idx < st.tasks.len() {
+        let _ = std.mem.replace(mut st.tasks[slot_idx], made.clone())
+    } else if st.tasks.len() < MAX_BENCH_TASKS {
+        st.tasks.push(made.clone())
+    }
+    made
+}
+
+/// 순수 `pkg/http` 최소 `http.App` 구현(`/healthz`, `/readyz`, `/v1/tasks/{id}`, `/v1/tasks`).
+priv layer RawBenchApp: http.App {
+    let store: std.sync.Shared<std.sync.Mutex<TaskStore>> =
+        std.sync.Shared.new_mutex(init_task_store())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/healthz", 1u32, http.RoutePolicy { route_kind: http.RouteKind.Reply })?
+        b.add(http.Method.Get, "/readyz", 2u32, http.RoutePolicy { route_kind: http.RouteKind.Reply })?
+        b.add(http.Method.Get, "/v1/tasks/{id}", 3u32)?
+        b.add(http.Method.Post, "/v1/tasks", 4u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status == 200u16 {
+            if req.route_id == 1u32 {
+                return health_json("{\"status\":\"ok\"}")
+            }
+            if req.route_id == 2u32 {
+                return health_json("{\"status\":\"ready\"}")
+            }
+        }
+        // 미인증 요청이 라우트 존재 여부(404/405)를 탐색하지 못하도록 먼저 차단한다.
+        if !is_authorized(req) {
+            return unauthorized_401()
+        }
+        if req.match_status != 200u16 {
+            return http.Response.status_problem(req.match_status)
+        }
+        if req.route_id == 3u32 {
+            let .Some(id) = parse_task_id(req) else {
+                return http.Response.status_problem(400u16)
+            }
+            let found: Option<Task> = std.sync.Shared.with_mutex(store) { st =>
+                for i in 0u64..st.tasks.len() {
+                    if st.tasks[i].id == id {
+                        return .Some(st.tasks[i].clone())
+                    }
+                }
+                .None
+            }
+            return match found {
+                .Some(item) => http.Response.json(200u16, item)
+                .None => http.Response.status_problem(404u16)
+            }
+        }
+        if req.route_id == 4u32 {
+            let raw_text: str = try {
+                std.text.from_utf8_slice(req.body_bytes())?
+            } catch {
+                std.Malformed { .. } => return http.Response.status_problem(400u16)
+            }
+            let payload: TaskInput = try {
+                std.json.decode<TaskInput>(raw_text)?
+            } catch {
+                std.json.Bad { .. } => return http.Response.status_problem(400u16)
+            }
+            if validate_inline(payload) is .Some(err_res) {
+                return err_res
+            }
+            let created = std.sync.Shared.with_mutex(store) { mut st =>
+                save_task_bounded(mut st, payload)
+            }
+            return http.Response.json(201u16, created)
+        }
+        http.Response.status_problem(404u16)
+    }
+}
+
+/// 순수 `pkg/http` 서버를 `127.0.0.1:$PORT`(기본 `18081`)에서 단일 워커로 실행한다.
+pub fn main() needs {
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} fails {
+    std.sys.IoError,
+    http.RouteConflict,
+} {
+    let port = parse_port()
+    provide {
+        RawBenchApp,
+    } {
+        http.serve_with(port, http.ServeOptions {}, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+    }
+}

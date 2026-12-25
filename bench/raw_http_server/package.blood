@@ -1,0 +1,12 @@
+/// `pump` 미들웨어 계층 오버헤드 분리용 순수 `pkg/http` 벤치마크 서버 패키지.
+Package {
+    name: "bench.raw"
+    src: "src"
+    version: "0.1.0"
+    entry: "bench_raw.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

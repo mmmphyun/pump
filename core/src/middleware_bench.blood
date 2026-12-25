@@ -1,0 +1,187 @@
+/// 인메모리 `http.dispatch` 기준 순수 `http.App`과 전체 `pump` 미들웨어 스택 비교 마이크로 벤치마크.
+///
+/// 비교 범위:
+/// `RequestId` + `SecurityHeaders` + `Cors` + `ProblemErrors` + `BodyLimit` + `AuthGuard`
+/// (`RateLimit`은 `std.sys.Clock` 의존성이 있어 `needs` 없는 `blood bench` 규약에서 제외).
+namespace pump
+
+/// 벤치마크에서 사용하는 고정 Bearer 토큰.
+priv const BENCH_MW_TOKEN: str = "pump-bench-bearer-token-2026"
+
+/// 벤치마크 대상 단일 라우트를 처리하는 최소 `http.App` 레이어.
+priv layer BenchEchoApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/v1/tasks/{id}", 1u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status != 200u16 {
+            return http.Response.status_problem(req.match_status)
+        }
+        http.Response {
+            status: 200u16
+            content_type: "application/json"
+            headers: ""
+            body: http.Body.Text("{\"id\":1,\"title\":\"alpha\",\"priority\":2}")
+        }
+    }
+}
+
+/// 원시 HTTP/1.1 바이트로부터 `http.dispatch`용 `http.Request`를 1회 구성한다.
+priv fn bench_build_request(with_auth: bool) -> Option<http.Request> {
+    let base = http.TestReq.get("/v1/tasks/1").host("127.0.0.1")
+    let built = if with_auth {
+        base.bearer(BENCH_MW_TOKEN)
+    } else {
+        base
+    }
+    let wire: Vec<u8> = try {
+        built.to_http1_bytes()?
+    } catch {
+        http.TestReqError.EmptyTarget
+        | http.TestReqError.BadTargetByte { .. }
+        | http.TestReqError.BadHeader(_)
+        | http.TestReqError.EmptyHost
+        | http.TestReqError.BadHost
+        | http.TestReqError.EmptySni
+        | http.TestReqError.BadSni => return .None
+    }
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(wire.view_of())
+    let scan: u64 = 0u64
+    match http.next_request(rx.view_of(), mut scan, 65536u64) {
+        .Whole { req: wire_req } => .Some(http.Request.from_wire(wire_req, move rx))
+        .Refused { .. } | .More => .None
+    }
+}
+
+/// `Authenticator.StaticTokens`용 벤치마크 토큰 목록을 생성한다.
+priv fn bench_mw_tokens() -> Vec<StaticTokenEntry> {
+    [
+        StaticTokenEntry {
+            token: BENCH_MW_TOKEN
+            principal: Principal {
+                subject: "bench-user"
+                tenant_id: .Some("bench")
+                roles: ["user"]
+                scopes: ["tasks:read", "tasks:write"]
+            }
+        }
+    ]
+}
+
+/// 미들웨어 없는 순수 `http.App`의 인메모리 `http.dispatch` 비용을 측정한다.
+pub fn bench_dispatch_bare_app(mut b: std.perf.Bencher) -> u64 {
+    let .Some(req) = bench_build_request(true) else {
+        return 0u64
+    }
+    let acc: u64 = 0u64
+    provide {
+        BenchEchoApp,
+    } {
+        let router_opt: Option<http.Router> = try {
+            .Some(http.compile_app()?)
+        } catch {
+            http.RouteConflict.Duplicate { .. }
+            | http.RouteConflict.AmbiguousParam { .. }
+            | http.RouteConflict.AmbiguousAffix { .. }
+            | http.RouteConflict.DuplicateRouteId { .. }
+            | http.RouteConflict.InvalidPattern { .. }
+            | http.RouteConflict.BacktrackLimitExceeded { .. } => .None
+        }
+        let .Some(router) = router_opt else {
+            return 0u64
+        }
+        while b.step() {
+            let res = http.dispatch(router, mut req)
+            acc = acc.wrapping_add(res.status.to_u64())
+        }
+    }
+    acc
+}
+
+/// 전체 `pump` 6계층 미들웨어 스택(인증 성공 `200`)의 인메모리 `http.dispatch` 비용을 측정한다.
+pub fn bench_dispatch_pump_stack_authed(mut b: std.perf.Bencher) -> u64 {
+    let .Some(req) = bench_build_request(true) else {
+        return 0u64
+    }
+    let tokens = bench_mw_tokens()
+    let cors_cfg = http.CorsConfig { allow_origins: ["https://app.example"] }
+    let auth_policy = AuthPolicy { realm: "bench" }
+    let acc: u64 = 0u64
+    let ok = try {
+        provide {
+            RequestCtx.Slot,
+            Authenticator.StaticTokens(move tokens),
+            BenchEchoApp,
+            AuthGuard(auth_policy),
+            BodyLimit(BodyLimitConfig {}),
+            ProblemErrors,
+            Cors(cors_cfg),
+            SecurityHeaders(SecurityHeadersConfig {}),
+            RequestId(RequestIdConfig {}),
+        } {
+            let router = http.compile_app()?
+            while b.step() {
+                let res = http.dispatch(router, mut req)
+                acc = acc.wrapping_add(res.status.to_u64())
+            }
+        }
+        true
+    } catch {
+        AuthConfigError.TooManyTokens { .. }
+        | AuthConfigError.EmptyToken { .. }
+        | AuthConfigError.TokenTooLong { .. }
+        | http.RouteConflict.Duplicate { .. }
+        | http.RouteConflict.AmbiguousParam { .. }
+        | http.RouteConflict.AmbiguousAffix { .. }
+        | http.RouteConflict.DuplicateRouteId { .. }
+        | http.RouteConflict.InvalidPattern { .. }
+        | http.RouteConflict.BacktrackLimitExceeded { .. } => false
+    }
+    let _ = ok
+    acc
+}
+
+/// 전체 `pump` 6계층 미들웨어 스택(미인증 거부 `401`)의 인메모리 `http.dispatch` 비용을 측정한다.
+pub fn bench_dispatch_pump_stack_401(mut b: std.perf.Bencher) -> u64 {
+    let .Some(req) = bench_build_request(false) else {
+        return 0u64
+    }
+    let tokens = bench_mw_tokens()
+    let cors_cfg = http.CorsConfig { allow_origins: ["https://app.example"] }
+    let auth_policy = AuthPolicy { realm: "bench" }
+    let acc: u64 = 0u64
+    let ok = try {
+        provide {
+            RequestCtx.Slot,
+            Authenticator.StaticTokens(move tokens),
+            BenchEchoApp,
+            AuthGuard(auth_policy),
+            BodyLimit(BodyLimitConfig {}),
+            ProblemErrors,
+            Cors(cors_cfg),
+            SecurityHeaders(SecurityHeadersConfig {}),
+            RequestId(RequestIdConfig {}),
+        } {
+            let router = http.compile_app()?
+            while b.step() {
+                let res = http.dispatch(router, mut req)
+                acc = acc.wrapping_add(res.status.to_u64())
+            }
+        }
+        true
+    } catch {
+        AuthConfigError.TooManyTokens { .. }
+        | AuthConfigError.EmptyToken { .. }
+        | AuthConfigError.TokenTooLong { .. }
+        | http.RouteConflict.Duplicate { .. }
+        | http.RouteConflict.AmbiguousParam { .. }
+        | http.RouteConflict.AmbiguousAffix { .. }
+        | http.RouteConflict.DuplicateRouteId { .. }
+        | http.RouteConflict.InvalidPattern { .. }
+        | http.RouteConflict.BacktrackLimitExceeded { .. } => false
+    }
+    let _ = ok
+    acc
+}
