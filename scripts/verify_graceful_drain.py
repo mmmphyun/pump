@@ -290,7 +290,11 @@ def verify_inflight_sigterm_drain(port: int, proc: subprocess.Popen[bytes], err_
         assert headers_b.get("connection", "").lower() == "close", (
             f"draining /readyz Connection={headers_b.get('connection')!r}"
         )
-        assert json.loads(body_b.decode("utf-8")) == {"status": "not_ready"}, (
+        ctype_b = headers_b.get("content-type", "").split(";", 1)[0].strip().lower()
+        assert ctype_b == "application/problem+json", (
+            f"draining /readyz Content-Type={headers_b.get('content-type')!r}"
+        )
+        assert json.loads(body_b.decode("utf-8"))["status"] == 503, (
             f"unexpected draining /readyz body: {body_b!r}"
         )
 
