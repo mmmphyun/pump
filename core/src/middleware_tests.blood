@@ -1174,6 +1174,7 @@ test "Single-pass check_body_limit accepts OWS Content-Length and rejects bad/ov
         }
         let bad_res = http.App.handle(mut bad_cl)
         assert bad_res.status == 400u16
+        assert bad_res.content_type == http.PROBLEM_MEDIA_TYPE
 
         let over_u64 = build_raw_request(
             http.Method.Post,
@@ -1189,6 +1190,7 @@ test "Single-pass check_body_limit accepts OWS Content-Length and rejects bad/ov
         }
         let over_u64_res = http.App.handle(mut over_u64)
         assert over_u64_res.status == 413u16
+        assert over_u64_res.content_type == http.PROBLEM_MEDIA_TYPE
 
         let over_cap = build_raw_request(
             http.Method.Post,
@@ -1204,6 +1206,7 @@ test "Single-pass check_body_limit accepts OWS Content-Length and rejects bad/ov
         }
         let over_cap_res = http.App.handle(mut over_cap)
         assert over_cap_res.status == 413u16
+        assert over_cap_res.content_type == http.PROBLEM_MEDIA_TYPE
 
         let bad_cases = [
             "Content-Length: \r\n",
@@ -1212,6 +1215,7 @@ test "Single-pass check_body_limit accepts OWS Content-Length and rejects bad/ov
             "Content-Length: -5\r\n",
             "Content-Length: 5, 5\r\n",
             "Content-Length: 5",
+            "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n",
         ]
         for raw_hdr in bad_cases {
             let bad_req = build_raw_request(http.Method.Post, "/echo", raw_hdr, "", 0u64, false)
@@ -1221,15 +1225,16 @@ test "Single-pass check_body_limit accepts OWS Content-Length and rejects bad/ov
             }
             let r = http.App.handle(mut bad_req)
             assert r.status == 400u16
+            assert r.content_type == http.PROBLEM_MEDIA_TYPE
         }
 
-        // 헤더 파싱값(5)과 req.head.content_length(3) 불일치 시 프레이밍 위변조로 400 거부
+        // 헤더 파싱값(100 > max_bytes)과 req.head.content_length(0) 불일치는 413이 아니라 400으로 거부
         let mismatch = build_raw_request(
             http.Method.Post,
             "/echo",
-            "Content-Length: 5\r\n",
-            "12345",
-            3u64,
+            "Content-Length: 100\r\n",
+            "",
+            0u64,
             false
         )
         assert match move http.HeadGate.check_head(mismatch) {
@@ -1238,5 +1243,39 @@ test "Single-pass check_body_limit accepts OWS Content-Length and rejects bad/ov
         }
         let mismatch_res = http.App.handle(mut mismatch)
         assert mismatch_res.status == 400u16
+        assert mismatch_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        // CL 없는 Transfer-Encoding인데 chunked 플래그가 false인 불일치도 400으로 거부
+        let te_mismatch = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "Transfer-Encoding: chunked\r\n",
+            "",
+            0u64,
+            false
+        )
+        assert match move http.HeadGate.check_head(te_mismatch) {
+            http.HeadVerdict.Reply(res) => res.status == 400u16 && res.content_type == http.PROBLEM_MEDIA_TYPE
+            _ => false
+        }
+        let te_mismatch_res = http.App.handle(mut te_mismatch)
+        assert te_mismatch_res.status == 400u16
+        assert te_mismatch_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        assert HitCounter.count() == 1
+    }
+}
+
+test "SecurityHeaders fast path preserves existing unrelated headers without duplicating defaults" {
+    provide { RequestCtx.Slot, HitCounter.Slot, EchoReqIdApp, SecurityHeaders(SecurityHeadersConfig.production()) } {
+        let req = build_raw_request(http.Method.Get, "/spoof-id", "", "", 0u64, false)
+        let res = http.App.handle(mut req)
+        assert res.status == 200u16
+        assert res.header("X-Request-Id") == .Some("spoofed-by-handler")
+        assert res.header("X-Content-Type-Options") == .Some("nosniff")
+        assert res.header("X-Frame-Options") == .Some("DENY")
+        assert res.header("Referrer-Policy") == .Some("no-referrer")
+        assert res.header("Cross-Origin-Opener-Policy") == .Some("same-origin")
+        assert res.header("Strict-Transport-Security") == .Some("max-age=31536000; includeSubDomains")
     }
 }

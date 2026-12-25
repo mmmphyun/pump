@@ -154,16 +154,94 @@ priv fn set_header_if_absent(move res: http.Response, name: str, value: Option<s
     }
 }
 
+/// 설정된 보안 헤더 기본값들을 `pkg/http` 검증을 통과한 단일 헤더 블록 문자열로 사전 생성한다.
+///
+/// `Response.with_header`는 매 호출마다 `strip_header_lines`로 전체 `res.headers`를 재할당하므로,
+/// 충돌이 없는 일반 응답에서는 사전 생성된 블록을 한 번에 복사·병합해 재할당을 제거한다.
+priv fn build_default_security_headers(config: SecurityHeadersConfig) -> str {
+    let dummy = http.Response {
+        status: 200u16
+        content_type: ""
+        headers: ""
+        body: http.Body.Empty
+    }
+    let out = set_header_if_absent(move dummy, "X-Content-Type-Options", config.content_type_options)
+    let out = set_header_if_absent(move out, "X-Frame-Options", config.frame_options)
+    let out = set_header_if_absent(move out, "Referrer-Policy", config.referrer_policy)
+    let out = set_header_if_absent(move out, "Cross-Origin-Opener-Policy", config.coop)
+    let out = set_header_if_absent(move out, "Strict-Transport-Security", config.hsts)
+    let out = set_header_if_absent(move out, "Content-Security-Policy", config.csp)
+    out.headers
+}
+
+/// `raw[name_start..name_end]`가 `config`에서 활성화된 보안 헤더 이름 중 하나와 일치하는지 검사한다.
+priv fn is_configured_security_header(
+    raw: [u8],
+    name_start: u64,
+    name_end: u64,
+    config: SecurityHeadersConfig
+) -> bool {
+    (config.content_type_options is .Some(_) && std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "x-content-type-options"))
+        || (config.frame_options is .Some(_) && std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "x-frame-options"))
+        || (config.referrer_policy is .Some(_) && std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "referrer-policy"))
+        || (config.coop is .Some(_) && std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "cross-origin-opener-policy"))
+        || (config.hsts is .Some(_) && std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "strict-transport-security"))
+        || (config.csp is .Some(_) && std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-security-policy"))
+}
+
+/// 응답 헤더 문자열에 설정된 보안 헤더가 하나라도 포함되어 있는지 힙 할당 없이 스캔한다.
+///
+/// 비정상 줄(콜론 누락·빈 줄)이 보이면 안전하게 `true`를 반환해 `set_header_if_absent` 폴백을 태운다.
+priv fn has_any_security_header(headers: str, config: SecurityHeadersConfig) -> bool {
+    let raw: [u8] = headers
+    let end: u64 = raw.len()
+    loop (at: u64 = 0u64) {
+        if at >= end {
+            return false
+        }
+        let lf: u64 = std.bytes.find_byte(raw, at, end, 10u8)
+        let line_end: u64 = if lf < end && lf > at && raw[lf - 1u64] == 13u8 {
+            lf - 1u64
+        } else {
+            lf
+        }
+        let next_at: u64 = if lf < end { lf + 1u64 } else { end }
+        let colon: u64 = std.bytes.find_byte(raw, at, line_end, 58u8)
+        if colon == at || colon >= line_end {
+            return true
+        }
+        if is_configured_security_header(raw, at, colon, config) {
+            return true
+        }
+        continue(next_at)
+    }
+}
+
 /// 모든 응답(2xx, 4xx, 5xx)에 누락된 보안 헤더 기본값을 부여하는 `http.App` 미들웨어 레이어.
 ///
-/// 제약: 하위 핸들러가 이미 설정한 동일 헤더(ASCII 대소문자 무시)는 유지하고 덮어쓰지 않는다.
+/// 제약:
+/// - 하위 핸들러가 이미 설정한 동일 헤더(ASCII 대소문자 무시)는 유지하고 덮어쓰지 않는다.
+/// - 비충돌 응답은 초기화 시점에 사전 생성한 단일 블록을 복사·추가해 `strip_header_lines` 재할당을 피한다.
 pub layer SecurityHeaders(config: SecurityHeadersConfig): http.App needs { http.App } {
+    let default_block: str = build_default_security_headers(config)
+
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         http.App.routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
         let res = http.App.handle(mut req)
+        if default_block.is_empty() {
+            return res
+        }
+        if res.headers.is_empty() {
+            res.headers = default_block.clone()
+            return res
+        }
+        if !has_any_security_header(res.headers, config) {
+            res.headers.push(default_block)
+            return res
+        }
         let out = set_header_if_absent(move res, "X-Content-Type-Options", config.content_type_options)
         let out = set_header_if_absent(move out, "X-Frame-Options", config.frame_options)
         let out = set_header_if_absent(move out, "Referrer-Policy", config.referrer_policy)
@@ -322,6 +400,9 @@ priv fn check_body_limit(req: http.Request, max_bytes: u64) -> Option<http.Respo
             }
         }
     }
+    if cl_count == 0u64 && ((has_te && !req.head.chunked) || ((has_te || req.head.chunked) && req.head.content_length > 0u64)) {
+        return .Some(http.Response.status_problem(400u16))
+    }
     if cl_count == 1u64 {
         let vs: u64 = cl_val_start
         while vs < cl_val_end && (raw[vs] == ' ' || raw[vs] == '\t') {
@@ -340,11 +421,11 @@ priv fn check_body_limit(req: http.Request, max_bytes: u64) -> Option<http.Respo
             std.Malformed { .. } => return .Some(http.Response.status_problem(400u16))
             std.Overflow {} => return .Some(http.Response.status_problem(413u16))
         }
-        if parsed > max_bytes {
-            return .Some(http.Response.status_problem(413u16))
-        }
         if parsed != req.head.content_length {
             return .Some(http.Response.status_problem(400u16))
+        }
+        if parsed > max_bytes {
+            return .Some(http.Response.status_problem(413u16))
         }
     }
     if req.head.content_length > max_bytes {
