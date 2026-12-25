@@ -1,0 +1,652 @@
+/// `auth.blood`의 `decide_auth_outcome` 형식 검증(`pkg/verify`), `Authenticator.StaticTokens` 검증,
+/// `AuthGuard` 신뢰 경계 통합 테스트.
+namespace pump
+
+/// `decide_auth_outcome` 전수 검증 모델의 상태: 2 * 3 * 3 = 18 조합.
+@derive(Copy, Eq, Hash, Show)
+priv struct AuthDecisionState {
+    initialized: bool
+    is_public: bool
+    match_idx: u8
+    auth_idx: u8
+}
+
+/// 18개 조합 중 하나를 선택하는 모델 전이 액션.
+@derive(Copy, Eq, Show)
+priv struct AuthDecisionAction {
+    index: u8
+}
+
+/// `decide_auth_outcome`의 `401 -> 404/405 -> 403` 불변식을 전수 탐색하는 모델.
+@derive(Copy)
+priv struct AuthDecisionModel {}
+
+/// `0..3` 인덱스를 `RouteMatchKind`로 매핑한다.
+priv fn idx_to_match_kind(idx: u8) -> RouteMatchKind {
+    match idx {
+        0u8 => RouteMatchKind.Matched
+        1u8 => RouteMatchKind.NotFound
+        _ => RouteMatchKind.WrongMethod
+    }
+}
+
+/// `0..3` 인덱스를 `AuthCheckState`로 매핑한다.
+priv fn idx_to_auth_state(idx: u8) -> AuthCheckState {
+    match idx {
+        0u8 => AuthCheckState.Unauthenticated
+        1u8 => AuthCheckState.Authenticated { role_ok: true, scope_ok: true }
+        _ => AuthCheckState.Authenticated { role_ok: false, scope_ok: true }
+    }
+}
+
+/// `0..18` 인덱스를 `(is_public, match_kind, auth_state)` 상태로 디코딩한다.
+priv fn decode_auth_state(index: u8) -> AuthDecisionState {
+    let is_public = index >= 9u8
+    let rem = if is_public { index - 9u8 } else { index }
+    let match_idx = rem / 3u8
+    let auth_idx = rem % 3u8
+    AuthDecisionState {
+        initialized: true
+        is_public
+        match_idx
+        auth_idx
+    }
+}
+
+impl verify.Model<AuthDecisionState, AuthDecisionAction> for AuthDecisionModel {
+    fn init(_m: Self, mut out: Vec<AuthDecisionState>) {
+        out.push(AuthDecisionState {
+            initialized: false
+            is_public: false
+            match_idx: 0u8
+            auth_idx: 0u8
+        })
+    }
+
+    fn actions(_m: Self, _s: AuthDecisionState, mut out: Vec<AuthDecisionAction>) {
+        for i in 0u8..18u8 {
+            out.push(AuthDecisionAction { index: i })
+        }
+    }
+
+    fn step(_m: Self, _s: AuthDecisionState, a: AuthDecisionAction) -> Option<AuthDecisionState> {
+        if a.index < 18u8 {
+            .Some(decode_auth_state(a.index))
+        } else {
+            .None
+        }
+    }
+
+    fn check(_m: Self, s: AuthDecisionState, mut broken: Vec<verify.FailureId>) {
+        if !s.initialized {
+            return
+        }
+        let match_kind = idx_to_match_kind(s.match_idx)
+        let auth_state = idx_to_auth_state(s.auth_idx)
+        let outcome = decide_auth_outcome(s.is_public, match_kind, auth_state)
+        // 불변식 1: 비공개 + 미인증 요청은 항상 401이어야 함
+        if !s.is_public && auth_state is .Unauthenticated && !(outcome is .Challenge401) {
+            broken.push(verify.FailureId.invariant("unauth_non_public", verify.FailureKind.Custom("expected_401")))
+        }
+        // 불변식 2: 공개 라우트라도 매칭 실패(404/405) 상태에서 미인증이면 401이어야 함
+        if s.is_public && !(match_kind is .Matched) && auth_state is .Unauthenticated && !(outcome is .Challenge401) {
+            broken.push(verify.FailureId.invariant("unauth_public_unmatched", verify.FailureKind.Custom("expected_401")))
+        }
+        // 불변식 3: 403은 비공개 + Matched + 인증됨 + 역할/스코프 실패일 때만 허용됨
+        if outcome is .Forbidden403 {
+            let valid_403 = match auth_state {
+                .Authenticated { role_ok, scope_ok } => !s.is_public && match_kind is .Matched && !(role_ok && scope_ok)
+                .Unauthenticated => false
+            }
+            if !valid_403 {
+                broken.push(verify.FailureId.invariant("unexpected_403", verify.FailureKind.Custom("invalid_403")))
+            }
+        }
+        // 불변식 4: NotFound/WrongMethod는 절대로 403을 반환하면 안 됨
+        if !(match_kind is .Matched) && outcome is .Forbidden403 {
+            broken.push(verify.FailureId.invariant("unmatched_403", verify.FailureKind.Custom("leaked_403")))
+        }
+        // 불변식 5: 인증된 NotFound/WrongMethod는 정확히 404/405를 반환해야 함
+        if auth_state is .Authenticated { .. } {
+            if match_kind is .NotFound && !(outcome is .NotFound404) {
+                broken.push(verify.FailureId.invariant("auth_not_found", verify.FailureKind.Custom("expected_404")))
+            }
+            if match_kind is .WrongMethod && !(outcome is .MethodNotAllowed405) {
+                broken.push(verify.FailureId.invariant("auth_wrong_method", verify.FailureKind.Custom("expected_405")))
+            }
+        }
+    }
+}
+
+/// `AuthGuard` 호출 시 `Authenticator.authenticate`가 실제로 몇 번 호출되었는지 세는 스파이 서비스.
+priv shareable service AuthSpy {
+    fn bump()
+    fn count() -> u64
+}
+
+/// `Shared<Mutex<u64>>` 기반의 테스트 전용 `AuthSpy` 구현.
+priv layer AuthSpy.Slot: AuthSpy {
+    let calls: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+
+    fn bump() {
+        std.sync.Shared.with_mutex(calls) { mut n =>
+            n += 1
+        }
+    }
+
+    fn count() -> u64 {
+        std.sync.Shared.with_mutex(calls) { mut n =>
+            n
+        }
+    }
+}
+
+/// 내부 `Authenticator`를 감싸 호출 횟수를 기록하는 테스트 래퍼 레이어.
+priv layer Authenticator.Spied: Authenticator needs { Authenticator, AuthSpy } {
+    fn authenticate(creds: Credentials) -> Result<Principal, AuthFailure> {
+        AuthSpy.bump()
+        Authenticator.authenticate(creds)
+    }
+}
+
+/// 응답 본문 문자열 추출 헬퍼.
+priv fn auth_body_text(body: http.Body) -> str {
+    match body {
+        .Text(s) => s.clone()
+        .Empty | .SizedEmpty(_) | .Bytes(_) => ""
+    }
+}
+
+/// 현재 `RequestCtx`의 `request_id`, `route_pattern`, `principal`을 본문으로 돌려주는 테스트 앱.
+priv layer AuthEchoApp: http.App needs { RequestCtx } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/healthz", 1u32)?
+        b.add(http.Method.Get, "/secret", 2u32)?
+        b.add(http.Method.Post, "/admin", 3u32)?
+        b.add(http.Method.Get, "/items/{id}", 4u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rid = RequestCtx.request_id()
+        let pat = RequestCtx.route_pattern()
+        let who = match RequestCtx.principal() {
+            .None => "anon"
+            .Some(p) => {
+                let tenant = p.tenant_id ?? "none"
+                let roles = std.text.join(p.roles, ",")
+                let scopes = std.text.join(p.scopes, ",")
+                "sub=${p.subject};tenant=${tenant};roles=${roles};scopes=${scopes}"
+            }
+        }
+        http.Response.ok("rid=${rid};pat=${pat};${who}")
+    }
+}
+
+/// 테스트에서 공통으로 사용하는 정적 토큰 목록을 생성한다.
+priv fn test_token_entries() -> Vec<StaticTokenEntry> {
+    [
+        StaticTokenEntry {
+            token: "tok-user-1"
+            principal: Principal {
+                subject: "alice"
+                tenant_id: .Some("tenant-1")
+                roles: ["user"]
+                scopes: ["items:read"]
+            }
+        }
+        StaticTokenEntry {
+            token: "tok-admin-1"
+            principal: Principal {
+                subject: "root-admin"
+                tenant_id: .Some("tenant-ops")
+                roles: ["admin"]
+                scopes: ["items:read", "admin:write"]
+            }
+        }
+        StaticTokenEntry {
+            token: "key-svc-1"
+            principal: Principal {
+                subject: "svc-billing"
+                tenant_id: .Some("tenant-svc")
+                roles: ["service"]
+                scopes: ["billing:read"]
+            }
+            api_key_header: .Some("X-API-Key")
+        }
+    ]
+}
+
+test "decide_auth_outcome satisfies all precedence invariants exhaustively via pkg/verify" {
+    let sp = verify.spec<AuthDecisionModel, AuthDecisionState, AuthDecisionAction>(AuthDecisionModel {})
+    let space = sp.explore(verify.ExploreOptions {
+        name: "auth_outcome_precedence"
+        deadlock: false
+    })
+    // 초기 상태 1개 + (2 * 3 * 3) = 19개 고유 상태가 전수 탐색되었는지 확인
+    assert space.is_exhausted()
+    assert space.states_len() == 19u64
+
+    // role_ok/scope_ok 전체 4개 조합까지 직접 확인
+    assert decide_auth_outcome(false, RouteMatchKind.Matched, AuthCheckState.Authenticated { role_ok: true, scope_ok: true }) is .Allow
+    assert decide_auth_outcome(false, RouteMatchKind.Matched, AuthCheckState.Authenticated { role_ok: false, scope_ok: true }) is .Forbidden403
+    assert decide_auth_outcome(false, RouteMatchKind.Matched, AuthCheckState.Authenticated { role_ok: true, scope_ok: false }) is .Forbidden403
+    assert decide_auth_outcome(false, RouteMatchKind.Matched, AuthCheckState.Authenticated { role_ok: false, scope_ok: false }) is .Forbidden403
+    assert decide_auth_outcome(true, RouteMatchKind.Matched, AuthCheckState.Unauthenticated) is .Allow
+    assert decide_auth_outcome(true, RouteMatchKind.NotFound, AuthCheckState.Unauthenticated) is .Challenge401
+    assert decide_auth_outcome(true, RouteMatchKind.WrongMethod, AuthCheckState.Unauthenticated) is .Challenge401
+}
+
+test "Authenticator DenyAll rejects missing and supplied credentials" {
+    provide { Authenticator.DenyAll } {
+        assert Authenticator.authenticate(Credentials.None) is .Err(AuthFailure.MissingCredentials)
+        assert Authenticator.authenticate(Credentials.Bearer("anything")) is .Err(AuthFailure.InvalidCredentials)
+        assert Authenticator.authenticate(Credentials.ApiKey { header: "X-API-Key", value: "secret" }) is .Err(AuthFailure.InvalidCredentials)
+    }
+}
+
+test "Authenticator StaticTokens rejects count overflow, empty token, and oversized token" {
+    let too_many: Vec<StaticTokenEntry> = []
+    for i in 0..(MAX_STATIC_TOKENS + 1) {
+        too_many.push(StaticTokenEntry {
+            token: "t-$i"
+            principal: Principal { subject: "u-$i" }
+        })
+    }
+    let err_count: Option<AuthConfigError> = try {
+        provide { Authenticator.StaticTokens(move too_many) } {
+            .None
+        }
+    } catch {
+        e => .Some(e)
+    }
+    assert err_count == .Some(AuthConfigError.TooManyTokens { count: MAX_STATIC_TOKENS + 1, max: MAX_STATIC_TOKENS })
+
+    let empty_entries: Vec<StaticTokenEntry> = [
+        StaticTokenEntry { token: "ok-tok", principal: Principal { subject: "ok" } }
+        StaticTokenEntry { token: "", principal: Principal { subject: "bad" } }
+    ]
+    let err_empty: Option<AuthConfigError> = try {
+        provide { Authenticator.StaticTokens(move empty_entries) } {
+            .None
+        }
+    } catch {
+        e => .Some(e)
+    }
+    assert err_empty == .Some(AuthConfigError.EmptyToken { index: 1u64 })
+
+    let big_tok: str = ""
+    for _ in 0..(MAX_CREDENTIAL_LEN + 1) {
+        big_tok.push("x")
+    }
+    let big_len = big_tok.len()
+    let big_entries: Vec<StaticTokenEntry> = [
+        StaticTokenEntry { token: move big_tok, principal: Principal { subject: "big" } }
+    ]
+    let err_big: Option<AuthConfigError> = try {
+        provide { Authenticator.StaticTokens(move big_entries) } {
+            .None
+        }
+    } catch {
+        e => .Some(e)
+    }
+    assert err_big == .Some(AuthConfigError.TokenTooLong { index: 0u64, len: big_len, max: MAX_CREDENTIAL_LEN })
+}
+
+test "Authenticator StaticTokens matches exact Bearer/ApiKey and rejects scheme mismatches" {
+    let entries = test_token_entries()
+    let cfg_err: Option<AuthConfigError> = try {
+        provide { Authenticator.StaticTokens(move entries) } {
+            let b_ok = Authenticator.authenticate(Credentials.Bearer("tok-user-1"))
+            assert b_ok is .Ok(p) && p.subject == "alice"
+
+            let k_ok = Authenticator.authenticate(Credentials.ApiKey { header: "x-api-key", value: "key-svc-1" })
+            assert k_ok is .Ok(p) && p.subject == "svc-billing"
+
+            // 스킴/헤더 교차 사용은 거부되어야 함
+            assert Authenticator.authenticate(Credentials.ApiKey { header: "X-API-Key", value: "tok-user-1" }) is .Err(AuthFailure.InvalidCredentials)
+            assert Authenticator.authenticate(Credentials.Bearer("key-svc-1")) is .Err(AuthFailure.InvalidCredentials)
+            assert Authenticator.authenticate(Credentials.ApiKey { header: "X-Other-Key", value: "key-svc-1" }) is .Err(AuthFailure.InvalidCredentials)
+
+            // 미등록 토큰 및 빈/초과 입력
+            assert Authenticator.authenticate(Credentials.Bearer("tok-user-2")) is .Err(AuthFailure.InvalidCredentials)
+            assert Authenticator.authenticate(Credentials.None) is .Err(AuthFailure.MissingCredentials)
+            assert Authenticator.authenticate(Credentials.Bearer("")) is .Err(AuthFailure.MalformedCredentials)
+            assert Authenticator.authenticate(Credentials.ApiKey { header: "", value: "key-svc-1" }) is .Err(AuthFailure.MalformedCredentials)
+            .None
+        }
+    } catch {
+        e => .Some(e)
+    }
+    assert cfg_err.is_none()
+}
+
+test "AuthGuard returns 401 before 404/405 and leaves RequestCtx principal empty" {
+    let entries = test_token_entries()
+    let policy = AuthPolicy {
+        public_routes: [RouteKey { method: http.Method.Get, pattern: "/healthz" }]
+        api_key_header: .Some("X-API-Key")
+        realm: "pump-api"
+    }
+    let cfg_err: Option<AuthConfigError> = try {
+        provide {
+            RequestCtx.Slot
+            AuthSpy.Slot
+            Authenticator.StaticTokens(move entries)
+            AuthEchoApp
+            AuthGuard(policy)
+        } {
+            let r1 = http.call(http.Method.Get, "/secret")
+            assert r1.status == 401u16
+            assert r1.content_type == http.PROBLEM_MEDIA_TYPE
+            assert r1.header("WWW-Authenticate") == .Some("Bearer realm=\"pump-api\"")
+            assert RequestCtx.principal().is_none()
+
+            // 미인증 상태의 존재하지 않는 경로도 404가 아닌 401이어야 함
+            let r2 = http.call(http.Method.Get, "/does-not-exist")
+            assert r2.status == 401u16
+            assert r2.header("WWW-Authenticate") == .Some("Bearer realm=\"pump-api\"")
+            assert RequestCtx.principal().is_none()
+
+            // 미인증 상태의 잘못된 메서드도 405가 아닌 401이어야 함
+            let r3 = http.call(http.Method.Post, "/secret")
+            assert r3.status == 401u16
+            assert RequestCtx.principal().is_none()
+            .None
+        }
+    } catch {
+        e => .Some(e)
+    }
+    assert cfg_err.is_none()
+}
+
+test "AuthGuard ignores spoofed identity headers with or without valid token" {
+    let entries = test_token_entries()
+    let policy = AuthPolicy {
+        api_key_header: .Some("X-API-Key")
+    }
+    let spoof_hdrs = "X-User-Id: admin\r\nX-Tenant-Id: root\r\nX-Roles: admin\r\nX-Scopes: admin:write\r\n"
+    let cfg_err: Option<AuthConfigError> = try {
+        provide {
+            RequestCtx.Slot
+            Authenticator.StaticTokens(move entries)
+            AuthEchoApp
+            AuthGuard(policy)
+        } {
+            // 토큰 없는 스푸핑 헤더는 무조건 401
+            let no_tok = http.call(http.Method.Get, "/secret", spoof_hdrs)
+            assert no_tok.status == 401u16
+            assert RequestCtx.principal().is_none()
+
+            // 일반 사용자 토큰 + 스푸핑 헤더 -> 핸들러는 실제 alice 정보만 봐야 함
+            let with_tok = http.call(
+                http.Method.Get,
+                "/secret",
+                "Authorization: Bearer tok-user-1\r\n${spoof_hdrs}"
+            )
+            assert with_tok.status == 200u16
+            let body = auth_body_text(with_tok.body)
+            assert body.contains("sub=alice;tenant=tenant-1;roles=user;scopes=items:read")
+            assert !body.contains("admin")
+            assert !body.contains("root")
+            assert RequestCtx.principal().is_none()
+            .None
+        }
+    } catch {
+        e => .Some(e)
+    }
+    assert cfg_err.is_none()
+}
+
+test "AuthGuard returns 404/405 for authenticated unmatched routes and redacted 403 for rule failures" {
+    let entries = test_token_entries()
+    let policy = AuthPolicy {
+        rules: [
+            RouteRule {
+                method: http.Method.Post
+                pattern: "/admin"
+                any_roles: ["admin"]
+                all_scopes: ["admin:write"]
+            }
+            RouteRule {
+                method: http.Method.Post
+                pattern: "/admin"
+                any_roles: ["admin", "ops"]
+                all_scopes: ["items:read"]
+            }
+            RouteRule {
+                method: http.Method.Get
+                pattern: "/items/{id}"
+                all_scopes: ["items:read", "items:export"]
+            }
+        ]
+    }
+    let cfg_err: Option<AuthConfigError> = try {
+        provide {
+            RequestCtx.Slot
+            Authenticator.StaticTokens(move entries)
+            AuthEchoApp
+            AuthGuard(policy)
+        } {
+            let user_auth = "Authorization: Bearer tok-user-1\r\n"
+            let admin_auth = "Authorization: Bearer tok-admin-1\r\n"
+
+            // 인증된 미존재 경로는 403이 아닌 404
+            let r404 = http.call(http.Method.Get, "/no-such-route", user_auth)
+            assert r404.status == 404u16
+            assert r404.content_type == http.PROBLEM_MEDIA_TYPE
+
+            // 인증된 잘못된 메서드는 405 + Allow 보존
+            let r405 = http.call(http.Method.Delete, "/admin", user_auth)
+            assert r405.status == 405u16
+            assert r405.content_type == http.PROBLEM_MEDIA_TYPE
+            assert r405.header("Allow") is .Some(allow) && allow.contains("POST")
+
+            // 역할/스코프 부족 시 403이며 역할·스코프·주체 이름을 본문에 노출하지 않음
+            let r403_role = http.call(http.Method.Post, "/admin", user_auth)
+            assert r403_role.status == 403u16
+            assert r403_role.content_type == http.PROBLEM_MEDIA_TYPE
+            let b_role = auth_body_text(r403_role.body)
+            assert b_role.contains("insufficient permissions")
+            assert !b_role.contains("admin")
+            assert !b_role.contains("alice")
+
+            let r403_scope = http.call(http.Method.Get, "/items/42", user_auth)
+            assert r403_scope.status == 403u16
+            let b_scope = auth_body_text(r403_scope.body)
+            assert b_scope.contains("insufficient permissions")
+            assert !b_scope.contains("items:export")
+            assert !b_scope.contains("alice")
+
+            // 복수 규칙(AND)을 모두 만족하는 관리자는 통과
+            let r_ok = http.call(http.Method.Post, "/admin", admin_auth)
+            assert r_ok.status == 200u16
+            assert auth_body_text(r_ok.body).contains("sub=root-admin")
+            .None
+        }
+    } catch {
+        e => .Some(e)
+    }
+    assert cfg_err.is_none()
+}
+
+test "AuthGuard rejects dual Authorization and API key credentials and oversized/malformed tokens" {
+    let entries = test_token_entries()
+    let policy = AuthPolicy {
+        api_key_header: .Some("X-API-Key")
+    }
+    let big: str = ""
+    for _ in 0..(MAX_CREDENTIAL_LEN + 1) {
+        big.push("a")
+    }
+    let cfg_err: Option<AuthConfigError> = try {
+        provide {
+            RequestCtx.Slot
+            AuthSpy.Slot
+            Authenticator.StaticTokens(move entries)
+            Authenticator.Spied
+            AuthEchoApp
+            AuthGuard(policy)
+        } {
+            // 정상 API 키 단독 요청은 통과
+            let key_ok = http.call(http.Method.Get, "/secret", "X-API-Key: key-svc-1\r\n")
+            assert key_ok.status == 200u16
+            assert auth_body_text(key_ok.body).contains("sub=svc-billing")
+            assert AuthSpy.count() == 1
+
+            // Authorization + X-API-Key 동시 전송 -> 401 (Authenticator 미호출)
+            let dual = http.call(
+                http.Method.Get,
+                "/secret",
+                "Authorization: Bearer tok-user-1\r\nX-API-Key: key-svc-1\r\n"
+            )
+            assert dual.status == 401u16
+            assert AuthSpy.count() == 1
+
+            // 잘못된 스킴(Basic) 및 초과 길이 토큰 -> 401 (Authenticator 미호출)
+            let basic = http.call(http.Method.Get, "/secret", "Authorization: Basic dXNlcjpwYXNz\r\n")
+            assert basic.status == 401u16
+            let too_long = http.call(http.Method.Get, "/secret", "Authorization: Bearer ${big}\r\n")
+            assert too_long.status == 401u16
+            assert AuthSpy.count() == 1
+            .None
+        }
+    } catch {
+        e => .Some(e)
+    }
+    assert cfg_err.is_none()
+}
+
+test "AuthGuard allows exact public routes without calling Authenticator and blocks wrong method or traversal" {
+    let entries = test_token_entries()
+    let policy = AuthPolicy {
+        public_routes: [RouteKey { method: http.Method.Get, pattern: "/healthz" }]
+    }
+    let cfg_err: Option<AuthConfigError> = try {
+        provide {
+            RequestCtx.Slot
+            AuthSpy.Slot
+            Authenticator.StaticTokens(move entries)
+            Authenticator.Spied
+            AuthEchoApp
+            AuthGuard(policy)
+        } {
+            let pub_ok = http.call(http.Method.Get, "/healthz")
+            assert pub_ok.status == 200u16
+            assert auth_body_text(pub_ok.body).contains("anon")
+            assert AuthSpy.count() == 0
+            assert RequestCtx.principal().is_none()
+
+            // 공개 경로라도 메서드 불일치는 401
+            let wrong_method = http.call(http.Method.Post, "/healthz")
+            assert wrong_method.status == 401u16
+            assert AuthSpy.count() == 0
+
+            // 경로 탐색 시도(/healthz/../secret)는 공개 라우트 매칭 실패로 401
+            let traversal = http.call(http.Method.Get, "/healthz/../secret")
+            assert traversal.status == 401u16
+            assert AuthSpy.count() == 0
+            .None
+        }
+    } catch {
+        e => .Some(e)
+    }
+    assert cfg_err.is_none()
+}
+
+test "RequestId outer with AuthGuard inner preserves request_id and clears principal on exit" {
+    let entries = test_token_entries()
+    let policy = AuthPolicy {}
+    let cfg_err: Option<AuthConfigError> = try {
+        provide {
+            RequestCtx.Slot
+            Authenticator.StaticTokens(move entries)
+            AuthEchoApp
+            AuthGuard(policy)
+            RequestId(RequestIdConfig {})
+        } {
+            let res = http.call(
+                http.Method.Get,
+                "/secret",
+                "X-Request-Id: trace-auth-1\r\nAuthorization: Bearer tok-user-1\r\n"
+            )
+            assert res.status == 200u16
+            assert res.header("X-Request-Id") == .Some("trace-auth-1")
+            let body = auth_body_text(res.body)
+            assert body.contains("rid=trace-auth-1;")
+            assert body.contains("pat=/secret;")
+            assert body.contains("sub=alice")
+            assert RequestCtx.request_id() == ""
+            assert RequestCtx.route_pattern() == ""
+            assert RequestCtx.principal().is_none()
+            .None
+        }
+    } catch {
+        e => .Some(e)
+    }
+    assert cfg_err.is_none()
+
+    // AuthGuard 단독 호출 시 진입 전 설정된 request_id를 reset()으로 지우지 않고 principal만 비우는지 확인
+    let entries2 = test_token_entries()
+    let cfg_err2: Option<AuthConfigError> = try {
+        provide {
+            RequestCtx.Slot
+            Authenticator.StaticTokens(move entries2)
+            AuthEchoApp
+            AuthGuard(AuthPolicy {})
+        } {
+            RequestCtx.set_request_id("outer-rid-kept")
+            RequestCtx.set_principal(Principal { subject: "stale-user" })
+            let res = http.call(http.Method.Get, "/secret", "Authorization: Bearer tok-user-1\r\n")
+            assert res.status == 200u16
+            assert auth_body_text(res.body).contains("rid=outer-rid-kept;")
+            assert RequestCtx.request_id() == "outer-rid-kept"
+            assert RequestCtx.principal().is_none()
+            .None
+        }
+    } catch {
+        e => .Some(e)
+    }
+    assert cfg_err2.is_none()
+}
+
+test "AuthGuard sanitizes quotes, CRLF, backslash, and control bytes in realm" {
+    let entries = test_token_entries()
+    let policy = AuthPolicy {
+        realm: "api\"evil\r\nInject: 1\\x\x07"
+    }
+    let cfg_err: Option<AuthConfigError> = try {
+        provide {
+            RequestCtx.Slot
+            Authenticator.StaticTokens(move entries)
+            AuthEchoApp
+            AuthGuard(policy)
+        } {
+            let res = http.call(http.Method.Get, "/secret")
+            assert res.status == 401u16
+            assert res.header("WWW-Authenticate") == .Some("Bearer realm=\"apievilInject: 1x\"")
+            assert !res.headers.contains("\r\nInject:")
+            .None
+        }
+    } catch {
+        e => .Some(e)
+    }
+    assert cfg_err.is_none()
+
+    let empty_realm_entries = test_token_entries()
+    let cfg_err2: Option<AuthConfigError> = try {
+        provide {
+            RequestCtx.Slot
+            Authenticator.StaticTokens(move empty_realm_entries)
+            AuthEchoApp
+            AuthGuard(AuthPolicy { realm: "\"\\\r\n\x00" })
+        } {
+            let res = http.call(http.Method.Get, "/secret")
+            assert res.status == 401u16
+            assert res.header("WWW-Authenticate") == .Some("Bearer realm=\"api\"")
+            .None
+        }
+    } catch {
+        e => .Some(e)
+    }
+    assert cfg_err2.is_none()
+}

@@ -1,0 +1,482 @@
+/// 인증 자격 증명·정책·정적 토큰 검증기와 `401 -> 404/405 -> 403` 우선순위를 강제하는 `AuthGuard` 미들웨어.
+///
+/// 왜 필요한가:
+/// 미인증 요청이 라우트 존재 여부(`404`/`405`), 권한 규칙(`403`), 사용자별 레이트 리밋 버킷을
+/// 탐색·소모하지 못하도록 단일 진입 경계에서 자격 증명 검증과 `RequestCtx` 주체 주입을 일관되게 처리하기 위함.
+///
+/// 제약 및 주의사항:
+/// - Blood의 기본 `std.Map`/`std.Set`은 비시드 해시(HashDoS 취약)이므로 정적 토큰 검증은
+///   항상 전수 순회와 `std.crypto.ct_eq` 기반 상수 시간 비교를 사용한다.
+/// - `X-User-Id`, `X-Tenant-Id`, `X-Roles`, `X-Scopes` 등 클라이언트 신원 헤더는 절대 신뢰하지 않고 무시한다.
+/// - `AuthGuard`는 `RequestCtx.reset()`을 호출하지 않으므로 외곽 `RequestId`가 설정한 `request_id`를 보존한다.
+namespace pump
+
+/// `Authenticator.StaticTokens`가 허용하는 최대 정적 토큰 항목 수.
+///
+/// 제약: 전수 상수 시간 순회 비용과 설정 메모리 상한을 예측 가능하게 제한한다.
+pub const MAX_STATIC_TOKENS: u64 = 1024
+
+/// 단일 Bearer 토큰 또는 API 키 자격 증명의 최대 바이트 길이.
+///
+/// 제약: 신뢰할 수 없는 입력이 `std.crypto.ct_eq` 반복 횟수와 힙 할당을 폭증시키지 않도록 제한한다.
+pub const MAX_CREDENTIAL_LEN: u64 = 4096
+
+/// 요청에서 추출한 정규화 인증 자격 증명.
+@derive(Eq, Show)
+pub enum Credentials {
+    /// `Authorization: Bearer <token>` 형식의 토큰.
+    Bearer(str)
+    /// 지정 헤더로 전달된 API 키.
+    ApiKey { header: str, value: str }
+    /// 유효한 자격 증명이 제공되지 않은 상태.
+    None
+}
+
+/// `Authenticator.authenticate`가 반환하는 인증 실패 사유.
+@derive(Copy, Eq, Show)
+pub enum AuthFailure {
+    /// 자격 증명 헤더가 전혀 없는 경우.
+    MissingCredentials
+    /// 스킴 오류, 이중 자격 증명, 빈 값, 길이 초과 등 형식 위반.
+    MalformedCredentials
+    /// 형식은 유효하나 일치하는 주체가 없는 경우.
+    InvalidCredentials
+}
+
+/// `Authenticator.StaticTokens` 레이어 초기화 시 발생하는 설정 검증 오류.
+@derive(Copy, Eq, Show)
+pub enum AuthConfigError {
+    /// 등록 토큰 개수가 [[MAX_STATIC_TOKENS]]를 초과함.
+    TooManyTokens { count: u64, max: u64 }
+    /// 빈 문자열 토큰이 포함됨.
+    EmptyToken { index: u64 }
+    /// 토큰 길이가 [[MAX_CREDENTIAL_LEN]]을 초과함.
+    TokenTooLong { index: u64, len: u64, max: u64 }
+}
+
+/// `Authenticator.StaticTokens`에 등록되는 단일 토큰-주체 매핑 항목.
+///
+/// 제약:
+/// - `api_key_header`가 `.None`이면 `Credentials.Bearer`에만 일치한다.
+/// - `api_key_header`가 `.Some(name)`이면 해당 헤더(ASCII 대소문자 무시)로 전달된 `Credentials.ApiKey`에만 일치한다.
+@derive(Eq, Show)
+pub struct StaticTokenEntry {
+    /// 비교 대상 원문 토큰 또는 API 키 문자열.
+    pub token: str
+    /// 검증 성공 시 요청 컨텍스트에 주입할 주체.
+    pub principal: Principal
+    /// API 키 전용 헤더 이름. Bearer 전용 토큰이면 `.None`.
+    pub api_key_header: Option<str> = .None
+}
+
+/// 자격 증명을 검증해 [[Principal]]을 반환하는 공유 가능 인증 서비스.
+///
+/// 설계 이유:
+/// `shareable`로 선언해 멀티워커·태스크 간 동일한 불변 토큰 저장소나 검증기 인스턴스를 공유할 수 있게 한다.
+pub shareable service Authenticator {
+    /// 자격 증명을 검증하고 성공 시 주체, 실패 시 [[AuthFailure]]를 반환한다.
+    fn authenticate(creds: Credentials) -> Result<Principal, AuthFailure>
+}
+
+/// 모든 요청을 무조건 거부하는 fail-closed 기본 인증 레이어.
+pub layer Authenticator.DenyAll: Authenticator {
+    fn authenticate(creds: Credentials) -> Result<Principal, AuthFailure> {
+        match creds {
+            .None => .Err(AuthFailure.MissingCredentials)
+            .Bearer(_) | .ApiKey { .. } => .Err(AuthFailure.InvalidCredentials)
+        }
+    }
+}
+
+/// 정적 토큰 항목 목록의 개수, 비공백, 길이 상한을 검증한다.
+priv fn validate_static_tokens(move entries: Vec<StaticTokenEntry>) -> Vec<StaticTokenEntry> fails { AuthConfigError } {
+    let count = entries.len()
+    if count > MAX_STATIC_TOKENS {
+        fail AuthConfigError.TooManyTokens { count, max: MAX_STATIC_TOKENS }
+    }
+    for i in 0..count {
+        let tlen = entries[i].token.len()
+        if tlen == 0u64 {
+            fail AuthConfigError.EmptyToken { index: i }
+        }
+        if tlen > MAX_CREDENTIAL_LEN {
+            fail AuthConfigError.TokenTooLong {
+                index: i
+                len: tlen
+                max: MAX_CREDENTIAL_LEN
+            }
+        }
+    }
+    entries
+}
+
+/// 자격 증명의 스킴/헤더 종류가 항목의 기대 방식과 일치하는지 검사한다.
+priv fn entry_scheme_matches(cred_header: Option<str>, entry_header: Option<str>) -> bool {
+    match (cred_header, entry_header) {
+        (.None, .None) => true
+        (.Some(ch), .Some(eh)) => eh.len() > 0u64 && ch.eq_ignore_ascii_case(eh)
+        _ => false
+    }
+}
+
+/// 모든 정적 토큰 항목을 조기 종료 없이 순회하며 상수 시간 바이트 비교를 수행한다.
+///
+/// 보안 이유:
+/// - `std.crypto.ct_eq(cred_bytes, entry_bytes)`에서 신뢰할 수 없는 입력(`cred_bytes`)을 첫 번째 인자로 두어
+///   비밀 길이 조기 분기를 줄이고, `scheme_ok` 판정과 무관하게 모든 항목에 비교를 수행한다.
+/// - `break`/`return`으로 루프를 탈출하지 않고 `ct_select_u64`로 최초 일치 인덱스를 누적한다.
+priv fn match_static_token(
+    entries: Vec<StaticTokenEntry>,
+    cred_value: str,
+    cred_header: Option<str>
+) -> Result<Principal, AuthFailure> {
+    let cred_len = cred_value.len()
+    if cred_len == 0u64 || cred_len > MAX_CREDENTIAL_LEN {
+        return .Err(AuthFailure.MalformedCredentials)
+    }
+    let cred_bytes: [u8] = cred_value
+    let n = entries.len()
+    let found: u64 = 0u64
+    let matched_idx: u64 = 0u64
+    for i in 0..n {
+        let entry = entries[i]
+        let entry_bytes: [u8] = entry.token
+        let eq = std.crypto.ct_eq(cred_bytes, entry_bytes)
+        let scheme_ok = entry_scheme_matches(cred_header, entry.api_key_header)
+        let hit_bit: u64 = if eq && scheme_ok { 1u64 } else { 0u64 }
+        let take_bit: u64 = hit_bit & (1u64 - found)
+        matched_idx = std.crypto.ct_select_u64(take_bit, i, matched_idx)
+        found = found | hit_bit
+    }
+    if found == 1u64 && matched_idx < n {
+        .Ok(entries[matched_idx].principal.clone())
+    } else {
+        .Err(AuthFailure.InvalidCredentials)
+    }
+}
+
+/// 전수 상수 시간 비교 기반의 정적 토큰 `Authenticator` 레이어.
+///
+/// 제약: 초기화 시 개수([[MAX_STATIC_TOKENS]]), 빈 토큰, 길이([[MAX_CREDENTIAL_LEN]])를 검증하며
+/// 위반 시 [[AuthConfigError]]로 실패한다.
+pub layer Authenticator.StaticTokens(move entries: Vec<StaticTokenEntry>): Authenticator fails { AuthConfigError } {
+    let validated: Vec<StaticTokenEntry> = validate_static_tokens(move entries)?
+
+    fn authenticate(creds: Credentials) -> Result<Principal, AuthFailure> {
+        match creds {
+            .None => .Err(AuthFailure.MissingCredentials)
+            .Bearer(tok) => match_static_token(validated, tok, .None)
+            .ApiKey { header, value } => {
+                if header.len() == 0u64 {
+                    return .Err(AuthFailure.MalformedCredentials)
+                }
+                match_static_token(validated, value, .Some(header.clone()))
+            }
+        }
+    }
+}
+
+/// 공개 라우트 또는 규칙 식별을 위한 `(HTTP 메서드, 라우트 패턴)` 정확 일치 키.
+@derive(Eq, Show)
+pub struct RouteKey {
+    /// 허용할 HTTP 메서드.
+    pub method: http.Method
+    /// `http.Router`에 등록된 정규 템플릿 패턴(실제 경로 문자열이 아님).
+    pub pattern: str
+}
+
+/// 보호된 라우트에 적용할 RBAC 역할(OR) 및 스코프(AND) 인가 규칙.
+@derive(Eq, Show)
+pub struct RouteRule {
+    /// 규칙이 적용될 HTTP 메서드.
+    pub method: http.Method
+    /// 규칙이 적용될 정규 라우트 패턴.
+    pub pattern: str
+    /// 비어 있지 않으면 이 중 하나 이상의 역할을 보유해야 한다.
+    pub any_roles: Vec<str> = []
+    /// 나열된 모든 스코프를 주체가 보유해야 한다.
+    pub all_scopes: Vec<str> = []
+}
+
+/// `AuthGuard` 미들웨어의 인증·인가 정책 설정.
+///
+/// 기본값은 공개 라우트 없음(fail-closed), API 키 미허용, realm `"api"`.
+pub struct AuthPolicy {
+    /// 미인증 접근을 허용할 `(method, pattern)` 정확 일치 목록.
+    pub public_routes: Vec<RouteKey> = []
+    /// 인증된 요청에 대해 추가 역할·스코프를 요구하는 규칙 목록. 동일 라우트의 복수 규칙은 모두 만족(AND)해야 한다.
+    pub rules: Vec<RouteRule> = []
+    /// API 키 인증을 허용할 헤더 이름. `.None`이면 `Authorization: Bearer`만 허용한다.
+    pub api_key_header: Option<str> = .None
+    /// `401 WWW-Authenticate: Bearer realm="..."` 응답에 사용할 realm 문자열(응답 전 자동 위생 처리).
+    pub realm: str = "api"
+}
+
+/// 라우터 매칭 결과의 정규화 분류.
+@derive(Copy, Eq, Show)
+pub enum RouteMatchKind {
+    /// 메서드와 정규 템플릿 패턴이 모두 일치함(`200`).
+    Matched
+    /// 일치하는 경로가 없음(`404`).
+    NotFound
+    /// 경로는 존재하나 메서드가 허용되지 않음(`405`).
+    WrongMethod
+}
+
+/// 인증 및 인가 조건 평가 결과의 추상 상태.
+@derive(Copy, Eq, Show)
+pub enum AuthCheckState {
+    /// 자격 증명 누락, 형식 오류, 검증 실패 등으로 미인증 상태.
+    Unauthenticated
+    /// 인증이 완료되었으며 역할·스코프 충족 여부를 보유함.
+    Authenticated { role_ok: bool, scope_ok: bool }
+}
+
+/// `AuthGuard`의 최종 접근 제어 판정 결과.
+@derive(Copy, Eq, Show)
+pub enum AuthOutcome {
+    /// 하위 핸들러 실행 허용.
+    Allow
+    /// `401 Unauthorized` + `WWW-Authenticate` 반환.
+    Challenge401
+    /// `404 Not Found` 반환.
+    NotFound404
+    /// `405 Method Not Allowed` + `Allow` 반환.
+    MethodNotAllowed405
+    /// `403 Forbidden` 반환.
+    Forbidden403
+}
+
+/// 공개 여부, 라우트 매칭 상태, 인증·인가 상태에서 최종 [[AuthOutcome]]을 결정한다.
+///
+/// 불변식(`401 -> 404/405 -> 403` 엄격 우선순위):
+/// - 공개 라우트이면서 `.Matched`인 경우에만 미인증 통과(`.Allow`)를 허용한다.
+/// - 그 외 모든 미인증 요청은 라우트 존재 여부나 메서드 오류와 무관하게 `.Challenge401`을 반환한다.
+/// - 인증 후 `.NotFound`/`.WrongMethod`는 권한 규칙 검사보다 먼저 `.NotFound404`/`.MethodNotAllowed405`를 반환한다.
+/// - `.Forbidden403`은 비공개이고 `.Matched`이며 인증되었지만 `role_ok && scope_ok`가 거짓일 때만 반환한다.
+pub fn decide_auth_outcome(
+    is_public: bool,
+    match_kind: RouteMatchKind,
+    auth_state: AuthCheckState
+) -> AuthOutcome {
+    if is_public && match_kind is .Matched {
+        return .Allow
+    }
+    match auth_state {
+        .Unauthenticated => .Challenge401
+        .Authenticated { role_ok, scope_ok } => match match_kind {
+            .NotFound => .NotFound404
+            .WrongMethod => .MethodNotAllowed405
+            .Matched => if role_ok && scope_ok { .Allow } else { .Forbidden403 }
+        }
+    }
+}
+
+/// `WWW-Authenticate`의 `quoted-string` `realm` 값에서 헤더 주입 위험 문자를 제거한다.
+///
+/// CR, LF, `"`, `\`, 제어 문자(`< 0x20`, `0x7f`), 비-ASCII(`>= 0x80`)를 모두 제거하며,
+/// 결과가 비어 있으면 `"api"`로 대체한다.
+priv fn sanitize_realm(realm: str) -> str {
+    let out: str = ""
+    let n = realm.len()
+    let cap: u64 = if n > 128u64 { 128u64 } else { n }
+    for i in 0..cap {
+        let b = realm.byte(i)
+        if b >= 32u8 && b <= 126u8 && b != '"' && b != '\\' {
+            let ch_bytes: [u8; 1] = [b]
+            if (try std.bytes.to_str(ch_bytes)).ok() is .Some(s) {
+                out.push(s)
+            }
+        }
+    }
+    if out.is_empty() { "api" } else { out }
+}
+
+/// 위생 처리된 `WWW-Authenticate` 헤더를 포함한 RFC 9457 `401` 응답을 생성한다.
+priv fn challenge_401(realm: str) -> http.Response {
+    let safe_realm = sanitize_realm(realm)
+    http.Response.status_problem(401u16)
+        .with_header("WWW-Authenticate", "Bearer realm=\"${safe_realm}\"")
+}
+
+/// 역할·스코프·주체 이름을 노출하지 않는 고정 상세 RFC 9457 `403` 응답을 생성한다.
+priv fn forbidden_403() -> http.Response {
+    http.problem(403u16, "insufficient permissions")
+}
+
+/// `Allow` 헤더를 보존한 RFC 9457 `405` 응답을 생성한다.
+priv fn wrong_method_405(allow: str) -> http.Response {
+    http.Response.status_problem(405u16).with_header("Allow", allow)
+}
+
+/// UTF-8 디코딩 성공 여부와 무관하게 원시 HTTP 헤더의 존재 여부만 확인한다.
+///
+/// 이유: 비정상 바이트를 포함한 `Authorization` 헤더가 `X-API-Key`와 동시에 들어온
+/// 이중 자격 증명 공격을 `Request.header`의 UTF-8 디코딩 실패(`.None`)로 놓치지 않기 위함.
+priv fn has_raw_header(req: http.Request, name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let rx: [u8] = req.rx.view_of()
+    try {
+        let _ = http.header(rx, req.head, name)?
+        true
+    } catch {
+        NotFound {} => false
+    }
+}
+
+/// `(method, pattern)`이 `public_routes` 목록에 정확 일치하는지 검사한다.
+priv fn is_public_route(public_routes: Vec<RouteKey>, method: http.Method, pattern: str) -> bool {
+    for key in public_routes {
+        if key.method == method && key.pattern == pattern {
+            return true
+        }
+    }
+    false
+}
+
+/// 요청 헤더에서 자격 증명을 추출한다.
+///
+/// - `Authorization`과 설정된 API 키 헤더가 동시에 존재하면 모호한 이중 자격 증명으로 거부한다.
+/// - 값이 비어 있거나 스킴 오류이거나 [[MAX_CREDENTIAL_LEN]]을 초과하면 `.None`을 반환해 `401`로 거부한다.
+/// - 클라이언트 신원 스푸핑 헤더(`X-User-Id`, `X-Tenant-Id`, `X-Roles`, `X-Scopes`)는 읽지 않는다.
+priv fn extract_credentials(req: http.Request, api_key_header: Option<str>) -> Option<Credentials> {
+    let distinct_api_hdr: Option<str> = match api_key_header {
+        .Some(hdr) => if hdr.len() > 0u64 && !hdr.eq_ignore_ascii_case("authorization") {
+            .Some(hdr.clone())
+        } else {
+            .None
+        }
+        .None => .None
+    }
+    let has_auth = has_raw_header(req, "authorization")
+    let has_api_key = match distinct_api_hdr {
+        .Some(hdr) => has_raw_header(req, hdr)
+        .None => false
+    }
+    if has_auth && has_api_key {
+        return .None
+    }
+    if has_auth {
+        match http.bearer_token(req.wire(), req.rx.view_of()) {
+            .Some(tok) => if tok.len() > 0u64 && tok.len() <= MAX_CREDENTIAL_LEN {
+                .Some(Credentials.Bearer(move tok))
+            } else {
+                .None
+            }
+            .None => .None
+        }
+    } else if has_api_key {
+        match distinct_api_hdr {
+            .Some(hdr) => match http.api_key_header(req.wire(), req.rx.view_of(), hdr) {
+                .Some(val) => if val.len() > 0u64 && val.len() <= MAX_CREDENTIAL_LEN {
+                    .Some(Credentials.ApiKey { header: hdr.clone(), value: move val })
+                } else {
+                    .None
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// `(method, pattern)`에 일치하는 모든 `RouteRule`을 AND 의미론으로 평가해 `(role_ok, scope_ok)`를 반환한다.
+priv fn evaluate_route_rules(
+    rules: Vec<RouteRule>,
+    method: http.Method,
+    pattern: str,
+    principal: Principal
+) -> (bool, bool) {
+    let role_ok = true
+    let scope_ok = true
+    for rule in rules {
+        if rule.method == method && rule.pattern == pattern {
+            if !rule.any_roles.is_empty() && !Principal.has_any_role(principal, rule.any_roles.view_of()) {
+                role_ok = false
+            }
+            for wanted_scope in rule.all_scopes {
+                if !Principal.has_scope(principal, wanted_scope) {
+                    scope_ok = false
+                }
+            }
+        }
+    }
+    (role_ok, scope_ok)
+}
+
+/// `401 -> 404/405 -> 403` 우선순위와 fail-closed 공개 라우트 정책을 강제하는 `http.App` 미들웨어 레이어.
+///
+/// 부작용 및 격리 보장:
+/// - 진입 시와 `defer` 종료 시 `RequestCtx.clear_principal()`만 호출해 외곽 `RequestId`의 `request_id`를 유지한다.
+/// - 공개 라우트는 `Authenticator`를 호출하지 않고 주체를 설정하지 않은 채 하위 핸들러로 위임한다.
+/// - 인증 성공·인가 통과 시에만 `RequestCtx.set_route_pattern` 및 `RequestCtx.set_principal`을 수행한다.
+pub layer AuthGuard(policy: AuthPolicy): http.App needs { http.App, Authenticator, RequestCtx } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        RequestCtx.clear_principal()
+        defer RequestCtx.clear_principal()
+
+        let method = req.method()
+        let matched_pattern: Option<str> = match req.route_pattern() {
+            .Some(pat) => .Some(pat.to_owned())
+            .None => .None
+        }
+        let match_kind = if req.match_status == 200u16 && matched_pattern is .Some(_) {
+            RouteMatchKind.Matched
+        } else if req.match_status == 405u16 {
+            RouteMatchKind.WrongMethod
+        } else {
+            RouteMatchKind.NotFound
+        }
+        let is_public = match matched_pattern {
+            .Some(pat) => match_kind is .Matched && is_public_route(policy.public_routes, method, pat)
+            .None => false
+        }
+        if is_public {
+            return http.App.handle(mut req)
+        }
+
+        let .Some(creds) = extract_credentials(req, policy.api_key_header) else {
+            return challenge_401(policy.realm)
+        }
+        let auth_res = Authenticator.authenticate(creds)
+        let principal = match move auth_res {
+            .Ok(p) => p
+            .Err(_) => return challenge_401(policy.realm)
+        }
+
+        let (role_ok, scope_ok) = match matched_pattern {
+            .Some(pat) => if match_kind is .Matched {
+                evaluate_route_rules(policy.rules, method, pat, principal)
+            } else {
+                (false, false)
+            }
+            .None => (false, false)
+        }
+        let outcome = decide_auth_outcome(
+            false,
+            match_kind,
+            AuthCheckState.Authenticated { role_ok, scope_ok }
+        )
+        match outcome {
+            .Allow => {
+                if matched_pattern is .Some(pat) {
+                    RequestCtx.set_route_pattern(pat)
+                }
+                RequestCtx.set_principal(move principal)
+                http.App.handle(mut req)
+            }
+            .Challenge401 => challenge_401(policy.realm)
+            .NotFound404 => http.Response.status_problem(404u16)
+            .MethodNotAllowed405 => wrong_method_405(req.allow)
+            .Forbidden403 => forbidden_403()
+        }
+    }
+}
