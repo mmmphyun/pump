@@ -268,69 +268,49 @@ priv enum KeyExtract {
 /// - 값은 OWS 제거 후 바이트 단위로 `[A-Za-z0-9._:-]` 및 `1..=eff_max_key_len`을 검사한다.
 priv fn extract_idempotency_key(req: http.Request, header_name: str, eff_max_key_len: u64) -> KeyExtract {
     let raw: [u8] = req.rx.view_of()
-    let raw_len: u64 = raw.len()
-    let off: u64 = req.head.headers.off.to_u64()
-    let span_len: u64 = req.head.headers.len.to_u64()
-    // 덧셈 오버플로 및 범위 초과 슬라이싱을 사전에 차단한다.
-    if off > raw_len || span_len > raw_len - off {
-        return KeyExtract.Invalid
+    let bounds = match raw_header_bounds(raw, req.head.headers) {
+        .Some(b) => b
+        .None => return KeyExtract.Invalid
     }
-    let end: u64 = off + span_len
+    let (start, end) = bounds
     let count: u64 = 0u64
     let found: Option<str> = .None
-    loop (at: u64 = off) {
-        if at >= end { break }
-        let lf: u64 = std.bytes.find_byte(raw, at, end, 10u8)
-        let line_end: u64 = if lf < end && lf > at && raw[lf - 1u64] == 13u8 {
-            lf - 1u64
-        } else {
-            lf
-        }
-        let next_at: u64 = if lf < end { lf + 1u64 } else { end }
-        if line_end > at {
-            if std.bytes.find_byte(raw, at, line_end, 13u8) < line_end {
-                return KeyExtract.Invalid
-            }
-            if raw[at] == ' ' || raw[at] == '\t' {
-                return KeyExtract.Invalid
-            }
-            let colon: u64 = std.bytes.find_byte(raw, at, line_end, 58u8)
-            if colon == at || colon >= line_end {
-                return KeyExtract.Invalid
-            }
-            if raw[colon - 1u64] == ' ' || raw[colon - 1u64] == '\t' {
-                return KeyExtract.Invalid
-            }
-            if std.bytes.eq_ignore_ascii_case(raw, at, colon, header_name) {
-                count += 1u64
-                if count >= 2u64 {
-                    return KeyExtract.Invalid
-                }
-                let val_start: u64 = colon + 1u64
-                while val_start < line_end && (raw[val_start] == ' ' || raw[val_start] == '\t') {
-                    val_start += 1u64
-                }
-                let val_end: u64 = line_end
-                while val_end > val_start && (raw[val_end - 1u64] == ' ' || raw[val_end - 1u64] == '\t') {
-                    val_end -= 1u64
-                }
-                let val_len: u64 = val_end - val_start
-                if val_len == 0u64 || val_len > eff_max_key_len {
-                    return KeyExtract.Invalid
-                }
-                for j in val_start..val_end {
-                    if !is_allowed_key_byte(raw[j]) {
+    loop (at: u64 = start) {
+        match next_raw_header_line(raw, at, end) {
+            .Done => break
+            .Malformed => return KeyExtract.Invalid
+            .Line(line) => {
+                if std.bytes.eq_ignore_ascii_case(raw, line.name_start, line.name_end, header_name) {
+                    count += 1u64
+                    if count >= 2u64 {
                         return KeyExtract.Invalid
                     }
+                    let val_start: u64 = line.val_start
+                    while val_start < line.val_end && (raw[val_start] == ' ' || raw[val_start] == '\t') {
+                        val_start += 1u64
+                    }
+                    let val_end: u64 = line.val_end
+                    while val_end > val_start && (raw[val_end - 1u64] == ' ' || raw[val_end - 1u64] == '\t') {
+                        val_end -= 1u64
+                    }
+                    let val_len: u64 = val_end - val_start
+                    if val_len == 0u64 || val_len > eff_max_key_len {
+                        return KeyExtract.Invalid
+                    }
+                    for j in val_start..val_end {
+                        if !is_allowed_key_byte(raw[j]) {
+                            return KeyExtract.Invalid
+                        }
+                    }
+                    let key_str = match (try std.bytes.to_str(raw[val_start..val_end])).ok() {
+                        .Some(s) => s
+                        .None => return KeyExtract.Invalid
+                    }
+                    found = .Some(move key_str)
                 }
-                let key_str = match (try std.bytes.to_str(raw[val_start..val_end])).ok() {
-                    .Some(s) => s
-                    .None => return KeyExtract.Invalid
-                }
-                found = .Some(move key_str)
+                continue(line.next_at)
             }
         }
-        continue(next_at)
     }
     if count == 0u64 {
         KeyExtract.Absent

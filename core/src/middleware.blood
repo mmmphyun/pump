@@ -202,57 +202,115 @@ pub struct BodyLimitConfig {
     pub max_bytes: u64 = 1_048_576
 }
 
-/// 원시 `req.head.headers` 구간을 힙 할당 없이 줄 단위로 스캔해 프레이밍 헤더 모호성을 검사한다.
+/// 원시 HTTP/1.1 헤더 줄의 이름·값 바이트 오프셋 구간과 다음 줄 시작 오프셋.
 ///
-/// - `off`/`len`이 `raw.len()`을 벗어나면 트랩 없이 `400` Problem Details로 거부한다.
-/// - 라인 내부의 단독 CR, 선행 공백·탭(obs-fold), 콜론 직전 공백·탭은 RFC 9112 §5.1/§5.2
-///   요청 스머글링 방어를 위해 `400`으로 거부한다.
-/// - `Content-Length`가 2개 이상이거나 `Transfer-Encoding`(또는 `req.head.chunked`)과
-///   동시에 존재하면 RFC 9112 §6.3 요청 스머글링 방어를 위해 `400`으로 거부한다.
-priv fn scan_framing_headers(req: http.Request) -> Option<http.Response> {
-    let raw: [u8] = req.rx.view_of()
+/// 제약: 모든 오프셋은 `raw` 슬라이스 경계 내이며, 힙 할당 없이 슬라이싱에 재사용된다.
+@derive(Copy)
+priv struct RawHeaderLine {
+    name_start: u64
+    name_end: u64
+    val_start: u64
+    val_end: u64
+    next_at: u64
+}
+
+/// [[next_raw_header_line]]의 단일 스캔 단계 결과.
+@derive(Copy)
+priv enum RawHeaderStep {
+    Line(RawHeaderLine)
+    Done
+    Malformed
+}
+
+/// 원시 요청 버퍼와 헤더 스팬의 `[start, end)` 경계를 오버플로 없이 검증해 반환한다.
+///
+/// `off`/`len`이 `raw.len()`을 벗어나거나 덧셈이 오버플로하면 `.None`을 반환한다.
+priv fn raw_header_bounds(raw: [u8], span: std.bytes.Span) -> Option<(u64, u64)> {
     let raw_len: u64 = raw.len()
-    let off: u64 = req.head.headers.off.to_u64()
-    let span_len: u64 = req.head.headers.len.to_u64()
+    let off: u64 = span.off.to_u64()
+    let span_len: u64 = span.len.to_u64()
     // 덧셈 오버플로와 범위 초과 슬라이싱을 사전에 차단한다.
     if off > raw_len || span_len > raw_len - off {
-        return .Some(http.Response.status_problem(400u16))
+        return .None
     }
-    let end: u64 = off + span_len
-    let cl_count: u64 = 0u64
-    let has_te: bool = false
-    loop (at: u64 = off) {
-        if at >= end { break }
-        let lf: u64 = std.bytes.find_byte(raw, at, end, 10u8)
-        let line_end: u64 = if lf < end && lf > at && raw[lf - 1u64] == 13u8 {
+    .Some((off, off + span_len))
+}
+
+/// `raw[at..end]` 구간에서 빈 줄을 건너뛰고 다음 HTTP/1.1 헤더 줄을 힙 할당 없이 추출한다.
+///
+/// RFC 9112 §5.1/§5.2 요청 스머글링 방어를 위해 단독 CR, obs-fold(행 선행 공백·탭),
+/// 콜론 누락·선두 콜론, 콜론 직전 공백·탭이 발견되면 `RawHeaderStep.Malformed`를 반환한다.
+priv fn next_raw_header_line(raw: [u8], at: u64, end: u64) -> RawHeaderStep {
+    loop (cur: u64 = at) {
+        if cur >= end {
+            return RawHeaderStep.Done
+        }
+        let lf: u64 = std.bytes.find_byte(raw, cur, end, 10u8)
+        let line_end: u64 = if lf < end && lf > cur && raw[lf - 1u64] == 13u8 {
             lf - 1u64
         } else {
             lf
         }
         let next_at: u64 = if lf < end { lf + 1u64 } else { end }
-        if line_end > at {
-            // CRLF에서 이미 제거된 종단 CR을 제외한 나머지 CR은 단독 CR로 간주해 거부한다.
-            if std.bytes.find_byte(raw, at, line_end, 13u8) < line_end {
-                return .Some(http.Response.status_problem(400u16))
-            }
-            // obs-fold(행 연속 공백·탭)는 구형 프록시와의 해석 불일치를 유발하므로 거부한다.
-            if raw[at] == ' ' || raw[at] == '\t' {
-                return .Some(http.Response.status_problem(400u16))
-            }
-            let colon: u64 = std.bytes.find_byte(raw, at, line_end, 58u8)
-            if colon > at && colon < line_end {
-                // 헤더 이름과 콜론 사이의 공백·탭은 RFC 9112 §5.1 위반 및 스머글링 벡터이므로 거부한다.
-                if raw[colon - 1u64] == ' ' || raw[colon - 1u64] == '\t' {
-                    return .Some(http.Response.status_problem(400u16))
-                }
-                if std.bytes.eq_ignore_ascii_case(raw, at, colon, "content-length") {
+        if line_end == cur {
+            continue(next_at)
+        }
+        // CRLF에서 제거된 종단 CR을 제외한 나머지 CR은 단독 CR로 간주해 거부한다.
+        if std.bytes.find_byte(raw, cur, line_end, 13u8) < line_end {
+            return RawHeaderStep.Malformed
+        }
+        // obs-fold(행 연속 공백·탭)는 구형 프록시와의 해석 불일치를 유발하므로 거부한다.
+        if raw[cur] == ' ' || raw[cur] == '\t' {
+            return RawHeaderStep.Malformed
+        }
+        let colon: u64 = std.bytes.find_byte(raw, cur, line_end, 58u8)
+        if colon == cur || colon >= line_end {
+            return RawHeaderStep.Malformed
+        }
+        // 헤더 이름과 콜론 사이의 공백·탭은 RFC 9112 §5.1 위반 및 스머글링 벡터이므로 거부한다.
+        if raw[colon - 1u64] == ' ' || raw[colon - 1u64] == '\t' {
+            return RawHeaderStep.Malformed
+        }
+        return RawHeaderStep.Line(RawHeaderLine {
+            name_start: cur
+            name_end: colon
+            val_start: colon + 1u64
+            val_end: line_end
+            next_at
+        })
+    }
+    RawHeaderStep.Done
+}
+
+/// 원시 `req.head.headers` 구간을 힙 할당 없이 줄 단위로 스캔해 프레이밍 헤더 모호성을 검사한다.
+///
+/// - `off`/`len`이 `raw.len()`을 벗어나면 트랩 없이 `400` Problem Details로 거부한다.
+/// - 라인 내부의 단독 CR, 선행 공백·탭(obs-fold), 콜론 누락·선두 콜론, 콜론 직전 공백·탭은
+///   RFC 9112 §5.1/§5.2 요청 스머글링 방어를 위해 `400`으로 거부한다.
+/// - `Content-Length`가 2개 이상이거나 `Transfer-Encoding`(또는 `req.head.chunked`)과
+///   동시에 존재하면 RFC 9112 §6.3 요청 스머글링 방어를 위해 `400`으로 거부한다.
+priv fn scan_framing_headers(req: http.Request) -> Option<http.Response> {
+    let raw: [u8] = req.rx.view_of()
+    let bounds = match raw_header_bounds(raw, req.head.headers) {
+        .Some(b) => b
+        .None => return .Some(http.Response.status_problem(400u16))
+    }
+    let (start, end) = bounds
+    let cl_count: u64 = 0u64
+    let has_te: bool = false
+    loop (at: u64 = start) {
+        match next_raw_header_line(raw, at, end) {
+            .Done => break
+            .Malformed => return .Some(http.Response.status_problem(400u16))
+            .Line(line) => {
+                if std.bytes.eq_ignore_ascii_case(raw, line.name_start, line.name_end, "content-length") {
                     cl_count += 1u64
-                } else if std.bytes.eq_ignore_ascii_case(raw, at, colon, "transfer-encoding") {
+                } else if std.bytes.eq_ignore_ascii_case(raw, line.name_start, line.name_end, "transfer-encoding") {
                     has_te = true
                 }
+                continue(line.next_at)
             }
         }
-        continue(next_at)
     }
     if cl_count > 1u64 || (cl_count >= 1u64 && (has_te || req.head.chunked)) {
         return .Some(http.Response.status_problem(400u16))

@@ -240,6 +240,14 @@ test "RateLimit PrincipalTenant handles missing tenant with 400 and shares tenan
         assert unauth_res.status == 401u16
         assert unauth_res.content_type == http.PROBLEM_MEDIA_TYPE
 
+        // subject가 비어 있으면 tenant_id가 있어도 401로 거부하고 핸들러를 호출하지 않는다.
+        RequestCtx.set_principal(Principal { subject: "", tenant_id: .Some("tenant-a") })
+        let empty_sub_req = rl_build_req("")
+        let empty_sub_res = http.App.handle(mut empty_sub_req)
+        assert empty_sub_res.status == 401u16
+        assert empty_sub_res.content_type == http.PROBLEM_MEDIA_TYPE
+        assert RlHitCounter.count() == 0u64
+
         // tenant_id가 None이거나 빈 문자열인 인증 주체는 400으로 거부된다.
         RequestCtx.set_principal(Principal { subject: "u1", tenant_id: .None })
         let no_tid_req = rl_build_req("")

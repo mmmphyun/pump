@@ -694,6 +694,31 @@ test "BodyLimit rejects duplicate Content-Length, CL+TE smuggling, and out-of-bo
         assert tab_before_colon_res.status == 400u16
         assert tab_before_colon_res.content_type == http.PROBLEM_MEDIA_TYPE
 
+        // 콜론이 없거나 콜론으로 시작하는 비정상 헤더 줄은 400으로 거부
+        let no_colon = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "BadHeaderWithoutColon\r\n",
+            "12345",
+            5u64,
+            false
+        )
+        let no_colon_res = http.App.handle(mut no_colon)
+        assert no_colon_res.status == 400u16
+        assert no_colon_res.content_type == http.PROBLEM_MEDIA_TYPE
+
+        let leading_colon = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            ": empty-name\r\n",
+            "12345",
+            5u64,
+            false
+        )
+        let leading_colon_res = http.App.handle(mut leading_colon)
+        assert leading_colon_res.status == 400u16
+        assert leading_colon_res.content_type == http.PROBLEM_MEDIA_TYPE
+
         // 헤더 스팬이 rx 경계를 벗어난 합성 요청도 트랩 없이 400으로 거부
         let oob_buf = std.bytes.Bytes.new()
         oob_buf.push_str("/echo")
@@ -849,6 +874,49 @@ test "BodyLimitHeadGate blocks oversized Content-Length via http.call_gated befo
             _ => assert false
         }
         assert HitCounter.count() == 1
+    }
+}
+
+test "BodyLimitHeadGate rejects colon-less and leading-colon header lines with 400" {
+    let gate_cfg = BodyLimitConfig { max_bytes: 1024 }
+    provide {
+        RequestCtx.Slot
+        HitCounter.Slot
+        EchoReqIdApp
+        BodyLimitHeadGate(gate_cfg)
+    } {
+        let no_colon = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            "BadHeaderWithoutColon\r\n",
+            "",
+            0u64,
+            false
+        )
+        match move http.HeadGate.check_head(no_colon) {
+            http.HeadVerdict.Reply(res) => {
+                assert res.status == 400u16
+                assert res.content_type == http.PROBLEM_MEDIA_TYPE
+            }
+            _ => assert false
+        }
+
+        let leading_colon = build_raw_request(
+            http.Method.Post,
+            "/echo",
+            ": empty-name\r\n",
+            "",
+            0u64,
+            false
+        )
+        match move http.HeadGate.check_head(leading_colon) {
+            http.HeadVerdict.Reply(res) => {
+                assert res.status == 400u16
+                assert res.content_type == http.PROBLEM_MEDIA_TYPE
+            }
+            _ => assert false
+        }
+        assert HitCounter.count() == 0
     }
 }
 
