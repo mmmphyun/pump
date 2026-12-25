@@ -67,3 +67,73 @@ jobs:
 
       - name: Run tests (release engine)
         run: blood test --release
+
+      - name: Build release examples and benchmark servers
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          blood build minimal.main --release -o target/minimal_api
+          blood build modular.main --release -o target/modular_app
+          blood build bench_pump.main --release -o target/pump_bench_server
+          blood build bench_raw.main --release -o target/raw_http_bench_server
+          ls -lh target/minimal_api target/modular_app target/pump_bench_server target/raw_http_bench_server
+
+      - name: Run Blood micro-benchmarks
+        run: blood bench -k bench_dispatch
+
+      - name: Upload benchmark binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-bench-binaries
+          path: |
+            target/pump_bench_server
+            target/raw_http_bench_server
+          retention-days: 7
+
+  benchmark-linux-x86_64:
+    needs: linux-x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download benchmark binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-bench-binaries
+          path: target
+
+      - name: Make binaries executable
+        run: chmod +x target/pump_bench_server target/raw_http_bench_server
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Express baseline dependencies
+        working-directory: bench/baselines/node_app
+        run: npm install --no-audit --no-fund
+
+      - name: Run cross-language benchmark suite
+        run: |
+          uv run python bench/run_bench.py \
+            --concurrency 16 \
+            --client-procs 4 \
+            --warmup 1.0 \
+            --duration 3.0 \
+            --cold-runs 10
+          cat bench/RESULTS.md >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-bench-results
+          path: |
+            bench/RESULTS.md
+            bench/results.json
+          retention-days: 30
