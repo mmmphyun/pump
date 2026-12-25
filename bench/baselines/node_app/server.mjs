@@ -106,7 +106,8 @@ app.get("/readyz", (_req, res) => {
 });
 
 app.get("/v1/tasks/:id", (req, res) => {
-  const id = Number.parseInt(req.params.id, 10);
+  // parseInt("1abc", 10)의 접두 파싱을 차단해 pump/FastAPI와 정수 검증을 일치시킨다.
+  const id = /^\d+$/.test(req.params.id) ? Number.parseInt(req.params.id, 10) : Number.NaN;
   const item = Number.isInteger(id) ? tasks.get(id) : undefined;
   if (!item) {
     sendProblem(res, 404, "Not Found", "task not found");

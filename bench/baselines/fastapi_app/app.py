@@ -14,7 +14,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
 BENCH_TOKEN = "pump-bench-bearer-token-2026"
-REQ_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+# Python 정규식 `$`의 후행 `\n` 허용을 막기 위해 `\A`/`\Z`를 사용한다.
+REQ_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,128}\Z")
 _req_seq = itertools.count(1)
 
 
