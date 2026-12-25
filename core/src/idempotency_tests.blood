@@ -1519,6 +1519,7 @@ priv struct StoreSpyCounts {
     acquire: u64
     complete: u64
     abort: u64
+    last_too_large: bool
 }
 
 priv layer SpyIdempotencyStore(counts: std.sync.Shared<std.sync.Mutex<StoreSpyCounts>>): IdempotencyStore {
@@ -1537,11 +1538,15 @@ priv layer SpyIdempotencyStore(counts: std.sync.Shared<std.sync.Mutex<StoreSpyCo
         _scope: IdempotencyScope,
         _token: u64,
         _fingerprint: [u8; 32],
-        _entry: IdempotencyCompletion,
+        entry: IdempotencyCompletion,
         _completed_ns: u64,
         _policy: IdempotencyStorePolicy
     ) {
-        std.sync.Shared.with_mutex(counts) { mut c => c.complete += 1u64 }
+        let is_big = entry is .TooLarge
+        std.sync.Shared.with_mutex(counts) { mut c =>
+            c.complete += 1u64
+            c.last_too_large = is_big
+        }
     }
 
     fn abort(_scope: IdempotencyScope, _token: u64) {
@@ -1559,7 +1564,7 @@ priv layer Status500App: http.App {
 }
 
 test "IdempotencyWithStore skips abort after complete and aborts on non-2xx" {
-    let counts_ok = std.sync.Shared.new_mutex(StoreSpyCounts { acquire: 0u64, complete: 0u64, abort: 0u64 })
+    let counts_ok = std.sync.Shared.new_mutex(StoreSpyCounts { acquire: 0u64, complete: 0u64, abort: 0u64, last_too_large: false })
     defer std.sync.Shared.release_mutex(move counts_ok)
     let ok_2xx = try {
         provide {
@@ -1596,7 +1601,7 @@ test "IdempotencyWithStore skips abort after complete and aborts on non-2xx" {
         assert c.acquire == 1u64 && c.complete == 1u64 && c.abort == 0u64
     }
 
-    let counts_big = std.sync.Shared.new_mutex(StoreSpyCounts { acquire: 0u64, complete: 0u64, abort: 0u64 })
+    let counts_big = std.sync.Shared.new_mutex(StoreSpyCounts { acquire: 0u64, complete: 0u64, abort: 0u64, last_too_large: false })
     defer std.sync.Shared.release_mutex(move counts_big)
     let ok_big = try {
         provide {
@@ -1630,10 +1635,10 @@ test "IdempotencyWithStore skips abort after complete and aborts on non-2xx" {
     }
     assert ok_big
     std.sync.Shared.with_mutex(counts_big) { c =>
-        assert c.acquire == 1u64 && c.complete == 1u64 && c.abort == 0u64
+        assert c.acquire == 1u64 && c.complete == 1u64 && c.abort == 0u64 && c.last_too_large
     }
 
-    let counts_err = std.sync.Shared.new_mutex(StoreSpyCounts { acquire: 0u64, complete: 0u64, abort: 0u64 })
+    let counts_err = std.sync.Shared.new_mutex(StoreSpyCounts { acquire: 0u64, complete: 0u64, abort: 0u64, last_too_large: false })
     defer std.sync.Shared.release_mutex(move counts_err)
     let ok_500 = try {
         provide {
@@ -1647,9 +1652,9 @@ test "IdempotencyWithStore skips abort after complete and aborts on non-2xx" {
             let r = idem_build_raw_req(
                 http.Method.Post,
                 "/fail",
-                "{}",
+                "",
                 std.bytes.of_str("Content-Type: application/json\r\nIdempotency-Key: spy-fail\r\n").view_of(),
-                [],
+                std.bytes.of_str("{}").view_of(),
                 true,
                 "/fail"
             )
