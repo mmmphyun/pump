@@ -11,7 +11,7 @@ from typing import Dict
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 BENCH_TOKEN = "pump-bench-bearer-token-2026"
 REQ_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
@@ -41,6 +41,14 @@ class TokenBucket:
 class TaskInput(BaseModel):
     title: str = Field(min_length=1, max_length=120)
     priority: int = Field(ge=1, le=5)
+
+    @field_validator("title")
+    @classmethod
+    def title_must_not_be_blank(cls, v: str) -> str:
+        # 공백 전용 제목을 거부해 pump Validator.trimmed_non_empty 규칙과 일치시킨다.
+        if not v.strip():
+            raise ValueError("title must not be blank")
+        return v
 
 
 limiter = TokenBucket(rate_per_sec=1_000_000.0, burst=1_000_000.0)

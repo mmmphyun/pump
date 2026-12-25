@@ -38,7 +38,6 @@ function sendProblem(res, status, title, detail, extraHeaders = {}) {
 
 const app = express();
 app.disable("x-powered-by");
-app.use(express.json({ limit: "1mb" }));
 
 app.use((req, res, next) => {
   const rawId = req.get("x-request-id");
@@ -80,6 +79,20 @@ app.use((req, res, next) => {
     return;
   }
   next();
+});
+
+// 미인증 요청이 JSON 본문 파싱 비용을 소모하지 않도록 인증·레이트리밋 뒤에 배치한다.
+app.use(express.json({ limit: "1mb" }));
+app.use((err, _req, res, next) => {
+  if (err && err.type === "entity.too.large") {
+    sendProblem(res, 413, "Payload Too Large", "request body too large");
+    return;
+  }
+  if (err && (err.type === "entity.parse.failed" || err instanceof SyntaxError)) {
+    sendProblem(res, 400, "Bad Request", "malformed json body");
+    return;
+  }
+  next(err);
 });
 
 app.get("/healthz", (_req, res) => {
