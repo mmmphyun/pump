@@ -1450,7 +1450,7 @@ test "21. standalone Idempotency bypasses 404 and 405 without polluting store" {
     }
 }
 
-test "IdempotencyWithStore replays via InMemoryIdempotencyState.InMemory and rejects payload mismatch" {
+test "IdempotencyWithStore replays via IdempotencyStore.InMemory and rejects payload mismatch" {
     let ok = try {
         provide {
             IdemTestClock
@@ -1464,9 +1464,9 @@ test "IdempotencyWithStore replays via InMemoryIdempotencyState.InMemory and rej
             let r1 = idem_build_raw_req(
                 http.Method.Post,
                 "/orders",
-                "{\"item\":\"book\"}",
+                "",
                 std.bytes.of_str("Content-Type: application/json\r\nIdempotency-Key: store-k1\r\n").view_of(),
-                [],
+                std.bytes.of_str("{\"item\":\"book\"}").view_of(),
                 true,
                 "/orders"
             )
@@ -1477,9 +1477,9 @@ test "IdempotencyWithStore replays via InMemoryIdempotencyState.InMemory and rej
             let r2 = idem_build_raw_req(
                 http.Method.Post,
                 "/orders",
-                "{\"item\":\"book\"}",
+                "",
                 std.bytes.of_str("Content-Type: application/json\r\nIdempotency-Key: store-k1\r\n").view_of(),
-                [],
+                std.bytes.of_str("{\"item\":\"book\"}").view_of(),
                 true,
                 "/orders"
             )
@@ -1490,9 +1490,9 @@ test "IdempotencyWithStore replays via InMemoryIdempotencyState.InMemory and rej
             let r3 = idem_build_raw_req(
                 http.Method.Post,
                 "/orders",
-                "{\"item\":\"pen\"}",
+                "",
                 std.bytes.of_str("Content-Type: application/json\r\nIdempotency-Key: store-k1\r\n").view_of(),
-                [],
+                std.bytes.of_str("{\"item\":\"pen\"}").view_of(),
                 true,
                 "/orders"
             )
@@ -1574,9 +1574,9 @@ test "IdempotencyWithStore skips abort after complete and aborts on non-2xx" {
             let r = idem_build_raw_req(
                 http.Method.Post,
                 "/orders",
-                "{\"item\":\"book\"}",
+                "",
                 std.bytes.of_str("Content-Type: application/json\r\nIdempotency-Key: spy-ok\r\n").view_of(),
-                [],
+                std.bytes.of_str("{\"item\":\"book\"}").view_of(),
                 true,
                 "/orders"
             )
@@ -1593,6 +1593,43 @@ test "IdempotencyWithStore skips abort after complete and aborts on non-2xx" {
     }
     assert ok_2xx
     std.sync.Shared.with_mutex(counts_ok) { c =>
+        assert c.acquire == 1u64 && c.complete == 1u64 && c.abort == 0u64
+    }
+
+    let counts_big = std.sync.Shared.new_mutex(StoreSpyCounts { acquire: 0u64, complete: 0u64, abort: 0u64 })
+    defer std.sync.Shared.release_mutex(move counts_big)
+    let ok_big = try {
+        provide {
+            IdemTestClock
+            RequestCtx.Slot
+            IdemAppCtl.Slot
+            IdemTestApp
+            SpyIdempotencyStore(counts_big)
+            IdempotencyWithStore(IdempotencyConfig { max_cached_body_bytes: 1u64 })
+        } {
+            RequestCtx.set_principal(Principal { subject: "spy-user" })
+            let r = idem_build_raw_req(
+                http.Method.Post,
+                "/orders",
+                "",
+                std.bytes.of_str("Content-Type: application/json\r\nIdempotency-Key: spy-big\r\n").view_of(),
+                std.bytes.of_str("{\"item\":\"book\"}").view_of(),
+                true,
+                "/orders"
+            )
+            assert http.App.handle(mut r).status == 201u16
+        }
+        true
+    } catch {
+        IdempotencyConfigError.InvalidHeaderName
+        | IdempotencyConfigError.ZeroMaxKeyLen
+        | IdempotencyConfigError.ZeroTtl
+        | IdempotencyConfigError.ZeroMaxEntries
+        | IdempotencyConfigError.ZeroMaxPerPrincipal
+        | IdempotencyConfigError.ZeroMaxTotalBytes => false
+    }
+    assert ok_big
+    std.sync.Shared.with_mutex(counts_big) { c =>
         assert c.acquire == 1u64 && c.complete == 1u64 && c.abort == 0u64
     }
 
@@ -1631,4 +1668,29 @@ test "IdempotencyWithStore skips abort after complete and aborts on non-2xx" {
     std.sync.Shared.with_mutex(counts_err) { c =>
         assert c.acquire == 1u64 && c.complete == 0u64 && c.abort == 1u64
     }
+}
+
+test "IdempotencyStore.InMemory fails closed with Unavailable503 when policy ttl_ns is zero" {
+    let ok = try {
+        provide { IdempotencyStore.InMemory(IdempotencyConfig {}) } {
+            let scope = IdempotencyScope {
+                tenant_id: .None
+                subject: "zero-ttl-user"
+                method: http.Method.Post
+                route_pattern: "/orders"
+                key: "k-zero"
+            }
+            let zero_policy = IdempotencyStorePolicy { ttl_ns: 0u64, inflight_lease_ns: 0u64 }
+            assert IdempotencyStore.acquire(scope, [0u8; 32], 1u64, 100u64, zero_policy) is .Unavailable503
+        }
+        true
+    } catch {
+        IdempotencyConfigError.InvalidHeaderName
+        | IdempotencyConfigError.ZeroMaxKeyLen
+        | IdempotencyConfigError.ZeroTtl
+        | IdempotencyConfigError.ZeroMaxEntries
+        | IdempotencyConfigError.ZeroMaxPerPrincipal
+        | IdempotencyConfigError.ZeroMaxTotalBytes => false
+    }
+    assert ok
 }

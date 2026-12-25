@@ -1190,6 +1190,9 @@ pub layer IdempotencyStore.InMemory(config: IdempotencyConfig): IdempotencyStore
         now_ns: u64,
         policy: IdempotencyStorePolicy
     ) -> IdempotencyAcquireResult {
+        if policy.ttl_ns == 0u64 {
+            return IdempotencyAcquireResult.Unavailable503
+        }
         let eff_cfg = ValidatedConfig {
             header_name: cfg.header_name.clone()
             eff_max_key_len: cfg.eff_max_key_len
@@ -1221,6 +1224,9 @@ pub layer IdempotencyStore.InMemory(config: IdempotencyConfig): IdempotencyStore
         completed_ns: u64,
         policy: IdempotencyStorePolicy
     ) {
+        if policy.ttl_ns == 0u64 {
+            return
+        }
         let eff_cfg = ValidatedConfig {
             header_name: cfg.header_name.clone()
             eff_max_key_len: cfg.eff_max_key_len
