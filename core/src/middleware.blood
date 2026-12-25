@@ -120,31 +120,24 @@ priv fn build_request_id_header_prefix(config: RequestIdConfig) -> str {
     out
 }
 
-/// 응답 헤더 문자열에 `name`(ASCII 대소문자 무시) 헤더가 이미 있는지 힙 할당 없이 스캔한다.
+/// 응답 헤더 문자열에 `name`(ASCII 대소문자 무시) 헤더가 이미 있는지 `next_raw_header_line`으로 엄격 스캔한다.
 ///
-/// 비정상 줄이 발견되면 안전하게 `true`를 반환해 `res.with_header` 폴백을 사용한다.
+/// 종단 CRLF 누락, 단독 CR/LF, 내부 빈 줄, 비-`tchar` 헤더명 등 비정상 줄이 발견되면
+/// 안전하게 `true`를 반환해 `res.with_header` 폴백을 사용한다.
 priv fn has_response_header(headers: str, name: str) -> bool {
     let raw: [u8] = headers
     let end: u64 = raw.len()
     loop (at: u64 = 0u64) {
-        if at >= end {
-            return false
+        match next_raw_header_line(raw, at, end) {
+            .Done => return false
+            .Malformed => return true
+            .Line(line) => {
+                if std.bytes.eq_ignore_ascii_case(raw, line.name_start, line.name_end, name) {
+                    return true
+                }
+                continue(line.next_at)
+            }
         }
-        let lf: u64 = std.bytes.find_byte(raw, at, end, 10u8)
-        let line_end: u64 = if lf < end && lf > at && raw[lf - 1u64] == 13u8 {
-            lf - 1u64
-        } else {
-            lf
-        }
-        let next_at: u64 = if lf < end { lf + 1u64 } else { end }
-        let colon: u64 = std.bytes.find_byte(raw, at, line_end, 58u8)
-        if colon == at || colon >= line_end {
-            return true
-        }
-        if std.bytes.eq_ignore_ascii_case(raw, at, colon, name) {
-            return true
-        }
-        continue(next_at)
     }
 }
 
@@ -279,31 +272,24 @@ priv fn is_configured_security_header(
         || (config.csp is .Some(_) && std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-security-policy"))
 }
 
-/// 응답 헤더 문자열에 설정된 보안 헤더가 하나라도 포함되어 있는지 힙 할당 없이 스캔한다.
+/// 응답 헤더 문자열에 설정된 보안 헤더가 하나라도 있는지 `next_raw_header_line`으로 엄격 스캔한다.
 ///
-/// 비정상 줄(콜론 누락·빈 줄)이 보이면 안전하게 `true`를 반환해 `set_header_if_absent` 폴백을 태운다.
+/// 종단 CRLF 누락, 단독 CR/LF, 내부 빈 줄, 비-`tchar` 헤더명 등 비정상 줄이 보이면
+/// 안전하게 `true`를 반환해 `set_header_if_absent` 폴백을 태운다.
 priv fn has_any_security_header(headers: str, config: SecurityHeadersConfig) -> bool {
     let raw: [u8] = headers
     let end: u64 = raw.len()
     loop (at: u64 = 0u64) {
-        if at >= end {
-            return false
+        match next_raw_header_line(raw, at, end) {
+            .Done => return false
+            .Malformed => return true
+            .Line(line) => {
+                if is_configured_security_header(raw, line.name_start, line.name_end, config) {
+                    return true
+                }
+                continue(line.next_at)
+            }
         }
-        let lf: u64 = std.bytes.find_byte(raw, at, end, 10u8)
-        let line_end: u64 = if lf < end && lf > at && raw[lf - 1u64] == 13u8 {
-            lf - 1u64
-        } else {
-            lf
-        }
-        let next_at: u64 = if lf < end { lf + 1u64 } else { end }
-        let colon: u64 = std.bytes.find_byte(raw, at, line_end, 58u8)
-        if colon == at || colon >= line_end {
-            return true
-        }
-        if is_configured_security_header(raw, at, colon, config) {
-            return true
-        }
-        continue(next_at)
     }
 }
 
@@ -467,7 +453,7 @@ priv fn check_body_limit(req: http.Request, max_bytes: u64) -> Option<http.Respo
     let cl_count: u64 = 0u64
     let cl_val_start: u64 = 0u64
     let cl_val_end: u64 = 0u64
-    let has_te: bool = false
+    let te_count: u64 = 0u64
     loop (at: u64 = start) {
         match next_raw_header_line(raw, at, end) {
             .Done => break
@@ -475,14 +461,25 @@ priv fn check_body_limit(req: http.Request, max_bytes: u64) -> Option<http.Respo
             .Line(line) => {
                 if std.bytes.eq_ignore_ascii_case(raw, line.name_start, line.name_end, "content-length") {
                     cl_count += 1u64
-                    if cl_count > 1u64 || has_te || req.head.chunked {
+                    if cl_count > 1u64 || te_count > 0u64 || req.head.chunked {
                         return .Some(http.Response.status_problem(400u16))
                     }
                     cl_val_start = line.val_start
                     cl_val_end = line.val_end
                 } else if std.bytes.eq_ignore_ascii_case(raw, line.name_start, line.name_end, "transfer-encoding") {
-                    has_te = true
-                    if cl_count >= 1u64 {
+                    te_count += 1u64
+                    if te_count > 1u64 || cl_count >= 1u64 {
+                        return .Some(http.Response.status_problem(400u16))
+                    }
+                    let ts: u64 = line.val_start
+                    while ts < line.val_end && (raw[ts] == ' ' || raw[ts] == '\t') {
+                        ts += 1u64
+                    }
+                    let te: u64 = line.val_end
+                    while te > ts && (raw[te - 1u64] == ' ' || raw[te - 1u64] == '\t') {
+                        te -= 1u64
+                    }
+                    if !std.bytes.eq_ignore_ascii_case(raw, ts, te, "chunked") {
                         return .Some(http.Response.status_problem(400u16))
                     }
                 }
@@ -490,7 +487,8 @@ priv fn check_body_limit(req: http.Request, max_bytes: u64) -> Option<http.Respo
             }
         }
     }
-    if cl_count == 0u64 && ((has_te && !req.head.chunked) || ((has_te || req.head.chunked) && req.head.content_length > 0u64)) {
+    let has_te: bool = te_count > 0u64
+    if cl_count == 0u64 && (has_te != req.head.chunked || req.head.content_length > 0u64) {
         return .Some(http.Response.status_problem(400u16))
     }
     if cl_count == 1u64 {

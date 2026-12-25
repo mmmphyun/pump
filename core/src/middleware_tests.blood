@@ -1279,3 +1279,49 @@ test "SecurityHeaders fast path preserves existing unrelated headers without dup
         assert res.header("Strict-Transport-Security") == .Some("max-age=31536000; includeSubDomains")
     }
 }
+
+test "Fast-path response header scanners fall back on malformed lines and check_body_limit rejects TE/CL mismatches" {
+    let sec_cfg = SecurityHeadersConfig {}
+    assert has_any_security_header("X-Foo: bar", sec_cfg)
+    assert has_any_security_header("X-Foo: bar\rX-Frame-Options: ALLOW\r\n", sec_cfg)
+    assert has_any_security_header("X-Foo: bar\n", sec_cfg)
+    assert has_any_security_header("X-Frame-Options\t: \r\n", sec_cfg)
+    assert !has_any_security_header("X-Foo: bar\r\n", sec_cfg)
+
+    assert has_response_header("X-Foo: bar", "X-Request-Id")
+    assert has_response_header("X-Foo: bar\rX-Request-Id: spoof\r\n", "X-Request-Id")
+    assert has_response_header("X-Foo: bar\n", "X-Request-Id")
+    assert has_response_header("X-Request-Id : spoof\r\n", "X-Request-Id")
+    assert !has_response_header("X-Foo: bar\r\n", "X-Request-Id")
+
+    assert build_request_id_header_prefix(RequestIdConfig { response_header: "" }) == ""
+    assert build_request_id_header_prefix(RequestIdConfig { response_header: "Bad Header" }) == ""
+    assert build_request_id_header_prefix(RequestIdConfig { response_header: "Content-Type" }) == ""
+    assert build_request_id_header_prefix(RequestIdConfig { response_header: "X-Req-Id" }) == "X-Req-Id: "
+
+    let no_cl_nonzero = build_raw_request(http.Method.Post, "/echo", "", "", 5u64, false)
+    assert check_body_limit(no_cl_nonzero, 1024u64) is .Some(res) && res.status == 400u16
+
+    let no_te_chunked = build_raw_request(http.Method.Post, "/echo", "", "", 0u64, true)
+    assert check_body_limit(no_te_chunked, 1024u64) is .Some(res) && res.status == 400u16
+
+    let dup_te = build_raw_request(
+        http.Method.Post,
+        "/echo",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+        "",
+        0u64,
+        true
+    )
+    assert check_body_limit(dup_te, 1024u64) is .Some(res) && res.status == 400u16
+
+    let non_chunked_te = build_raw_request(
+        http.Method.Post,
+        "/echo",
+        "Transfer-Encoding: gzip\r\n",
+        "",
+        0u64,
+        true
+    )
+    assert check_body_limit(non_chunked_te, 1024u64) is .Some(res) && res.status == 400u16
+}
