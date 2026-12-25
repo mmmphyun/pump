@@ -16,6 +16,9 @@ namespace pump.jwt
 pub const MAX_JWT_KEYS: u64 = 32u64
 
 /// 허용할 컴팩트 JWS 토큰 최대 바이트 길이(16 KiB).
+///
+/// 주의: `pump.AuthGuard` 경유 시 `pump.MAX_CREDENTIAL_LEN`(4096)이 먼저 적용되므로
+/// HTTP 헤더 인증에서는 4096바이트 초과 토큰이 사전 차단된다.
 pub const MAX_JWT_TOKEN_BYTES: u64 = 16_384u64
 
 /// `sub` 클레임 최대 바이트 길이.
@@ -244,7 +247,7 @@ priv fn validate_claim_items(items: Vec<str>, max_count: u64) -> Option<Vec<str>
     let out: Vec<str> = []
     for i in 0u64..items.len() {
         let item = items[i]
-        if item.is_empty() || item.len() > MAX_JWT_CLAIM_ITEM_BYTES || has_ascii_control(item) {
+        if item.trim().is_empty() || item.len() > MAX_JWT_CLAIM_ITEM_BYTES || has_ascii_control(item) {
             return .None
         }
         out.push(item.clone())
@@ -284,18 +287,24 @@ priv fn append_oauth_scope_str(mut out: Vec<str>, scope_str: str, max_scopes: u6
     true
 }
 
-/// 검증된 JWT 페이로드를 길이·개수·제어 문자 상한을 확인한 `pump.Principal`로 변환한다.
+/// 검증된 JWT 페이로드를 길이·개수·제어 문자·앞뒤 공백 상한을 확인한 `pump.Principal`로 변환한다.
 priv fn claims_to_principal(
     payload: PumpJwtClaims,
     max_roles: u64,
     max_scopes: u64
 ) -> Result<pump.Principal, pump.AuthFailure> {
-    if payload.sub.trim().is_empty() || payload.sub.len() > MAX_JWT_SUB_BYTES || has_ascii_control(payload.sub) {
+    if payload.sub.trim().is_empty()
+        || payload.sub.trim().len() != payload.sub.len()
+        || payload.sub.len() > MAX_JWT_SUB_BYTES
+        || has_ascii_control(payload.sub) {
         return .Err(pump.AuthFailure.InvalidCredentials)
     }
     let tenant_id: Option<str> = match payload.tenant_id {
         .Some(tid) => {
-            if tid.trim().is_empty() || tid.len() > MAX_JWT_TENANT_BYTES || has_ascii_control(tid) {
+            if tid.trim().is_empty()
+                || tid.trim().len() != tid.len()
+                || tid.len() > MAX_JWT_TENANT_BYTES
+                || has_ascii_control(tid) {
                 return .Err(pump.AuthFailure.InvalidCredentials)
             }
             .Some(tid.clone())
