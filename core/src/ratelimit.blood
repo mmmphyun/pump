@@ -87,15 +87,21 @@ priv fn resolve_rate_limit_key(req: http.Request, key_cfg: RateLimitKey) -> Resu
         }
         // 미인증(401)과 테넌트 누락 인증 주체(400)를 구분하면서도 roles/scopes 복제는 피한다.
         .PrincipalTenant => match move RequestCtx.principal_subject() {
-            .Some(_) => match move RequestCtx.principal_tenant_id() {
-                .Some(tid) => {
-                    if tid.len() == 0u64 {
-                        .Err(http.Response.status_problem(400u16))
-                    } else {
-                        .Ok(tid)
+            .Some(sub) => {
+                if sub.len() == 0u64 {
+                    .Err(http.Response.status_problem(401u16))
+                } else {
+                    match move RequestCtx.principal_tenant_id() {
+                        .Some(tid) => {
+                            if tid.len() == 0u64 {
+                                .Err(http.Response.status_problem(400u16))
+                            } else {
+                                .Ok(tid)
+                            }
+                        }
+                        .None => .Err(http.Response.status_problem(400u16))
                     }
                 }
-                .None => .Err(http.Response.status_problem(400u16))
             }
             .None => .Err(http.Response.status_problem(401u16))
         }

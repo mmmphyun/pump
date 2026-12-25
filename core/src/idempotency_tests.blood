@@ -686,7 +686,7 @@ test "9. max_total_bytes and max_entries_per_principal return 503 and preserve o
         key: "a1"
     }
     match acquire_idempotency_slot(vcfg, store, move alice_retry, fp, std.sync.next_unique_id(), 1001u64) {
-        .Replay(res) => assert idem_body_str(res) == "alice-ok"
+        .Replay(cached) => assert idem_body_str(build_replay_response(move cached)) == "alice-ok"
         _ => assert false
     }
 
@@ -804,7 +804,7 @@ test "11. stale InFlight reclaim with ABA token guard blocks late commit and lat
         key: "aba"
     }
     match acquire_idempotency_slot(vcfg, store, move s4, fp, std.sync.next_unique_id(), 1120u64) {
-        .Replay(res) => assert idem_body_str(res) == "fresh"
+        .Replay(cached) => assert idem_body_str(build_replay_response(move cached)) == "fresh"
         _ => assert false
     }
 }
@@ -831,7 +831,7 @@ test "12. 2-pass prune handles index 0 expired with target at end, last expired,
     // now=1100 -> index 0 제거 후 swap_remove로 index 1이 index 0으로 이동해도 k1이 정확히 매칭된다.
     let q1 = IdempotencyScopeKey { tenant_id: .None, subject: "u", method: http.Method.Post, route_pattern: "/orders", key: "k1" }
     match acquire_idempotency_slot(vcfg, store, move q1, fp, std.sync.next_unique_id(), 1100u64) {
-        .Replay(res) => assert idem_body_str(res) == "keep"
+        .Replay(cached) => assert idem_body_str(build_replay_response(move cached)) == "keep"
         _ => assert false
     }
 
@@ -1007,5 +1007,445 @@ test "15. full middleware composition, all 4 Body variants, and IdempotencyConfi
         )
         assert get1.status() == 201u16
         assert IdemAppCtl.count() == 2u64
+    }
+}
+
+/// 저장소의 `used_bytes`가 실제 슬롯 `approx_bytes` 합계와 정확히 일치하는지 검증한다.
+priv fn assert_store_used_bytes_invariant(
+    store_mutex: std.sync.Shared<std.sync.Mutex<IdempotencyStore>>
+) -> u64 {
+    std.sync.Shared.with_mutex(store_mutex) { mut store =>
+        let sum: u64 = 0u64
+        for i in 0..store.slots.len() {
+            sum = saturating_add(sum, store.slots[i].approx_bytes)
+        }
+        assert store.used_bytes == sum
+        sum
+    }
+}
+
+/// 저장소 내 현재 슬롯 개수를 반환한다.
+priv fn store_slots_count(
+    store_mutex: std.sync.Shared<std.sync.Mutex<IdempotencyStore>>
+) -> u64 {
+    std.sync.Shared.with_mutex(store_mutex) { mut store =>
+        store.slots.len()
+    }
+}
+
+test "16. scope_bytes exceeding max_total_bytes returns 503 and preserves User A cache" {
+    let fp = request_fingerprint(idem_build_post("/orders", "", "", "a", "/orders"))
+    let alice_scope = IdempotencyScopeKey {
+        tenant_id: .Some("tA")
+        subject: "alice"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "a1"
+    }
+    let alice_resp = CachedResponse {
+        status: 201u16
+        content_type: ""
+        headers: ""
+        body: CachedBody.Text("alice-ok")
+    }
+    // alice 슬롯(scope + body)만 정확히 들어가고 긴 key 요청은 scope_bytes > max_total_bytes가 된다.
+    let alice_total = saturating_add(scope_approx_bytes(alice_scope), cached_response_bytes(alice_resp))
+    let bob_long_key = idem_repeat_k(128u64)
+    let bob_scope = IdempotencyScopeKey {
+        tenant_id: .Some("tB")
+        subject: "bob"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: bob_long_key.clone()
+    }
+    assert scope_approx_bytes(bob_scope) > alice_total
+
+    let vcfg = validate_idempotency_config(IdempotencyConfig {
+        max_entries: 8u64
+        max_entries_per_principal: 4u64
+        max_total_bytes: alice_total
+    }) catch { _ => {
+        assert false
+        return
+    } }
+    let store = init_idempotency_store()
+    defer std.sync.Shared.release_mutex(move store)
+
+    let tok_a = std.sync.next_unique_id()
+    assert (acquire_idempotency_slot(vcfg, store, move alice_scope, fp, tok_a, 1000u64) is .Proceed)
+    commit_idempotency_slot(vcfg, store, tok_a, fp, CompletedEntry.Cached(move alice_resp), 1000u64)
+    let used_before = assert_store_used_bytes_invariant(store)
+
+    // bob의 단일 슬롯 메타데이터가 전역 예산을 초과하면 퇴거 없이 즉시 503이다.
+    assert (acquire_idempotency_slot(vcfg, store, move bob_scope, fp, std.sync.next_unique_id(), 1001u64) is .ServiceUnavailable503)
+    assert assert_store_used_bytes_invariant(store) == used_before
+    assert store_slots_count(store) == 1u64
+
+    let alice_retry = IdempotencyScopeKey {
+        tenant_id: .Some("tA")
+        subject: "alice"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "a1"
+    }
+    match acquire_idempotency_slot(vcfg, store, move alice_retry, fp, std.sync.next_unique_id(), 1002u64) {
+        .Replay(cached) => {
+            let res = build_replay_response(move cached)
+            assert res.header(IDEMPOTENCY_REPLAYED_HEADER) == .Some("true")
+            assert idem_body_str(res) == "alice-ok"
+        }
+        _ => assert false
+    }
+}
+
+test "17. extra_bytes exceeding max_total_bytes stores tombstone (409) and preserves User A cache" {
+    let fp = request_fingerprint(idem_build_post("/orders", "", "", "a", "/orders"))
+    let fp_other = request_fingerprint(idem_build_post("/orders", "", "", "b", "/orders"))
+    let alice_scope = IdempotencyScopeKey {
+        tenant_id: .Some("tA")
+        subject: "alice"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "a1"
+    }
+    let bob_scope = IdempotencyScopeKey {
+        tenant_id: .Some("tB")
+        subject: "bob"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "b1"
+    }
+    let alice_resp = CachedResponse {
+        status: 201u16
+        content_type: ""
+        headers: ""
+        body: CachedBody.Text("alice-ok")
+    }
+    let max_budget = saturating_add(
+        saturating_add(scope_approx_bytes(alice_scope), cached_response_bytes(alice_resp)),
+        scope_approx_bytes(bob_scope)
+    )
+    let bob_big_body = idem_repeat_k(max_budget + 32u64)
+    let bob_resp = CachedResponse {
+        status: 201u16
+        content_type: ""
+        headers: ""
+        body: CachedBody.Text(bob_big_body)
+    }
+    assert cached_response_bytes(bob_resp) > max_budget
+
+    let vcfg = validate_idempotency_config(IdempotencyConfig {
+        max_entries: 8u64
+        max_entries_per_principal: 4u64
+        max_cached_body_bytes: 4096u64
+        max_total_bytes: max_budget
+    }) catch { _ => {
+        assert false
+        return
+    } }
+    let store = init_idempotency_store()
+    defer std.sync.Shared.release_mutex(move store)
+
+    let tok_a = std.sync.next_unique_id()
+    assert (acquire_idempotency_slot(vcfg, store, move alice_scope, fp, tok_a, 1000u64) is .Proceed)
+    commit_idempotency_slot(vcfg, store, tok_a, fp, CompletedEntry.Cached(move alice_resp), 1000u64)
+
+    let tok_b = std.sync.next_unique_id()
+    assert (acquire_idempotency_slot(vcfg, store, move bob_scope, fp, tok_b, 1001u64) is .Proceed)
+    let used_before_commit = assert_store_used_bytes_invariant(store)
+    commit_idempotency_slot(vcfg, store, tok_b, fp, CompletedEntry.Cached(move bob_resp), 1002u64)
+
+    // extra_bytes > max_total_bytes이므로 바이트 증가 없이 tombstone만 저장한다.
+    assert assert_store_used_bytes_invariant(store) == used_before_commit
+    assert store_slots_count(store) == 2u64
+
+    let bob_retry = IdempotencyScopeKey {
+        tenant_id: .Some("tB")
+        subject: "bob"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "b1"
+    }
+    assert (acquire_idempotency_slot(vcfg, store, move bob_retry, fp, std.sync.next_unique_id(), 1003u64) is .Conflict409)
+
+    let bob_diff = IdempotencyScopeKey {
+        tenant_id: .Some("tB")
+        subject: "bob"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "b1"
+    }
+    assert (acquire_idempotency_slot(vcfg, store, move bob_diff, fp_other, std.sync.next_unique_id(), 1003u64) is .Mismatch422)
+
+    let alice_retry = IdempotencyScopeKey {
+        tenant_id: .Some("tA")
+        subject: "alice"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "a1"
+    }
+    match acquire_idempotency_slot(vcfg, store, move alice_retry, fp, std.sync.next_unique_id(), 1003u64) {
+        .Replay(cached) => assert idem_body_str(build_replay_response(move cached)) == "alice-ok"
+        _ => assert false
+    }
+
+    // 미들웨어 경유: Location 허용 헤더가 예산을 초과해 extra_bytes > max_total_bytes를 만들면
+    // 원 응답 201 반환, 재시도 409, alice 캐시 유지.
+    let mw_exact = IdempotencyConfig {
+        max_cached_body_bytes: 4096u64
+        max_total_bytes: 200u64
+    }
+    provide { IdemTestClock, RequestCtx.Slot, IdemAppCtl.Slot, IdemTestApp, Idempotency(mw_exact) } {
+        // Location 허용 헤더가 200바이트를 초과해 extra_bytes > max_total_bytes를 만든다.
+        RequestCtx.set_principal(Principal { subject: "a", tenant_id: .Some("tA") })
+        IdemAppCtl.set_next_body_mode(1u8)
+        IdemAppCtl.set_next_extra_headers("")
+        let a1 = idem_build_post("/orders", "", "Idempotency-Key: a\r\n", "", "/orders")
+        assert http.App.handle(mut a1).status == 201u16
+
+        RequestCtx.set_principal(Principal { subject: "b", tenant_id: .Some("tB") })
+        let loc_pad = idem_repeat_k(220u64)
+        IdemAppCtl.set_next_extra_headers("Location: /$loc_pad\r\n")
+        let b1 = idem_build_post("/orders", "", "Idempotency-Key: b\r\n", "", "/orders")
+        let res_b1 = http.App.handle(mut b1)
+        assert res_b1.status == 201u16
+
+        let b2 = idem_build_post("/orders", "", "Idempotency-Key: b\r\n", "", "/orders")
+        assert http.App.handle(mut b2).status == 409u16
+
+        RequestCtx.set_principal(Principal { subject: "a", tenant_id: .Some("tA") })
+        let a2 = idem_build_post("/orders", "", "Idempotency-Key: a\r\n", "", "/orders")
+        let res_a2 = http.App.handle(mut a2)
+        assert res_a2.status == 201u16
+        assert res_a2.header(IDEMPOTENCY_REPLAYED_HEADER) == .Some("true")
+        assert IdemAppCtl.count() == 2u64
+    }
+}
+
+test "18. principal hitting max_entries or max_total_bytes evicts only own oldest Completed entry" {
+    let fp = request_fingerprint(idem_build_post("/orders", "", "", "v", "/orders"))
+    // Case A: max_entries 포화 시 전역 가장 오래된 alice(seq=0)는 보존하고 bob의 b1(seq=1)만 퇴거한다.
+    let vcfg_entries = validate_idempotency_config(IdempotencyConfig {
+        max_entries: 3u64
+        max_entries_per_principal: 3u64
+        max_total_bytes: 4096u64
+    }) catch { _ => {
+        assert false
+        return
+    } }
+    let store_e = init_idempotency_store()
+    defer std.sync.Shared.release_mutex(move store_e)
+
+    let a1 = IdempotencyScopeKey { tenant_id: .Some("tA"), subject: "alice", method: http.Method.Post, route_pattern: "/orders", key: "a1" }
+    let b1 = IdempotencyScopeKey { tenant_id: .Some("tB"), subject: "bob", method: http.Method.Post, route_pattern: "/orders", key: "b1" }
+    let b2 = IdempotencyScopeKey { tenant_id: .Some("tB"), subject: "bob", method: http.Method.Post, route_pattern: "/orders", key: "b2" }
+    let b3 = IdempotencyScopeKey { tenant_id: .Some("tB"), subject: "bob", method: http.Method.Post, route_pattern: "/orders", key: "b3" }
+    let ta1 = std.sync.next_unique_id()
+    let tb1 = std.sync.next_unique_id()
+    let tb2 = std.sync.next_unique_id()
+    let tb3 = std.sync.next_unique_id()
+    assert (acquire_idempotency_slot(vcfg_entries, store_e, move a1, fp, ta1, 1000u64) is .Proceed)
+    commit_idempotency_slot(vcfg_entries, store_e, ta1, fp, CompletedEntry.Cached(CachedResponse { status: 201u16, content_type: "", headers: "", body: CachedBody.Text("alice-ok") }), 1000u64)
+    assert (acquire_idempotency_slot(vcfg_entries, store_e, move b1, fp, tb1, 1001u64) is .Proceed)
+    commit_idempotency_slot(vcfg_entries, store_e, tb1, fp, CompletedEntry.Cached(CachedResponse { status: 201u16, content_type: "", headers: "", body: CachedBody.Text("bob-1") }), 1001u64)
+    assert (acquire_idempotency_slot(vcfg_entries, store_e, move b2, fp, tb2, 1002u64) is .Proceed)
+    commit_idempotency_slot(vcfg_entries, store_e, tb2, fp, CompletedEntry.Cached(CachedResponse { status: 201u16, content_type: "", headers: "", body: CachedBody.Text("bob-2") }), 1002u64)
+
+    // b3 획득 시 전역 3슬롯이 가득 차 있으나 bob의 가장 오래된 b1만 퇴거된다.
+    assert (acquire_idempotency_slot(vcfg_entries, store_e, move b3, fp, tb3, 1003u64) is .Proceed)
+    commit_idempotency_slot(vcfg_entries, store_e, tb3, fp, CompletedEntry.Cached(CachedResponse { status: 201u16, content_type: "", headers: "", body: CachedBody.Text("bob-3") }), 1003u64)
+    let _ = assert_store_used_bytes_invariant(store_e)
+    assert store_slots_count(store_e) == 3u64
+
+    let q_a1 = IdempotencyScopeKey { tenant_id: .Some("tA"), subject: "alice", method: http.Method.Post, route_pattern: "/orders", key: "a1" }
+    match acquire_idempotency_slot(vcfg_entries, store_e, move q_a1, fp, std.sync.next_unique_id(), 1004u64) {
+        .Replay(cached) => assert idem_body_str(build_replay_response(move cached)) == "alice-ok"
+        _ => assert false
+    }
+    let q_b2 = IdempotencyScopeKey { tenant_id: .Some("tB"), subject: "bob", method: http.Method.Post, route_pattern: "/orders", key: "b2" }
+    match acquire_idempotency_slot(vcfg_entries, store_e, move q_b2, fp, std.sync.next_unique_id(), 1004u64) {
+        .Replay(cached) => assert idem_body_str(build_replay_response(move cached)) == "bob-2"
+        _ => assert false
+    }
+    // b1은 이미 퇴거되었으므로 재획득 시 Proceed가 되고 대신 bob의 b2가 퇴거된다.
+    let q_b1 = IdempotencyScopeKey { tenant_id: .Some("tB"), subject: "bob", method: http.Method.Post, route_pattern: "/orders", key: "b1" }
+    assert (acquire_idempotency_slot(vcfg_entries, store_e, move q_b1, fp, std.sync.next_unique_id(), 1005u64) is .Proceed)
+
+    // Case B: max_total_bytes 포화 시 전역 가장 오래된 alice(seq=0)는 보존하고 bob의 본인 Completed만 퇴거한다.
+    let sb_a = IdempotencyScopeKey { tenant_id: .Some("tA"), subject: "alice", method: http.Method.Post, route_pattern: "/orders", key: "a1" }
+    let sb_b1 = IdempotencyScopeKey { tenant_id: .Some("tB"), subject: "bob", method: http.Method.Post, route_pattern: "/orders", key: "b1" }
+    let sb_b2 = IdempotencyScopeKey { tenant_id: .Some("tB"), subject: "bob", method: http.Method.Post, route_pattern: "/orders", key: "b2" }
+    let alice_sz = saturating_add(scope_approx_bytes(sb_a), 8u64)
+    let bob_b1_sz = scope_approx_bytes(sb_b1)
+    let bob_b2_sz = scope_approx_bytes(sb_b2)
+    let tight_budget = saturating_add(alice_sz, bob_b1_sz)
+    assert tight_budget < saturating_add(saturating_add(alice_sz, bob_b1_sz), bob_b2_sz)
+
+    let vcfg_bytes = validate_idempotency_config(IdempotencyConfig {
+        max_entries: 10u64
+        max_entries_per_principal: 10u64
+        max_total_bytes: tight_budget
+    }) catch { _ => {
+        assert false
+        return
+    } }
+    let store_b = init_idempotency_store()
+    defer std.sync.Shared.release_mutex(move store_b)
+
+    let ba = std.sync.next_unique_id()
+    let bb1 = std.sync.next_unique_id()
+    let bb2 = std.sync.next_unique_id()
+    assert (acquire_idempotency_slot(vcfg_bytes, store_b, move sb_a, fp, ba, 1000u64) is .Proceed)
+    commit_idempotency_slot(vcfg_bytes, store_b, ba, fp, CompletedEntry.Cached(CachedResponse { status: 201u16, content_type: "", headers: "", body: CachedBody.Text("alice-ok") }), 1000u64)
+    assert (acquire_idempotency_slot(vcfg_bytes, store_b, move sb_b1, fp, bb1, 1001u64) is .Proceed)
+    commit_idempotency_slot(vcfg_bytes, store_b, bb1, fp, CompletedEntry.Cached(CachedResponse { status: 201u16, content_type: "", headers: "", body: CachedBody.Empty }), 1001u64)
+
+    // b2 획득 시 budget 초과 -> bob의 b1만 퇴거하고 alice는 보존한다.
+    assert (acquire_idempotency_slot(vcfg_bytes, store_b, move sb_b2, fp, bb2, 1002u64) is .Proceed)
+    let _ = assert_store_used_bytes_invariant(store_b)
+    assert store_slots_count(store_b) == 2u64
+
+    let qa_b = IdempotencyScopeKey { tenant_id: .Some("tA"), subject: "alice", method: http.Method.Post, route_pattern: "/orders", key: "a1" }
+    match acquire_idempotency_slot(vcfg_bytes, store_b, move qa_b, fp, std.sync.next_unique_id(), 1003u64) {
+        .Replay(cached) => assert idem_body_str(build_replay_response(move cached)) == "alice-ok"
+        _ => assert false
+    }
+}
+
+test "19. commit_idempotency_slot eviction hits idx == last_idx and preserves used_bytes invariant" {
+    let fp = request_fingerprint(idem_build_post("/orders", "", "", "v", "/orders"))
+    let b1 = IdempotencyScopeKey { tenant_id: .Some("tB"), subject: "bob", method: http.Method.Post, route_pattern: "/orders", key: "b1" }
+    let a1 = IdempotencyScopeKey { tenant_id: .Some("tA"), subject: "alice", method: http.Method.Post, route_pattern: "/orders", key: "a1" }
+    let b2 = IdempotencyScopeKey { tenant_id: .Some("tB"), subject: "bob", method: http.Method.Post, route_pattern: "/orders", key: "b2" }
+    let b1_resp = CachedResponse { status: 201u16, content_type: "", headers: "", body: CachedBody.Text(idem_repeat_k(60u64)) }
+    let a1_resp = CachedResponse { status: 201u16, content_type: "", headers: "", body: CachedBody.Text("alice-keep") }
+    let b2_resp = CachedResponse { status: 201u16, content_type: "", headers: "", body: CachedBody.Text(idem_repeat_k(50u64)) }
+
+    let s_b1 = saturating_add(scope_approx_bytes(b1), cached_response_bytes(b1_resp))
+    let s_a1 = saturating_add(scope_approx_bytes(a1), cached_response_bytes(a1_resp))
+    let s_b2_scope = scope_approx_bytes(b2)
+    let s_b2_extra = cached_response_bytes(b2_resp)
+    // 초기 b1 + a1 + b2_scope는 들어가고, b2_extra를 더하면 b1을 퇴거해야만 들어간다.
+    let budget = saturating_add(saturating_add(s_b1, s_a1), s_b2_scope)
+    assert s_b2_extra <= budget
+    assert saturating_add(saturating_add(s_a1, s_b2_scope), s_b2_extra) <= budget
+
+    let vcfg = validate_idempotency_config(IdempotencyConfig {
+        max_entries: 10u64
+        max_entries_per_principal: 10u64
+        max_total_bytes: budget
+    }) catch { _ => {
+        assert false
+        return
+    } }
+    let store = init_idempotency_store()
+    defer std.sync.Shared.release_mutex(move store)
+
+    // 슬롯 배치: [0]=bob b1(Completed), [1]=alice a1(Completed), [2]=bob b2(InFlight, last_idx=2)
+    let tb1 = std.sync.next_unique_id()
+    let ta1 = std.sync.next_unique_id()
+    let tb2 = std.sync.next_unique_id()
+    assert (acquire_idempotency_slot(vcfg, store, move b1, fp, tb1, 1000u64) is .Proceed)
+    commit_idempotency_slot(vcfg, store, tb1, fp, CompletedEntry.Cached(move b1_resp), 1000u64)
+    assert (acquire_idempotency_slot(vcfg, store, move a1, fp, ta1, 1001u64) is .Proceed)
+    commit_idempotency_slot(vcfg, store, ta1, fp, CompletedEntry.Cached(move a1_resp), 1001u64)
+    assert (acquire_idempotency_slot(vcfg, store, move b2, fp, tb2, 1002u64) is .Proceed)
+    assert store_slots_count(store) == 3u64
+
+    // 커밋 시 ev_idx=0(b1)이 swap_remove되고 idx=2(==last_idx)가 index 0으로 이동한다.
+    commit_idempotency_slot(vcfg, store, tb2, fp, CompletedEntry.Cached(move b2_resp), 1003u64)
+    let expected_sum = saturating_add(saturating_add(s_a1, s_b2_scope), s_b2_extra)
+    assert assert_store_used_bytes_invariant(store) == expected_sum
+    assert store_slots_count(store) == 2u64
+
+    let q_a1 = IdempotencyScopeKey { tenant_id: .Some("tA"), subject: "alice", method: http.Method.Post, route_pattern: "/orders", key: "a1" }
+    match acquire_idempotency_slot(vcfg, store, move q_a1, fp, std.sync.next_unique_id(), 1004u64) {
+        .Replay(cached) => assert idem_body_str(build_replay_response(move cached)) == "alice-keep"
+        _ => assert false
+    }
+    let q_b2 = IdempotencyScopeKey { tenant_id: .Some("tB"), subject: "bob", method: http.Method.Post, route_pattern: "/orders", key: "b2" }
+    match acquire_idempotency_slot(vcfg, store, move q_b2, fp, std.sync.next_unique_id(), 1004u64) {
+        .Replay(cached) => assert idem_body_str(build_replay_response(move cached)) == idem_repeat_k(50u64)
+        _ => assert false
+    }
+}
+
+test "20. valid Idempotency-Key followed by malformed raw header line returns 400" {
+    let cfg = IdempotencyConfig {}
+    provide { IdemTestClock, RequestCtx.Slot, IdemAppCtl.Slot, IdemTestApp, Idempotency(cfg) } {
+        RequestCtx.set_principal(Principal { subject: "alice" })
+
+        let bad_line = idem_build_post("/orders", "", "Idempotency-Key: good1\r\nBadLine\r\n", "{}", "/orders")
+        assert http.App.handle(mut bad_line).status == 400u16
+
+        let trailing_cr = idem_build_post("/orders", "", "Idempotency-Key: good1\r\nX-A: ab\rcd\r\n", "{}", "/orders")
+        assert http.App.handle(mut trailing_cr).status == 400u16
+
+        let trailing_fold = idem_build_post("/orders", "", "Idempotency-Key: good1\r\n cont: fold\r\n", "{}", "/orders")
+        assert http.App.handle(mut trailing_fold).status == 400u16
+
+        assert IdemAppCtl.count() == 0u64
+    }
+}
+
+test "21. standalone Idempotency bypasses 404 and 405 without polluting store" {
+    let cfg = IdempotencyConfig { require_key: true }
+    provide { IdemTestClock, RequestCtx.Slot, IdemAppCtl.Slot, IdemTestApp, Idempotency(cfg) } {
+        // 미인증·키 있음(또는 없음) 상태에서도 404/405 요청은 401/400/캐싱 없이 하위 핸들러로 우회된다.
+        let r404_1 = idem_build_raw_req(
+            http.Method.Post,
+            "/missing",
+            "",
+            std.bytes.of_str("Idempotency-Key: k404\r\n").view_of(),
+            [],
+            false,
+            ""
+        )
+        let res404_1 = http.App.handle(mut r404_1)
+        assert res404_1.status == 201u16
+        assert res404_1.header(IDEMPOTENCY_REPLAYED_HEADER).is_none()
+
+        let r404_2 = idem_build_raw_req(
+            http.Method.Post,
+            "/missing",
+            "",
+            std.bytes.of_str("Idempotency-Key: k404\r\n").view_of(),
+            [],
+            false,
+            ""
+        )
+        let res404_2 = http.App.handle(mut r404_2)
+        assert res404_2.status == 201u16
+        assert res404_2.header(IDEMPOTENCY_REPLAYED_HEADER).is_none()
+
+        let r405_1 = idem_build_raw_req(
+            http.Method.Post,
+            "/orders",
+            "",
+            std.bytes.of_str("Idempotency-Key: k405\r\n").view_of(),
+            [],
+            true,
+            "/orders"
+        )
+        r405_1.match_status = 405u16
+        let res405_1 = http.App.handle(mut r405_1)
+        assert res405_1.status == 201u16
+        assert res405_1.header(IDEMPOTENCY_REPLAYED_HEADER).is_none()
+
+        let r405_2 = idem_build_raw_req(
+            http.Method.Post,
+            "/orders",
+            "",
+            std.bytes.of_str("Idempotency-Key: k405\r\n").view_of(),
+            [],
+            true,
+            "/orders"
+        )
+        r405_2.match_status = 405u16
+        let res405_2 = http.App.handle(mut r405_2)
+        assert res405_2.status == 201u16
+        assert res405_2.header(IDEMPOTENCY_REPLAYED_HEADER).is_none()
+
+        assert IdemAppCtl.count() == 4u64
     }
 }

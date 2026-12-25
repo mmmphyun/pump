@@ -520,16 +520,6 @@ priv fn clone_http_body(body: http.Body) -> CachedBody {
     }
 }
 
-/// `CachedBody`를 `http.Body`로 복제 변환한다.
-priv fn clone_cached_body(body: CachedBody) -> http.Body {
-    match body {
-        .Empty => http.Body.Empty
-        .Text(s) => http.Body.Text(s.clone())
-        .Bytes(v) => http.Body.Bytes(v.clone())
-        .SizedEmpty(n) => http.Body.SizedEmpty(n)
-    }
-}
-
 /// 허용 목록 필터를 통과한 캐시 가능 `2xx` 응답 스냅샷.
 priv struct CachedResponse {
     status: u16
@@ -544,13 +534,38 @@ priv fn cached_response_bytes(resp: CachedResponse) -> u64 {
     saturating_add(acc, cached_body_bytes(resp.body))
 }
 
-/// `CachedResponse`로부터 `Idempotent-Replayed: true` 헤더가 포함된 `http.Response`를 복원한다.
-priv fn build_replay_response(resp: CachedResponse) -> http.Response {
-    let base = http.Response {
+/// `CachedResponse`를 복제한다(임계 구역 내 최소 복제용).
+priv fn clone_cached_response(resp: CachedResponse) -> CachedResponse {
+    let body = match resp.body {
+        .Empty => CachedBody.Empty
+        .Text(s) => CachedBody.Text(s.clone())
+        .Bytes(v) => CachedBody.Bytes(v.clone())
+        .SizedEmpty(n) => CachedBody.SizedEmpty(n)
+    }
+    CachedResponse {
         status: resp.status
         content_type: resp.content_type.clone()
         headers: resp.headers.clone()
-        body: clone_cached_body(resp.body)
+        body
+    }
+}
+
+/// `CachedResponse`로부터 `Idempotent-Replayed: true` 헤더가 포함된 `http.Response`를 복원한다.
+///
+/// 뮤텍스 밖에서 호출하며, 소유권을 이동해 불필요한 이중 복제를 피한다.
+priv fn build_replay_response(move resp: CachedResponse) -> http.Response {
+    let CachedResponse { status, content_type, headers, body } = move resp
+    let http_body = match move body {
+        .Empty => http.Body.Empty
+        .Text(s) => http.Body.Text(move s)
+        .Bytes(v) => http.Body.Bytes(move v)
+        .SizedEmpty(n) => http.Body.SizedEmpty(n)
+    }
+    let base = http.Response {
+        status
+        content_type: move content_type
+        headers: move headers
+        body: move http_body
     }
     base.with_header(IDEMPOTENCY_REPLAYED_HEADER, "true")
 }
@@ -741,15 +756,22 @@ priv fn find_oldest_completed(
 }
 
 /// 저장소 임계 구역의 획득·조회 결과.
+///
+/// 재생 시에는 최소한의 `CachedResponse` 복제본만 임계 구역에서 반환하고,
+/// `Idempotent-Replayed` 헤더 부착은 뮤텍스 밖에서 수행한다.
 priv enum AcquireOutcome {
     Proceed
-    Replay(http.Response)
+    Replay(CachedResponse)
     Conflict409
     Mismatch422
     ServiceUnavailable503
 }
 
 /// 2패스 정리·조회 및 슬롯 확보를 단일 짧은 뮤텍스 임계 구역에서 수행한다.
+///
+/// 테넌트 격리 정책:
+/// - 만료되지 않은 `Completed` 퇴거 시 항상 동일 `(tenant_id, subject)` 주체 항목만 대상으로 삼는다.
+/// - 전역 LRU 채움률을 희생하는 대신, 타 테넌트 캐시 퇴거에 따른 이중 실행 공격 차단을 보장한다.
 priv fn acquire_idempotency_slot(
     cfg: ValidatedConfig,
     store_mutex: std.sync.Shared<std.sync.Mutex<IdempotencyStore>>,
@@ -802,7 +824,7 @@ priv fn acquire_idempotency_slot(
                         .Mismatch422 => AcquireOutcome.Mismatch422
                         .Conflict409 => AcquireOutcome.Conflict409
                         .Replay => match entry {
-                            .Cached(resp) => AcquireOutcome.Replay(build_replay_response(resp))
+                            .Cached(resp) => AcquireOutcome.Replay(clone_cached_response(resp))
                             .TooLarge => AcquireOutcome.Conflict409
                         }
                         .ProceedNew | .ServiceUnavailable503 => AcquireOutcome.Conflict409
@@ -810,29 +832,23 @@ priv fn acquire_idempotency_slot(
                 }
             }
         } else {
-            // 동일 주체 상한 초과 시 타 주체 캐시를 건드리지 않고 본인 Completed만 퇴거한다.
-            while principal_count >= cfg.max_entries_per_principal {
+            // 단일 슬롯 메타데이터가 전역 예산을 초과하면 타 주체 퇴거 없이 즉시 503으로 차단한다.
+            if scope_bytes > cfg.max_total_bytes {
+                return AcquireOutcome.ServiceUnavailable503
+            }
+
+            // 주체 상한·전역 슬롯 수·총 바이트 예산 부족 시 동일 주체 Completed만 퇴거한다.
+            // 전역 LRU 채움률보다 교차 테넌트 캐시 퇴거 기반 이중 실행 공격 차단을 우선한다.
+            while principal_count >= cfg.max_entries_per_principal
+                || store.slots.len() >= cfg.eff_max_entries
+                || !fits_budget(store.used_bytes, scope_bytes, cfg.max_total_bytes) {
                 let .Some(ev_idx) = find_oldest_completed(store, true, tenant_for_cmp, subject_for_cmp) else {
                     break
                 }
                 if !remove_slot(mut store, ev_idx) {
                     break
                 }
-                principal_count -= 1u64
-            }
-            if principal_count >= cfg.max_entries_per_principal {
-                return AcquireOutcome.ServiceUnavailable503
-            }
-
-            // 전역 슬롯 수 또는 총 바이트 예산이 부족하면 가장 오래된 Completed부터 퇴거한다.
-            while store.slots.len() >= cfg.eff_max_entries
-                || !fits_budget(store.used_bytes, scope_bytes, cfg.max_total_bytes) {
-                let .Some(ev_idx) = find_oldest_completed(store, false, .None, "") else {
-                    break
-                }
-                if !remove_slot(mut store, ev_idx) {
-                    break
-                }
+                principal_count = saturating_sub(principal_count, 1u64)
             }
 
             let can_alloc = principal_count < cfg.max_entries_per_principal
@@ -861,6 +877,7 @@ priv fn acquire_idempotency_slot(
 ///
 /// 임대 만료 후 다른 요청이 동일 키를 재할당한 ABA 상황에서
 /// 늦은 커밋이 새 요청의 활성 슬롯을 덮어쓰는 것을 방지한다.
+/// 예산 부족 시에도 동일 `(tenant_id, subject)` 주체 캐시만 퇴거해 교차 테넌트 캐시 보호를 보장한다.
 priv fn commit_idempotency_slot(
     cfg: ValidatedConfig,
     store_mutex: std.sync.Shared<std.sync.Mutex<IdempotencyStore>>,
@@ -887,10 +904,25 @@ priv fn commit_idempotency_slot(
         let .Some(idx) = found_idx else {
             return
         }
-        // 예산이 부족하면 가장 오래된 Completed 항목을 퇴거한다(현재 idx는 InFlight이므로 안전).
+        let seq = store.next_seq
+        store.next_seq = saturating_add(store.next_seq, 1u64)
+        let is_too_large = entry is .TooLarge
+        // 단일 응답이 전역 예산을 초과하면 어떤 슬롯도 퇴거하지 않고 즉시 tombstone으로 전환한다.
+        if is_too_large || extra_bytes > cfg.max_total_bytes {
+            store.slots[idx].state = SlotState.Completed {
+                fingerprint
+                entry: CompletedEntry.TooLarge
+                completed_ns
+                seq
+            }
+            return
+        }
+        // 예산이 부족하면 동일 주체의 가장 오래된 Completed만 퇴거한다(현재 idx는 InFlight이므로 안전).
         if extra_bytes > 0u64 {
+            let slot_tenant = store.slots[idx].scope.tenant_id.clone()
+            let slot_subject = store.slots[idx].scope.subject.clone()
             while !fits_budget(store.used_bytes, extra_bytes, cfg.max_total_bytes) {
-                let .Some(ev_idx) = find_oldest_completed(store, false, .None, "") else {
+                let .Some(ev_idx) = find_oldest_completed(store, true, slot_tenant, slot_subject) else {
                     break
                 }
                 let last_idx = store.slots.len() - 1u64
@@ -904,11 +936,8 @@ priv fn commit_idempotency_slot(
             }
         }
         // swap_remove 이후 idx는 여전히 동일 InFlight 슬롯을 가리킨다.
-        let seq = store.next_seq
-        store.next_seq = saturating_add(store.next_seq, 1u64)
         let base_bytes = store.slots[idx].approx_bytes
-        let is_too_large = entry is .TooLarge
-        if !is_too_large && fits_budget(store.used_bytes, extra_bytes, cfg.max_total_bytes) {
+        if fits_budget(store.used_bytes, extra_bytes, cfg.max_total_bytes) {
             store.slots[idx].approx_bytes = saturating_add(base_bytes, extra_bytes)
             store.used_bytes = saturating_add(store.used_bytes, extra_bytes)
             store.slots[idx].state = SlotState.Completed {
@@ -918,7 +947,7 @@ priv fn commit_idempotency_slot(
                 seq
             }
         } else {
-            // 예산 초과 시에도 기존 InFlight 슬롯 바이트를 재활용해 tombstone으로 이중 실행을 막는다.
+            // 예산 초과 시에도 타 주체 캐시는 유지하고 기존 InFlight 바이트를 재활용해 tombstone으로 저장한다.
             store.slots[idx].state = SlotState.Completed {
                 fingerprint
                 entry: CompletedEntry.TooLarge
@@ -964,7 +993,8 @@ priv fn release_idempotency_slot(
 ///
 /// 락 경계:
 /// - 주체 조회, 원시 헤더 스캔, SHA-256 핑거프린트, 시각 조회, 하위 `http.App.handle`,
-///   응답 필터링·복제는 모두 뮤텍스 밖에서 수행한다.
+///   커밋용 응답 필터링·복제 및 재생 헤더 부착은 뮤텍스 밖에서 수행하고,
+///   재생 시 최소한의 캐시 본문 복제만 임계 구역에서 수행한다.
 /// - 커밋과 `defer` 해제는 단조 증가 `token`이 일치하는 `InFlight` 슬롯에만 작용해 ABA를 방지한다.
 pub layer Idempotency(config: IdempotencyConfig): http.App needs { http.App, RequestCtx, std.sys.Clock } fails { IdempotencyConfigError } {
     let cfg: ValidatedConfig = validate_idempotency_config(config)?
@@ -1031,7 +1061,7 @@ pub layer Idempotency(config: IdempotencyConfig): http.App needs { http.App, Req
         }
         match move acquire_idempotency_slot(cfg, store, move scope, req_fp, token, now_ns) {
             .Proceed => {}
-            .Replay(res) => return res
+            .Replay(cached) => return build_replay_response(move cached)
             .Conflict409 => return http.Response.status_problem(409u16)
             .Mismatch422 => return http.Response.status_problem(422u16)
             .ServiceUnavailable503 =>
