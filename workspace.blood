@@ -1,7 +1,7 @@
 /// Workspace root for `pump` (`core`), optional `pump.ops` (`ops`), examples, and benchmarks.
 Workspace {
     toolchain: "0.0.22"
-    members: ["core", "ops", "examples/minimal_api", "examples/modular_app"]
+    members: ["core", "ops", "examples/minimal_api", "examples/modular_app", "bench/pump_server", "bench/raw_http_server"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

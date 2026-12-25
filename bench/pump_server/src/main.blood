@@ -1,0 +1,242 @@
+/// `bench/TARGETS.md` S1-S4 시나리오를 전체 `pump` 신뢰 경계 미들웨어로 수행하는 벤치마크 서버.
+///
+/// 파이프라인 실행 순서(`provide` 오른쪽 -> 왼쪽):
+/// `RequestId` -> `SecurityHeaders` -> `Cors` -> `ProblemErrors` -> `BodyLimit(1 MiB)`
+/// -> `HealthRoutes(drain)` -> `AuthGuard` -> `RateLimit(PrincipalSub)` -> `BenchTasksApp`.
+namespace bench_pump
+
+/// `PORT` 환경 변수 미설정·파싱 실패 시 사용하는 기본 포트.
+priv const DEFAULT_PORT: u16 = 18080u16
+
+/// S1-S4 벤치마크 하니스와 공유하는 고정 Bearer 토큰(로컬 측정 전용).
+priv const BENCH_TOKEN: str = "pump-bench-bearer-token-2026"
+
+/// 인메모리 작업 저장소의 최대 보관 건수(ID `1` 고정 + 순환 슬롯 `1023`개).
+///
+/// 부하 테스트 중 `Vec` 무한 증가로 인한 RSS 오염과 OOM을 방지한다.
+priv const MAX_BENCH_TASKS: u64 = 1024u64
+
+/// 조회·생성 응답으로 직렬화되는 작업 모델.
+@derive(std.Json, Eq, Show)
+pub struct Task {
+    /// 작업 식별자.
+    pub id: u64
+    /// 작업 제목(1-120자, 공백 전용 불가).
+    pub title: str
+    /// 우선순위(1-5).
+    pub priority: i64
+}
+
+/// 작업 생성 요청 본문 모델.
+@derive(std.Json)
+pub struct TaskInput {
+    /// 작업 제목.
+    pub title: str
+    /// 우선순위.
+    pub priority: i64
+}
+
+/// 상한이 고정된 벤치마크용 인메모리 작업 저장소.
+priv struct TaskStore {
+    tasks: Vec<Task>
+    next_id: u64
+}
+
+/// ID `1` 기본 항목이 적재된 초기 저장소를 생성한다.
+priv fn init_task_store() -> TaskStore {
+    TaskStore {
+        tasks: [Task { id: 1u64, title: "alpha", priority: 2i64 }]
+        next_id: 2u64
+    }
+}
+
+/// `PORT` 환경 변수를 범위 검증(`1..=65535`) 후 파싱하고 실패 시 기본 포트를 반환한다.
+priv fn parse_port() -> u16 needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("PORT") else {
+        return DEFAULT_PORT
+    }
+    if raw.is_empty() || raw.len() > 5u64 {
+        return DEFAULT_PORT
+    }
+    let parsed = try {
+        std.num.parse_u64(raw)?
+    } catch {
+        std.Malformed { .. } | std.Overflow {} => return DEFAULT_PORT
+    }
+    if parsed == 0u64 || parsed > 65535u64 {
+        DEFAULT_PORT
+    } else {
+        parsed.to_u16()
+    }
+}
+
+/// 경로 파라미터 `id`를 부호 없는 정수로 트랩 없이 파싱한다.
+priv fn parse_task_id(req: http.Request) -> Option<u64> {
+    let raw = req.param(0u64)?
+    try {
+        .Some(std.num.parse_u64(raw)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow {} => .None
+    }
+}
+
+/// `TaskInput` 본문을 `pump.Validator`로 선형 시간 검증한다.
+priv fn validate_task_input(input: TaskInput) fails { pump.ValidationError } {
+    let v = pump.Validator.new()
+    v.trimmed_non_empty("title", input.title)
+    v.max_len("title", input.title, 120u64)
+    v.range_i64("priority", input.priority, 1i64, 5i64)
+    v.finish("request validation failed")?
+}
+
+/// ID `1`을 보존하면서 최대 `1024`개 순환 슬롯(`2 + ((id - 2) % 1023)`)에 작업을 저장한다.
+priv fn save_task_bounded(mut st: TaskStore, payload: TaskInput) -> Task {
+    let id = st.next_id
+    // 오버플로 트랩 없이 ID `1`을 피하여 `2..` 구간으로 순환한다.
+    let next = std.u64.wrapping_add(id, 1u64)
+    st.next_id = if next < 2u64 { 2u64 } else { next }
+
+    let offset = if id >= 2u64 { (id - 2u64) % (MAX_BENCH_TASKS - 1u64) } else { 0u64 }
+    let slot_idx = 1u64 + offset
+    let made = Task {
+        id
+        title: payload.title.clone()
+        priority: payload.priority
+    }
+    if slot_idx < st.tasks.len() {
+        let _ = std.mem.replace(mut st.tasks[slot_idx], made.clone())
+    } else if st.tasks.len() < MAX_BENCH_TASKS {
+        st.tasks.push(made.clone())
+    }
+    made
+}
+
+/// `/v1/tasks/{id}` 및 `/v1/tasks`를 처리하는 최내곽 `http.App` 레이어.
+///
+/// 락 경계: 뮤텍스 내부에서는 조회·슬롯 갱신·복제만 수행하고 JSON 직렬화는 밖에서 처리한다.
+priv layer BenchTasksApp: http.App {
+    let store: std.sync.Shared<std.sync.Mutex<TaskStore>> =
+        std.sync.Shared.new_mutex(init_task_store())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/v1/tasks/{id}", 1u32)?
+        b.add(http.Method.Post, "/v1/tasks", 2u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status != 200u16 {
+            return http.Response.status_problem(req.match_status)
+        }
+        if req.route_id == 1u32 {
+            let .Some(id) = parse_task_id(req) else {
+                return http.Response.status_problem(400u16)
+            }
+            let found: Option<Task> = std.sync.Shared.with_mutex(store) { st =>
+                for i in 0u64..st.tasks.len() {
+                    if st.tasks[i].id == id {
+                        return .Some(st.tasks[i].clone())
+                    }
+                }
+                .None
+            }
+            return match found {
+                .Some(item) => http.Response.json(200u16, item)
+                .None => http.Response.status_problem(404u16)
+            }
+        }
+        if req.route_id == 2u32 {
+            let raw_text: str = try {
+                std.text.from_utf8_slice(req.body_bytes())?
+            } catch {
+                std.Malformed { .. } => return http.Response.status_problem(400u16)
+            }
+            let payload: TaskInput = try {
+                std.json.decode<TaskInput>(raw_text)?
+            } catch {
+                std.json.Bad { .. } => return http.Response.status_problem(400u16)
+            }
+            let ok = try {
+                validate_task_input(payload)?
+                true
+            } catch {
+                err => return pump.validation_problem(move err)
+            }
+            let _ = ok
+            let created = std.sync.Shared.with_mutex(store) { mut st =>
+                save_task_bounded(mut st, payload)
+            }
+            return http.Response.json(201u16, created)
+        }
+        http.Response.status_problem(404u16)
+    }
+}
+
+/// 벤치마크용 고정 Bearer 토큰 항목을 생성한다.
+priv fn build_bench_tokens() -> Vec<pump.StaticTokenEntry> {
+    [
+        pump.StaticTokenEntry {
+            token: BENCH_TOKEN
+            principal: pump.Principal {
+                subject: "bench-user"
+                tenant_id: .Some("bench")
+                roles: ["user"]
+                scopes: ["tasks:read", "tasks:write"]
+            }
+        }
+    ]
+}
+
+/// `DrainState`를 `Draining -> Stopped`로 멱등하게 마감한다.
+priv fn finish_drain(drain: pump.DrainState) {
+    let _ = drain.mark_draining()
+    let _ = drain.mark_stopped()
+}
+
+/// 전체 `pump` 보안·검증 파이프라인을 조립해 `127.0.0.1:$PORT`(기본 `18080`)에서 단일 워커로 실행한다.
+pub fn main() needs {
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+} fails {
+    std.sys.IoError,
+    http.RouteConflict,
+    pump.AuthConfigError,
+    ratelimit.Error,
+} {
+    let port = parse_port()
+    let drain = pump.DrainState.new()
+    defer drain.release()
+    let drain_routes = drain.share()
+    defer drain_routes.release()
+    // LIFO defer 순서상 release보다 먼저 Draining -> Stopped 전이를 마친다.
+    defer finish_drain(drain)
+    let _ = drain.mark_ready()
+
+    let tokens = build_bench_tokens()
+    let cors_cfg = http.CorsConfig { allow_origins: ["https://app.example"] }
+    let auth_policy = pump.AuthPolicy { realm: "bench" }
+    let rl_cfg = pump.RateLimitConfig {
+        key: pump.RateLimitKey.PrincipalSub
+        rate: ratelimit.Rate.per_second(1_000_000u64)
+        burst: 1_000_000u64
+        max_keys: 64u64
+    }
+
+    provide {
+        pump.RequestCtx.Slot,
+        pump.Authenticator.StaticTokens(move tokens),
+        pump.HealthProbe.AlwaysOk,
+        BenchTasksApp,
+        pump.RateLimit(rl_cfg),
+        pump.AuthGuard(auth_policy),
+        pump.HealthRoutes(drain_routes),
+        pump.BodyLimit(pump.BodyLimitConfig {}),
+        pump.ProblemErrors,
+        pump.Cors(cors_cfg),
+        pump.SecurityHeaders(pump.SecurityHeadersConfig {}),
+        pump.RequestId(pump.RequestIdConfig {}),
+    } {
+        http.serve_with(port, http.ServeOptions {}, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+    }
+}

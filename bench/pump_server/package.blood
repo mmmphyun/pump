@@ -1,0 +1,14 @@
+/// `pump` 단일 워커 E2E 벤치마크 서버 패키지(`bench/TARGETS.md` S1-S4 기준).
+Package {
+    name: "bench.pump"
+    src: "src"
+    version: "0.1.0"
+    entry: "bench_pump.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "pump", source: .Path { path: "../../core" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ratelimit", source: .Blood }
+    ]
+}
