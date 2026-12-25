@@ -1,0 +1,48 @@
+/// `Validator`의 VM 전용 `std.Tape` 속성 퍼즈 테스트.
+///
+/// 이유: Blood `v0.0.22`에서 `blood test --release`는 VM 전용 `std.Tape` 테스트를 거부(`exit 2`)하므로,
+/// 결정적 단위 테스트·`@budget(0)` 검증(`validate_tests.blood`)이 `--release`에서 실행되도록 분리한다.
+namespace pump
+
+test "Validator rules never trap on arbitrary valid UTF-8 inputs" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let s = random.utf8(64)
+    let lo = random.int_span(std.i64.MIN, std.i64.MAX)
+    let hi = random.int_span(std.i64.MIN, std.i64.MAX)
+    let x = random.int_span(std.i64.MIN, std.i64.MAX)
+    let u_lo = random.uint_span(0, std.u64.MAX)
+    let u_hi = random.uint_span(0, std.u64.MAX)
+    let u_x = random.uint_span(0, std.u64.MAX)
+    let allowed: [str; 2] = ["alpha", "beta"]
+
+    let v = Validator.new()
+    v.non_empty("s", s)
+    v.trimmed_non_empty("s", s)
+    v.min_len("s", s, u_lo)
+    v.max_len("s", s, u_hi)
+    v.max_bytes("s", s, u_hi)
+    v.range_i64("x", x, lo, hi)
+    v.range_u64("u", u_x, u_lo, u_hi)
+    v.min_u64("u", u_x, u_lo)
+    v.max_u64("u", u_x, u_hi)
+    v.one_of("s", s, allowed)
+    v.ascii_slug("s", s)
+    v.uuid("s", s)
+    v.email("s", s)
+    v.ascii_printable("s", s)
+    v.require("s", x == lo, "eq", "mismatch")
+
+    let expected_ok = v.is_ok()
+    assert v.len() <= MAX_VALIDATION_ISSUES
+    try {
+        v.finish()?
+        assert expected_ok
+    } catch {
+        ValidationError { issues, truncated, .. } => {
+            assert !expected_ok
+            assert issues.len() <= MAX_VALIDATION_ISSUES
+            assert issues.len() > 0
+            assert !truncated
+        }
+    }
+}
