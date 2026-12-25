@@ -1,0 +1,631 @@
+/// `pump.redis` 스코프 키 해시 격리, 응답 직렬화·손상 거부, 설정 검증, fail-closed `503`,
+/// 그리고 인프로세스 루프백 RESP2 모의 서버 기반 실소켓 펜싱 통합 테스트.
+namespace pump.redis
+
+test "derive_redis_key isolates None vs empty tenant and produces fixed-length prefixed keys" {
+    let base = pump.IdempotencyScope {
+        tenant_id: .None
+        subject: "alice"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "k1"
+    }
+    let empty_tenant = pump.IdempotencyScope {
+        tenant_id: .Some("")
+        subject: "alice"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "k1"
+    }
+    let tenant_a = pump.IdempotencyScope {
+        tenant_id: .Some("a")
+        subject: "bc"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "k1"
+    }
+    let tenant_ab = pump.IdempotencyScope {
+        tenant_id: .Some("ab")
+        subject: "c"
+        method: http.Method.Post
+        route_pattern: "/orders"
+        key: "k1"
+    }
+
+    let k_none = derive_redis_key("pump:idem:", base)
+    let k_empty = derive_redis_key("pump:idem:", empty_tenant)
+    let k_a = derive_redis_key("pump:idem:", tenant_a)
+    let k_ab = derive_redis_key("pump:idem:", tenant_ab)
+
+    // 접두사 10B + SHA-256 hex 64B = 74B 고정 길이
+    assert k_none.len() == 74u64
+    assert k_none.starts_with("pump:idem:")
+    assert k_none != k_empty
+    assert k_a != k_ab
+    assert k_none == derive_redis_key("pump:idem:", base)
+}
+
+test "encode_cached_response_hex and decode_cached_response_hex round-trip all body kinds and reject corruption" {
+    let text_resp = pump.IdempotencyCachedResponse {
+        status: 201u16
+        content_type: "application/json"
+        headers: "Location: /v1/tasks/1\r\n"
+        body: pump.IdempotencyCachedBody.Text("{\"id\":1}")
+    }
+    let .Some(hex_text) = encode_cached_response_hex(text_resp, 1024u64) else {
+        assert false
+        return
+    }
+    let .Some(dec_text) = decode_cached_response_hex(std.bytes.of_str(hex_text).view_of(), 1024u64) else {
+        assert false
+        return
+    }
+    assert dec_text.status == 201u16
+    assert dec_text.content_type == "application/json"
+    assert dec_text.headers == "Location: /v1/tasks/1\r\n"
+    assert dec_text.body is .Text(s) && s == "{\"id\":1}"
+
+    // 본문 상한 초과 시 인코딩·디코딩 모두 거부
+    assert encode_cached_response_hex(
+        pump.IdempotencyCachedResponse {
+            status: 201u16
+            content_type: "application/json"
+            headers: ""
+            body: pump.IdempotencyCachedBody.Text("0123456789")
+        },
+        4u64
+    ).is_none()
+    assert decode_cached_response_hex(std.bytes.of_str(hex_text).view_of(), 2u64).is_none()
+
+    // 손상·절단·비-hex·후행 바이트 모두 거부
+    assert decode_cached_response_hex(b"not-hex!", 1024u64).is_none()
+    assert decode_cached_response_hex(b"00000000", 1024u64).is_none()
+    let with_trailing = "${hex_text}00"
+    assert decode_cached_response_hex(std.bytes.of_str(with_trailing).view_of(), 1024u64).is_none()
+
+    // content_type CRLF 주입 및 허용 목록 외 헤더(Set-Cookie) 인코딩·디코딩 거부
+    assert encode_cached_response_hex(
+        pump.IdempotencyCachedResponse {
+            status: 200u16
+            content_type: "text/plain\r\nX-Injected: 1"
+            headers: ""
+            body: pump.IdempotencyCachedBody.Empty
+        },
+        1024u64
+    ).is_none()
+    assert encode_cached_response_hex(
+        pump.IdempotencyCachedResponse {
+            status: 200u16
+            content_type: "application/json"
+            headers: "Set-Cookie: evil=1\r\n"
+            body: pump.IdempotencyCachedBody.Empty
+        },
+        1024u64
+    ).is_none()
+
+    // Redis 직접 변조 페이로드(허용 외 헤더·content_type CRLF)도 디코딩 시 거부
+    let raw_bad_hdr = std.bytes.Bytes.new()
+    raw_bad_hdr.push_byte(80u8)
+    raw_bad_hdr.push_byte(73u8)
+    raw_bad_hdr.push_byte(49u8)
+    raw_bad_hdr.push_byte(0u8)
+    raw_bad_hdr.push_byte(200u8)
+    raw_bad_hdr.push_byte(0u8)
+    raw_bad_hdr.push_byte(0u8)
+    push_u32_le(mut raw_bad_hdr, 10u32)
+    raw_bad_hdr.push_str("text/plain")
+    let evil_hdr = "Set-Cookie: evil=1\r\n"
+    push_u32_le(mut raw_bad_hdr, evil_hdr.len().to_u32())
+    raw_bad_hdr.push_str(evil_hdr)
+    let bad_hdr_hex = bytes_to_hex(raw_bad_hdr.view_of())
+    assert decode_cached_response_hex(std.bytes.of_str(bad_hdr_hex).view_of(), 1024u64).is_none()
+
+    let raw_bad_ct = std.bytes.Bytes.new()
+    raw_bad_ct.push_byte(80u8)
+    raw_bad_ct.push_byte(73u8)
+    raw_bad_ct.push_byte(49u8)
+    raw_bad_ct.push_byte(0u8)
+    raw_bad_ct.push_byte(200u8)
+    raw_bad_ct.push_byte(0u8)
+    raw_bad_ct.push_byte(0u8)
+    let evil_ct = "text/plain\r\nX-A: 1"
+    push_u32_le(mut raw_bad_ct, evil_ct.len().to_u32())
+    raw_bad_ct.push_str(evil_ct)
+    push_u32_le(mut raw_bad_ct, 0u32)
+    let bad_ct_hex = bytes_to_hex(raw_bad_ct.view_of())
+    assert decode_cached_response_hex(std.bytes.of_str(bad_ct_hex).view_of(), 1024u64).is_none()
+
+    // SizedEmpty와 Bytes 변형 왕복 검증
+    let bin_resp = pump.IdempotencyCachedResponse {
+        status: 200u16
+        content_type: "application/octet-stream"
+        headers: ""
+        body: pump.IdempotencyCachedBody.Bytes([0u8, 255u8, 10u8])
+    }
+    let .Some(hex_bin) = encode_cached_response_hex(bin_resp, 1024u64) else {
+        assert false
+        return
+    }
+    let .Some(dec_bin) = decode_cached_response_hex(std.bytes.of_str(hex_bin).view_of(), 1024u64) else {
+        assert false
+        return
+    }
+    assert dec_bin.body is .Bytes(bs) && bs.len() == 3u64 && bs[0u64] == 0u8 && bs[1u64] == 255u8 && bs[2u64] == 10u8
+
+    let sized_resp = pump.IdempotencyCachedResponse {
+        status: 204u16
+        content_type: ""
+        headers: ""
+        body: pump.IdempotencyCachedBody.SizedEmpty(4096u64)
+    }
+    let .Some(hex_sized) = encode_cached_response_hex(sized_resp, 1024u64) else {
+        assert false
+        return
+    }
+    let .Some(dec_sized) = decode_cached_response_hex(std.bytes.of_str(hex_sized).view_of(), 1024u64) else {
+        assert false
+        return
+    }
+    assert dec_sized.body is .SizedEmpty(4096u64)
+
+    // non-2xx 상태 코드는 직렬화 거부
+    assert encode_cached_response_hex(
+        pump.IdempotencyCachedResponse {
+            status: 500u16
+            content_type: ""
+            headers: ""
+            body: pump.IdempotencyCachedBody.Empty
+        },
+        1024u64
+    ).is_none()
+}
+
+test "RedisIdempotencyStore validates prefix, timeout ceilings, body limit, and generates unique owner_id" {
+    provide {
+        std.sim.SimTapeStore
+        std.sim.SimClockStore
+        std.sim.SimNetStore
+        std.sim.NetEnv
+        std.sys.Dns.Memory
+        std.sys.Random.Fixed
+        std.sys.TlsRoots.Empty
+    } {
+        let bad_prefix = try {
+            provide { RedisIdempotencyStore(Config { redis: Config.basic("127.0.0.1", 6379u16).redis, key_prefix: "bad prefix" }) } {}
+            false
+        } catch {
+            ConfigError.InvalidKeyPrefix => true
+            ConfigError.InvalidTimeout | ConfigError.ZeroMaxCachedBodyBytes | ConfigError.RandomUnavailable => false
+        }
+        assert bad_prefix
+
+        let zero_timeout = try {
+            let cfg = Config.basic("127.0.0.1", 6379u16)
+            cfg.redis.read_timeout_ms = 0u64
+            provide { RedisIdempotencyStore(cfg) } {}
+            false
+        } catch {
+            ConfigError.InvalidTimeout => true
+            ConfigError.InvalidKeyPrefix | ConfigError.ZeroMaxCachedBodyBytes | ConfigError.RandomUnavailable => false
+        }
+        assert zero_timeout
+
+        let huge_timeout = try {
+            let cfg = Config.basic("127.0.0.1", 6379u16)
+            cfg.redis.connect_timeout_ms = MAX_REDIS_TIMEOUT_MS + 1u64
+            provide { RedisIdempotencyStore(cfg) } {}
+            false
+        } catch {
+            ConfigError.InvalidTimeout => true
+            ConfigError.InvalidKeyPrefix | ConfigError.ZeroMaxCachedBodyBytes | ConfigError.RandomUnavailable => false
+        }
+        assert huge_timeout
+
+        let zero_body = try {
+            let cfg = Config.basic("127.0.0.1", 6379u16)
+            cfg.max_cached_body_bytes = 0u64
+            provide { RedisIdempotencyStore(cfg) } {}
+            false
+        } catch {
+            ConfigError.ZeroMaxCachedBodyBytes => true
+            ConfigError.InvalidKeyPrefix | ConfigError.InvalidTimeout | ConfigError.RandomUnavailable => false
+        }
+        assert zero_body
+    }
+
+    provide { std.sys.Random.Live } {
+        let ok = try {
+            let id1 = generate_owner_id()?
+            let id2 = generate_owner_id()?
+            assert id1.len() == 32u64
+            assert id2.len() == 32u64
+            assert id1 != id2
+            true
+        } catch {
+            ConfigError.InvalidKeyPrefix
+            | ConfigError.InvalidTimeout
+            | ConfigError.ZeroMaxCachedBodyBytes
+            | ConfigError.RandomUnavailable => false
+        }
+        assert ok
+    }
+}
+
+test "RedisIdempotencyStore fails closed with Unavailable503 when Redis is unreachable or TTL is zero" {
+    provide {
+        std.sim.SimTapeStore
+        std.sim.SimClockStore
+        std.sim.SimNetStore
+        std.sim.NetEnv
+        std.sys.Dns.Memory
+        std.sys.Random.Fixed
+        std.sys.TlsRoots.Empty
+    } {
+        let cfg = Config.basic("127.0.0.1", 6379u16)
+        let ok = try {
+            provide { RedisIdempotencyStore(cfg) } {
+                let scope = pump.IdempotencyScope {
+                    tenant_id: .Some("t1")
+                    subject: "alice"
+                    method: http.Method.Post
+                    route_pattern: "/orders"
+                    key: "k-fail"
+                }
+                let policy = pump.IdempotencyStorePolicy {
+                    ttl_ns: pump.DEFAULT_IDEMPOTENCY_TTL_NS
+                    inflight_lease_ns: 0u64
+                }
+                let acq = pump.IdempotencyStore.acquire(scope, [1u8; 32], 1u64, 100u64, policy)
+                assert acq is .Unavailable503
+                // TTL=0 및 lease=0이면 영구 키 방지를 위해 즉시 Unavailable503을 반환한다.
+                let zero_policy = pump.IdempotencyStorePolicy { ttl_ns: 0u64, inflight_lease_ns: 0u64 }
+                assert pump.IdempotencyStore.acquire(scope, [1u8; 32], 1u64, 100u64, zero_policy) is .Unavailable503
+                // complete와 abort도 트랩 없이 안전하게 반환되어야 한다.
+                pump.IdempotencyStore.complete(scope, 1u64, [1u8; 32], pump.IdempotencyCompletion.TooLarge, 101u64, policy)
+                pump.IdempotencyStore.abort(scope, 1u64)
+            }
+            true
+        } catch {
+            ConfigError.InvalidKeyPrefix
+            | ConfigError.InvalidTimeout
+            | ConfigError.ZeroMaxCachedBodyBytes
+            | ConfigError.RandomUnavailable => false
+        }
+        assert ok
+        std.test.assert_eq("no sockets leaked on failure", std.sim.NetCtrl.open_socket_count(), 0)
+    }
+}
+
+/// 인프로세스 루프백 모의 Redis 서버용 해시 항목.
+priv struct MockEntry {
+    key: str
+    state: str
+    fp: str
+    token: str
+    data: str
+}
+
+/// 소켓에서 지정한 CRLF 종료 줄을 읽는다.
+priv fn mock_read_until_crlf(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    mut pos: u64
+) -> Option<str> needs { std.sys.Net } {
+    loop {
+        let view: [u8] = buf.view_of()
+        let n = view.len()
+        let i = pos
+        while i + 1u64 < n {
+            if view[i] == '\r' && view[i + 1u64] == '\n' {
+                let s = (try std.bytes.to_str(view[pos..i])).ok()?
+                pos = i + 2u64
+                return .Some(move s)
+            }
+            i += 1u64
+        }
+        let got = try {
+            std.sys.Net.recv_upto(fd, mut buf, 1024u64)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if got == 0u64 {
+            return .None
+        }
+    }
+}
+
+/// 소켓에서 정확히 `need` 바이트를 읽고 뒤따르는 CRLF를 소비한다.
+priv fn mock_read_bulk(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    mut pos: u64,
+    need: u64
+) -> Option<str> needs { std.sys.Net } {
+    let want_end = pos + need + 2u64
+    while buf.len() < want_end {
+        let got = try {
+            std.sys.Net.recv_upto(fd, mut buf, 1024u64)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if got == 0u64 {
+            return .None
+        }
+    }
+    let view: [u8] = buf.view_of()
+    let s = (try std.bytes.to_str(view[pos..pos + need])).ok()?
+    pos = want_end
+    .Some(move s)
+}
+
+/// RESP2 `*N\r\n$len\r\n...` 배열 명령 하나를 읽는다.
+priv fn mock_read_cmd(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    mut pos: u64
+) -> Option<Vec<str>> needs { std.sys.Net } {
+    let header = mock_read_until_crlf(fd, mut buf, mut pos)?
+    if header.len() < 2u64 || header.byte(0u64) != '*' {
+        return .None
+    }
+    let count = try {
+        std.num.parse_u64(header[1..header.len()])?
+    } catch {
+        std.Malformed { .. } | std.Overflow {} => return .None
+    }
+    let args: Vec<str> = []
+    for _ in 0u64..count {
+        let len_line = mock_read_until_crlf(fd, mut buf, mut pos)?
+        if len_line.len() < 2u64 || len_line.byte(0u64) != '$' {
+            return .None
+        }
+        let blen = try {
+            std.num.parse_u64(len_line[1..len_line.len()])?
+        } catch {
+            std.Malformed { .. } | std.Overflow {} => return .None
+        }
+        let arg = mock_read_bulk(fd, mut buf, mut pos, blen)?
+        args.push(move arg)
+    }
+    if pos >= buf.len() {
+        buf.clear()
+        pos = 0u64
+    }
+    .Some(move args)
+}
+
+/// 소켓에 전체 바이트를 쓴다.
+priv fn mock_write_all(fd: std.os.Fd, data: str) -> bool needs { std.sys.Net } {
+    let raw: [u8] = data
+    try {
+        std.sys.Net.send(fd, raw)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// 단일 벌크 문자열 RESP2 프레임으로 직렬화한다.
+priv fn resp_bulk(s: str) -> str {
+    let out: str = "$"
+    std.text.push_u64(mut out, s.len())
+    out.push("\r\n")
+    out.push(s)
+    out.push("\r\n")
+    out
+}
+
+/// 루프백 RESP2 모의 서버에서 `ACQUIRE_LUA`/`COMPLETE_LUA`/`ABORT_LUA`를 에뮬레이트한다.
+priv fn mock_eval_reply(mut entries: Vec<MockEntry>, cmd: Vec<str>) -> str {
+    if cmd.len() < 4u64 || cmd[0u64] != "EVAL" {
+        return "-ERR unsupported\r\n"
+    }
+    let script = cmd[1u64]
+    let key = cmd[3u64]
+    let found_idx: Option<u64> = .None
+    for i in 0u64..entries.len() {
+        if entries[i].key == key {
+            found_idx = .Some(i)
+            break
+        }
+    }
+    if script == ACQUIRE_LUA && cmd.len() >= 7u64 {
+        let fp = cmd[4u64]
+        let tok = cmd[5u64]
+        match found_idx {
+            .None => {
+                entries.push(MockEntry { key: key.clone(), state: "inflight", fp: fp.clone(), token: tok.clone(), data: "" })
+                "*1\r\n${resp_bulk("ACQUIRED")}"
+            }
+            .Some(idx) => {
+                if entries[idx].state == "inflight" {
+                    "*1\r\n${resp_bulk("CONFLICT")}"
+                } else if entries[idx].fp != fp {
+                    "*1\r\n${resp_bulk("MISMATCH")}"
+                } else if entries[idx].state == "toolarge" {
+                    "*1\r\n${resp_bulk("TOOLARGE")}"
+                } else {
+                    "*2\r\n${resp_bulk("REPLAY")}${resp_bulk(entries[idx].data)}"
+                }
+            }
+        }
+    } else if script == COMPLETE_LUA && cmd.len() >= 9u64 {
+        let tok = cmd[4u64]
+        let state_name = cmd[5u64]
+        let fp = cmd[6u64]
+        let data_hex = cmd[7u64]
+        match found_idx {
+            .Some(idx) => {
+                if entries[idx].state != "inflight" || entries[idx].token != tok {
+                    ":0\r\n"
+                } else {
+                    entries[idx].state = state_name.clone()
+                    entries[idx].fp = fp.clone()
+                    entries[idx].token = ""
+                    entries[idx].data = if state_name == "toolarge" { "" } else { data_hex.clone() }
+                    ":1\r\n"
+                }
+            }
+            .None => ":0\r\n"
+        }
+    } else if script == ABORT_LUA && cmd.len() >= 5u64 {
+        let tok = cmd[4u64]
+        match found_idx {
+            .Some(idx) => {
+                if entries[idx].state == "inflight" && entries[idx].token == tok {
+                    let _ = try { entries.swap_remove(idx)? } catch { NotFound {} => MockEntry { key: "", state: "", fp: "", token: "", data: "" } }
+                    ":1\r\n"
+                } else {
+                    ":0\r\n"
+                }
+            }
+            .None => ":0\r\n"
+        }
+    } else {
+        "-ERR bad eval\r\n"
+    }
+}
+
+/// 인프로세스 모의 Redis 서버 루프(연결 1회 처리 후 종료, 2회차 연결은 즉시 끊어 fail-closed 검증).
+priv fn run_mock_redis_server(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<u32>
+) needs { std.sys.Net } {
+    let entries: Vec<MockEntry> = []
+    let conn_fd = try {
+        std.sys.Net.accept(listener)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    defer std.sys.Net.close_quiet(move conn_fd)
+    let buf = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    let served: u64 = 0u64
+    while stop.load(std.sync.Ordering.Acquire) == 0u32 && served < 20u64 {
+        let .Some(cmd) = mock_read_cmd(conn_fd, mut buf, mut pos) else {
+            break
+        }
+        // `QUIT` 또는 예상된 연결 종료 전 정상 응답 반환
+        if cmd.len() == 1u64 && cmd[0u64] == "QUIT" {
+            let _ = mock_write_all(conn_fd, "+OK\r\n")
+            break
+        }
+        // 테스트에서 지정한 연결 단절 트리거(15번째 EVAL 직전 EOF)
+        served += 1u64
+        if served == 15u64 {
+            break
+        }
+        let reply = mock_eval_reply(mut entries, cmd)
+        if !mock_write_all(conn_fd, reply) {
+            break
+        }
+    }
+}
+
+test "RedisIdempotencyStore enforces fencing, replay, mismatch, TooLarge, abort, and disconnect fail-closed over loopback RESP2" {
+    if std.perf.steps() != 0u64 { return }
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks
+        std.sys.Net.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.Dns.Memory
+        std.sys.TlsRoots.Empty
+    } {
+        let listener = try {
+            std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = try {
+            std.sys.Net.local_port(listener)?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let stop = std.sync.Atomic.new<u32>(0u32)
+        let policy = pump.IdempotencyStorePolicy {
+            ttl_ns: pump.DEFAULT_IDEMPOTENCY_TTL_NS
+            inflight_lease_ns: 60_000_000_000u64
+        }
+        let fp_a: [u8; 32] = [10u8; 32]
+        let fp_b: [u8; 32] = [20u8; 32]
+
+        let ok = scope {
+            let srv = fork { run_mock_redis_server(listener, stop) }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            }
+            let cfg = Config.basic("127.0.0.1", port)
+            let ok_inner = try {
+                provide { RedisIdempotencyStore(cfg) } {
+                    let s1 = pump.IdempotencyScope {
+                        tenant_id: .Some("t1")
+                        subject: "alice"
+                        method: http.Method.Post
+                        route_pattern: "/orders"
+                        key: "k1"
+                    }
+                    // 1) 획득 성공 -> 2) 동시 획득 409
+                    assert pump.IdempotencyStore.acquire(s1, fp_a, 1u64, 0u64, policy) is .Proceed
+                    assert pump.IdempotencyStore.acquire(s1, fp_a, 2u64, 0u64, policy) is .Conflict409
+
+                    // 3) 이전(잘못된) token으로 complete/abort 시도 -> 거부되어 상태 유지(409)
+                    pump.IdempotencyStore.complete(s1, 999u64, fp_a, pump.IdempotencyCompletion.TooLarge, 0u64, policy)
+                    pump.IdempotencyStore.abort(s1, 999u64)
+                    assert pump.IdempotencyStore.acquire(s1, fp_a, 3u64, 0u64, policy) is .Conflict409
+
+                    // 4) 일치 token으로 complete(.Cached) -> 동일 fp Replay, 다른 fp 422
+                    let resp = pump.IdempotencyCachedResponse {
+                        status: 201u16
+                        content_type: "application/json"
+                        headers: "Location: /orders/1\r\n"
+                        body: pump.IdempotencyCachedBody.Text("{\"ok\":true}")
+                    }
+                    pump.IdempotencyStore.complete(s1, 1u64, fp_a, pump.IdempotencyCompletion.Cached(resp), 0u64, policy)
+                    let replayed = pump.IdempotencyStore.acquire(s1, fp_a, 4u64, 0u64, policy)
+                    assert replayed is .Replay(r)
+                        && r.status == 201u16
+                        && r.content_type == "application/json"
+                        && r.headers == "Location: /orders/1\r\n"
+                        && r.body is .Text(t) && t == "{\"ok\":true}"
+                    assert pump.IdempotencyStore.acquire(s1, fp_b, 5u64, 0u64, policy) is .Mismatch422
+
+                    // 5) abort로 inflight 해제 -> 재획득 Proceed -> complete(.TooLarge) -> 동일 fp 409 / 다른 fp 422
+                    let s2 = pump.IdempotencyScope {
+                        tenant_id: .Some("t1")
+                        subject: "alice"
+                        method: http.Method.Post
+                        route_pattern: "/orders"
+                        key: "k2"
+                    }
+                    assert pump.IdempotencyStore.acquire(s2, fp_a, 10u64, 0u64, policy) is .Proceed
+                    pump.IdempotencyStore.abort(s2, 10u64)
+                    assert pump.IdempotencyStore.acquire(s2, fp_a, 11u64, 0u64, policy) is .Proceed
+                    pump.IdempotencyStore.complete(s2, 11u64, fp_a, pump.IdempotencyCompletion.TooLarge, 0u64, policy)
+                    assert pump.IdempotencyStore.acquire(s2, fp_a, 12u64, 0u64, policy) is .Conflict409
+                    assert pump.IdempotencyStore.acquire(s2, fp_b, 13u64, 0u64, policy) is .Mismatch422
+
+                    // 6) 서버가 15번째 EVAL에서 소켓을 닫으므로 fail-closed Unavailable503 확인
+                    assert pump.IdempotencyStore.acquire(s2, fp_a, 14u64, 0u64, policy) is .Unavailable503
+                }
+                true
+            } catch {
+                ConfigError.InvalidKeyPrefix
+                | ConfigError.InvalidTimeout
+                | ConfigError.ZeroMaxCachedBodyBytes
+                | ConfigError.RandomUnavailable => false
+            }
+            ok_inner
+        }
+        assert ok
+    }
+}

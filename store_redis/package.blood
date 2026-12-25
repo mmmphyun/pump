@@ -1,0 +1,16 @@
+/// `pump.redis`: `pkg/redis` 기반 선택적 분산 멱등성 저장소(`IdempotencyStore`) 패키지.
+///
+/// 주의: `pkg/redis`는 동기 블로킹 클라이언트이며, TLS(`rediss://`)와 `std.crypto`는
+/// 1.0 이전 미감사 프리알파 구현이다. 단일 워커 리액터에서는 저지연 로컬/LAN Redis 또는 멀티워커 샤딩과 조합한다.
+Package {
+    name: "pump.redis"
+    src: "src"
+    version: "0.2.1"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "pump", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,729 @@
+/// `pkg/redis` 기반 분산 멱등성 저장소(`RedisIdempotencyStore`).
+///
+/// 보안 및 아키텍처 주의:
+/// - `pkg/redis`의 `Client`는 동기 블로킹 I/O 클라이언트다. 단일 워커 HTTP 리액터에서 직접 호출하면
+///   Redis 왕복 시간 동안 이벤트 루프 전체가 대기하므로, 저지연 로컬/LAN 환경이나 멀티워커 샤딩과 함께 사용한다.
+/// - Blood의 `std.crypto`, `pkg/tls`(`rediss://`)는 1.0 이전 미감사(unaudited) 프리알파 구현이다.
+/// - 모든 `acquire`/`complete`/`abort` 전이는 단조 `token` 펜싱을 적용한 원자적 Lua `EVAL` 스크립트로 수행한다.
+/// - `acquire` 시 연결·타임아웃·프로토콜·손상 페이로드 오류는 항상 fail-closed `Unavailable503`으로 차단한다.
+/// - `complete`/`abort` 오류는 연결만 폐기하고 서버 트랩(`exit 101`) 없이 반환해 임대 TTL 만료에 위임한다.
+namespace pump.redis
+
+/// 허용할 최대 Redis 연결·읽기·쓰기 타임아웃(밀리초).
+pub const MAX_REDIS_TIMEOUT_MS: u64 = 5_000u64
+
+/// 기본 Redis 연결·읽기·쓰기 타임아웃(밀리초).
+pub const DEFAULT_REDIS_TIMEOUT_MS: u64 = 200u64
+
+/// `key_prefix` 최대 바이트 길이.
+pub const MAX_KEY_PREFIX_BYTES: u64 = 64u64
+
+/// 스코프 키 SHA-256 해시 도메인 분리 태그.
+priv const KEY_HASH_DOMAIN: str = "pump-redis-idem-v1"
+
+/// 직렬화된 캐시 응답 매직 헤더(`PI1\0`).
+priv const RECORD_MAGIC_0: u8 = 80u8  // 'P'
+priv const RECORD_MAGIC_1: u8 = 73u8  // 'I'
+priv const RECORD_MAGIC_2: u8 = 49u8  // '1'
+priv const RECORD_MAGIC_3: u8 = 0u8
+
+/// 원자적 슬롯 획득 및 재생 조회 Lua 스크립트.
+priv const ACQUIRE_LUA: str =
+    "local st=redis.call('HGET',KEYS[1],'state'); if not st then redis.call('HSET',KEYS[1],'state','inflight','fp',ARGV[1],'token',ARGV[2]); local px=tonumber(ARGV[3]) or 0; if px>0 then redis.call('PEXPIRE',KEYS[1],px) end; return {'ACQUIRED'} end; if st=='inflight' then return {'CONFLICT'} end; if st=='completed' or st=='toolarge' then local fp=redis.call('HGET',KEYS[1],'fp'); if fp~=ARGV[1] then return {'MISMATCH'} end; if st=='toolarge' then return {'TOOLARGE'} end; local data=redis.call('HGET',KEYS[1],'data'); if not data then return {'CONFLICT'} end; return {'REPLAY',data} end; return {'CONFLICT'}"
+
+/// 단조 `token` 일치 시에만 완료(`completed`/`toolarge`) 상태로 전이하고 `token` 필드를 제거하는 Lua 스크립트.
+priv const COMPLETE_LUA: str =
+    "if redis.call('HGET',KEYS[1],'state')~='inflight' or redis.call('HGET',KEYS[1],'token')~=ARGV[1] then return 0 end; if ARGV[2]=='toolarge' then redis.call('HSET',KEYS[1],'state','toolarge','fp',ARGV[3]); redis.call('HDEL',KEYS[1],'token','data') else redis.call('HSET',KEYS[1],'state',ARGV[2],'fp',ARGV[3],'data',ARGV[4]); redis.call('HDEL',KEYS[1],'token') end; local px=tonumber(ARGV[5]) or 0; if px>0 then redis.call('PEXPIRE',KEYS[1],px) end; return 1"
+
+/// 단조 `token` 일치 시에만 `inflight` 슬롯을 제거하는 Lua 스크립트.
+priv const ABORT_LUA: str =
+    "if redis.call('HGET',KEYS[1],'state')=='inflight' and redis.call('HGET',KEYS[1],'token')==ARGV[1] then return redis.call('DEL',KEYS[1]) end; return 0"
+
+/// `RedisIdempotencyStore` 초기화 시 발생하는 설정 검증 오류.
+@derive(Copy, Eq, Show)
+pub enum ConfigError {
+    /// `key_prefix`가 비어 있거나 길이·문자 규칙을 위반함.
+    InvalidKeyPrefix
+    /// `connect_timeout_ms`, `read_timeout_ms`, `write_timeout_ms` 중 하나가 `1..=5000`을 벗어남.
+    InvalidTimeout
+    /// `max_cached_body_bytes`가 `0`임.
+    ZeroMaxCachedBodyBytes
+    /// 핸들 고유 `owner_id` 생성을 위한 CSPRNG(`std.sys.Random`) 호출에 실패함.
+    RandomUnavailable
+}
+
+/// 분산 멱등성 저장소 설정.
+pub struct Config {
+    /// `pkg/redis` 연결 설정(`std.Show`에서 비밀번호 자동 마스킹).
+    pub redis: redis.Config
+    /// Redis 해시 키 접두사(기본 `"pump:idem:"`, 공백 없는 가시 ASCII `1..=64`바이트).
+    pub key_prefix: str = "pump:idem:"
+    /// 역직렬화 및 저장 시 허용할 최대 `2xx` 응답 본문 바이트 크기.
+    pub max_cached_body_bytes: u64 = pump.DEFAULT_MAX_CACHED_BODY_BYTES
+}
+
+/// 로컬·LAN 기본 타임아웃(`200ms`)과 `RESP2` 프로토콜을 적용한 [[Config]]를 반환한다.
+pub fn Config.basic(host: str, port: u16) -> Config {
+    Config {
+        redis: redis.Config {
+            host: host.clone()
+            port
+            protocol: .Resp2
+            connect_timeout_ms: DEFAULT_REDIS_TIMEOUT_MS
+            read_timeout_ms: DEFAULT_REDIS_TIMEOUT_MS
+            write_timeout_ms: DEFAULT_REDIS_TIMEOUT_MS
+        }
+    }
+}
+
+/// 검증을 마친 불변 설정 복사본.
+priv struct ValidatedConfig {
+    redis: redis.Config
+    key_prefix: str
+    max_cached_body_bytes: u64
+    owner_id: str
+}
+
+/// `Config`의 접두사, 타임아웃 상한(`1..=5000ms`), 본문 상한을 검증한다.
+priv fn validate_config(cfg: Config, move owner_id: str) -> ValidatedConfig fails { ConfigError } {
+    let plen = cfg.key_prefix.len()
+    if plen == 0u64 || plen > MAX_KEY_PREFIX_BYTES {
+        fail ConfigError.InvalidKeyPrefix
+    }
+    for i in 0u64..plen {
+        let b = cfg.key_prefix.byte(i)
+        if b < 33u8 || b > 126u8 {
+            fail ConfigError.InvalidKeyPrefix
+        }
+    }
+    let ct = cfg.redis.connect_timeout_ms
+    let rt = cfg.redis.read_timeout_ms
+    let wt = cfg.redis.write_timeout_ms
+    if ct == 0u64 || ct > MAX_REDIS_TIMEOUT_MS
+        || rt == 0u64 || rt > MAX_REDIS_TIMEOUT_MS
+        || wt == 0u64 || wt > MAX_REDIS_TIMEOUT_MS {
+        fail ConfigError.InvalidTimeout
+    }
+    if cfg.max_cached_body_bytes == 0u64 {
+        fail ConfigError.ZeroMaxCachedBodyBytes
+    }
+    ValidatedConfig {
+        redis: cfg.redis.clone()
+        key_prefix: cfg.key_prefix.clone()
+        max_cached_body_bytes: cfg.max_cached_body_bytes
+        owner_id
+    }
+}
+
+/// CSPRNG에서 16바이트를 읽어 인스턴스 간 `token` 충돌을 막는 32자 hex `owner_id`를 만든다.
+priv fn generate_owner_id() -> str needs { std.sys.Random } fails { ConfigError } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        std.os.Errno { .. } => fail ConfigError.RandomUnavailable
+    }
+    if raw.len() != 16u64 {
+        fail ConfigError.RandomUnavailable
+    }
+    bytes_to_hex(raw.view_of())
+}
+
+/// 바이트 슬라이스를 소문자 16진수 문자열로 인코딩한다.
+priv fn bytes_to_hex(data: [u8]) -> str {
+    let digits: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    for i in 0u64..data.len() {
+        let b = data[i]
+        out.push_byte(digits[(b >> 4u8).to_u64()])
+        out.push_byte(digits[(b & 0x0Fu8).to_u64()])
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// 단일 16진 ASCII 문자를 `0..=15` 니블로 변환한다.
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+/// 16진수 바이트 슬라이스를 원시 바이트 버퍼로 엄격 디코딩한다.
+priv fn hex_to_bytes(hex: [u8]) -> Option<Vec<u8>> {
+    let n = hex.len()
+    if (n & 1u64) != 0u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(n / 2u64)
+    let i: u64 = 0u64
+    while i < n {
+        let hi = hex_nibble(hex[i])?
+        let lo = hex_nibble(hex[i + 1u64])?
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    .Some(move out)
+}
+
+/// 8바이트 리틀엔디언 길이 접두사와 함께 바이트를 SHA-256에 주입한다.
+priv fn hash_lp(mut h: std.crypto.Sha256, data: [u8]) {
+    let n = data.len()
+    let len_buf: [u8; 8] = [
+        (n & 0xFFu64).to_u8()
+        ((n >> 8u64) & 0xFFu64).to_u8()
+        ((n >> 16u64) & 0xFFu64).to_u8()
+        ((n >> 24u64) & 0xFFu64).to_u8()
+        ((n >> 32u64) & 0xFFu64).to_u8()
+        ((n >> 40u64) & 0xFFu64).to_u8()
+        ((n >> 48u64) & 0xFFu64).to_u8()
+        ((n >> 56u64) & 0xFFu64).to_u8()
+    ]
+    std.crypto.Sha256.update(mut h, len_buf[0..8])
+    std.crypto.Sha256.update(mut h, data)
+}
+
+/// `pump.IdempotencyScope`를 구분자 충돌·초장문 키 주입 없는 고정 길이 Redis 키로 변환한다.
+///
+/// `tenant_id`의 `.None`과 `.Some("")`를 명시적 태그 바이트(`0`/`1`)로 구분한다.
+pub fn derive_redis_key(prefix: str, scope: pump.IdempotencyScope) -> str {
+    let h = std.crypto.Sha256.new()
+    let dom = std.bytes.of_str(KEY_HASH_DOMAIN)
+    std.crypto.Sha256.update(mut h, dom.view_of())
+    match scope.tenant_id {
+        .None => {
+            let tag: [u8; 1] = [0u8]
+            std.crypto.Sha256.update(mut h, tag[0..1])
+        }
+        .Some(t) => {
+            let tag: [u8; 1] = [1u8]
+            std.crypto.Sha256.update(mut h, tag[0..1])
+            let tb = std.bytes.of_str(t)
+            hash_lp(mut h, tb.view_of())
+        }
+    }
+    let sb = std.bytes.of_str(scope.subject)
+    hash_lp(mut h, sb.view_of())
+    let mb = std.bytes.of_str(http.method_name(scope.method))
+    hash_lp(mut h, mb.view_of())
+    let rb = std.bytes.of_str(scope.route_pattern)
+    hash_lp(mut h, rb.view_of())
+    let kb = std.bytes.of_str(scope.key)
+    hash_lp(mut h, kb.view_of())
+    let digest: [u8; 32] = std.crypto.Sha256.finish(mut h)
+    let out: str = ""
+    out.push(prefix)
+    out.push(bytes_to_hex(digest[0..32]))
+    out
+}
+
+/// `u32` 값을 리틀엔디언 4바이트로 기록한다.
+priv fn push_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// `u64` 값을 리틀엔디언 8바이트로 기록한다.
+priv fn push_u64_le(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte((v & 0xFFu64).to_u8())
+    out.push_byte(((v >> 8u64) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 16u64) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 24u64) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 32u64) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 40u64) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 48u64) & 0xFFu64).to_u8())
+    out.push_byte(((v >> 56u64) & 0xFFu64).to_u8())
+}
+
+/// 리틀엔디언 `u16`을 경계 안전하게 읽는다.
+priv fn read_u16_le(data: [u8], mut off: u64) -> Option<u16> {
+    if off > data.len() || data.len() - off < 2u64 {
+        return .None
+    }
+    let b0 = data[off].to_u16()
+    let b1 = data[off + 1u64].to_u16()
+    off += 2u64
+    .Some(b0 | (b1 << 8u16))
+}
+
+/// 리틀엔디언 `u32`를 경계 안전하게 읽는다.
+priv fn read_u32_le(data: [u8], mut off: u64) -> Option<u32> {
+    if off > data.len() || data.len() - off < 4u64 {
+        return .None
+    }
+    let b0 = data[off].to_u32()
+    let b1 = data[off + 1u64].to_u32()
+    let b2 = data[off + 2u64].to_u32()
+    let b3 = data[off + 3u64].to_u32()
+    off += 4u64
+    .Some(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+}
+
+/// 리틀엔디언 `u64`를 경계 안전하게 읽는다.
+priv fn read_u64_le(data: [u8], mut off: u64) -> Option<u64> {
+    if off > data.len() || data.len() - off < 8u64 {
+        return .None
+    }
+    let v: u64 = 0u64
+    for i in 0u64..8u64 {
+        v = v | (data[off + i].to_u64() << (i * 8u64))
+    }
+    off += 8u64
+    .Some(v)
+}
+
+/// `content_type`에 CRLF 또는 NUL이 포함됐는지 검사한다.
+priv fn has_crlf_or_nul(s: str) -> bool {
+    let raw: [u8] = s
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 0u8 || b == '\r' || b == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+/// 재생 시 복사를 허용하는 안전한 표현 헤더 이름인지 검사한다.
+priv fn is_allowed_replay_header(raw: [u8], name_start: u64, name_end: u64) -> bool {
+    std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "location")
+        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "etag")
+        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "last-modified")
+        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-language")
+        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-location")
+        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-encoding")
+}
+
+/// 오염된 Redis 페이로드의 헤더 주입을 막기 위해 줄 형식·제어 문자·허용 목록을 엄격 검증한다.
+priv fn validate_replay_headers(headers: str) -> bool {
+    let raw: [u8] = headers
+    let n = raw.len()
+    let at: u64 = 0u64
+    while at < n {
+        // 선행 공백/탭(obs-fold) 거부
+        if raw[at] == ' ' || raw[at] == '\t' {
+            return false
+        }
+        let cr = std.bytes.find_byte(raw, at, n, '\r')
+        if cr >= n || cr + 1u64 >= n || raw[cr + 1u64] != '\n' {
+            return false
+        }
+        // 라인 내부 단독 LF·NUL 거부
+        let colon: u64 = cr
+        let i: u64 = at
+        while i < cr {
+            let b = raw[i]
+            if b == 0u8 || b == '\n' {
+                return false
+            }
+            if b == ':' && colon == cr {
+                colon = i
+            }
+            i += 1u64
+        }
+        if colon <= at || colon >= cr {
+            return false
+        }
+        // RFC 9110 토큰 이름 검증(콜론 직전 공백·탭 포함 거부)
+        if http.token_end(raw, at, colon) != colon {
+            return false
+        }
+        if !is_allowed_replay_header(raw, at, colon) {
+            return false
+        }
+        at = cr + 2u64
+    }
+    true
+}
+
+/// `pump.IdempotencyCachedResponse`를 상한 검증 후 바이너리 안전 16진수 문자열로 직렬화한다.
+pub fn encode_cached_response_hex(
+    resp: pump.IdempotencyCachedResponse,
+    max_cached_body_bytes: u64
+) -> Option<str> {
+    if resp.status < 200u16 || resp.status > 299u16 {
+        return .None
+    }
+    if has_crlf_or_nul(resp.content_type) || !validate_replay_headers(resp.headers) {
+        return .None
+    }
+    let ct_len = resp.content_type.len()
+    let hdr_len = resp.headers.len()
+    if ct_len > pump.MAX_CACHED_HEADERS_BYTES || hdr_len > pump.MAX_CACHED_HEADERS_BYTES - ct_len {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(RECORD_MAGIC_0)
+    out.push_byte(RECORD_MAGIC_1)
+    out.push_byte(RECORD_MAGIC_2)
+    out.push_byte(RECORD_MAGIC_3)
+    out.push_byte((resp.status & 0xFFu16).to_u8())
+    out.push_byte(((resp.status >> 8u16) & 0xFFu16).to_u8())
+
+    match resp.body {
+        .Empty => {
+            out.push_byte(0u8)
+            push_u32_le(mut out, ct_len.to_u32())
+            out.push_str(resp.content_type)
+            push_u32_le(mut out, hdr_len.to_u32())
+            out.push_str(resp.headers)
+        }
+        .Text(s) => {
+            if s.len() > max_cached_body_bytes || s.len() > std.u32.MAX.to_u64() {
+                return .None
+            }
+            out.push_byte(1u8)
+            push_u32_le(mut out, ct_len.to_u32())
+            out.push_str(resp.content_type)
+            push_u32_le(mut out, hdr_len.to_u32())
+            out.push_str(resp.headers)
+            push_u32_le(mut out, s.len().to_u32())
+            out.push_str(s)
+        }
+        .Bytes(v) => {
+            if v.len() > max_cached_body_bytes || v.len() > std.u32.MAX.to_u64() {
+                return .None
+            }
+            out.push_byte(2u8)
+            push_u32_le(mut out, ct_len.to_u32())
+            out.push_str(resp.content_type)
+            push_u32_le(mut out, hdr_len.to_u32())
+            out.push_str(resp.headers)
+            push_u32_le(mut out, v.len().to_u32())
+            out.push_bytes(v.view_of())
+        }
+        .SizedEmpty(n) => {
+            out.push_byte(3u8)
+            push_u64_le(mut out, n)
+            push_u32_le(mut out, ct_len.to_u32())
+            out.push_str(resp.content_type)
+            push_u32_le(mut out, hdr_len.to_u32())
+            out.push_str(resp.headers)
+        }
+    }
+    .Some(bytes_to_hex(out.view_of()))
+}
+
+/// 16진수 인코딩 페이로드를 경계·상한 검증과 함께 `pump.IdempotencyCachedResponse`로 복원한다.
+pub fn decode_cached_response_hex(
+    hex_str: [u8],
+    max_cached_body_bytes: u64
+) -> Option<pump.IdempotencyCachedResponse> {
+    let raw_vec = hex_to_bytes(hex_str)?
+    let data: [u8] = raw_vec.view_of()
+    let total = data.len()
+    if total < 7u64 {
+        return .None
+    }
+    if data[0u64] != RECORD_MAGIC_0
+        || data[1u64] != RECORD_MAGIC_1
+        || data[2u64] != RECORD_MAGIC_2
+        || data[3u64] != RECORD_MAGIC_3 {
+        return .None
+    }
+    let off: u64 = 4u64
+    let status = read_u16_le(data, mut off)?
+    if status < 200u16 || status > 299u16 {
+        return .None
+    }
+    if off >= total {
+        return .None
+    }
+    let body_kind = data[off]
+    off += 1u64
+    let sized_len: u64 = if body_kind == 3u8 {
+        read_u64_le(data, mut off)?
+    } else {
+        0u64
+    }
+    if body_kind > 3u8 {
+        return .None
+    }
+    let ct_len = read_u32_le(data, mut off)?.to_u64()
+    if ct_len > pump.MAX_CACHED_HEADERS_BYTES || off > total || ct_len > total - off {
+        return .None
+    }
+    let content_type = (try std.bytes.to_str(data[off..off + ct_len])).ok()?
+    if has_crlf_or_nul(content_type) {
+        return .None
+    }
+    off += ct_len
+    let hdr_len = read_u32_le(data, mut off)?.to_u64()
+    if hdr_len > pump.MAX_CACHED_HEADERS_BYTES - ct_len || off > total || hdr_len > total - off {
+        return .None
+    }
+    let headers = (try std.bytes.to_str(data[off..off + hdr_len])).ok()?
+    if !validate_replay_headers(headers) {
+        return .None
+    }
+    off += hdr_len
+
+    let body: pump.IdempotencyCachedBody = match body_kind {
+        0u8 => pump.IdempotencyCachedBody.Empty
+        1u8 => {
+            let blen = read_u32_le(data, mut off)?.to_u64()
+            if blen > max_cached_body_bytes || off > total || blen > total - off {
+                return .None
+            }
+            let text = (try std.bytes.to_str(data[off..off + blen])).ok()?
+            off += blen
+            pump.IdempotencyCachedBody.Text(move text)
+        }
+        2u8 => {
+            let blen = read_u32_le(data, mut off)?.to_u64()
+            if blen > max_cached_body_bytes || off > total || blen > total - off {
+                return .None
+            }
+            let bytes: Vec<u8> = Vec.with_capacity(blen)
+            for i in 0u64..blen {
+                bytes.push(data[off + i])
+            }
+            off += blen
+            pump.IdempotencyCachedBody.Bytes(move bytes)
+        }
+        3u8 => pump.IdempotencyCachedBody.SizedEmpty(sized_len)
+        _ => return .None
+    }
+    if off != total {
+        return .None
+    }
+    .Some(pump.IdempotencyCachedResponse {
+        status
+        content_type: move content_type
+        headers: move headers
+        body
+    })
+}
+
+/// 나노초 값을 최소 `1ms` 올림 변환한다(`0`이면 `0` 반환).
+priv fn ns_to_ms_ceil(ns: u64) -> u64 {
+    if ns == 0u64 {
+        0u64
+    } else {
+        (ns - 1u64) / 1_000_000u64 + 1u64
+    }
+}
+
+/// `u64` 값을 10진 `str`로 변환한다.
+priv fn u64_dec(v: u64) -> str {
+    let out: str = ""
+    std.text.push_u64(mut out, v)
+    out
+}
+
+/// `Option<redis.Client>` 슬롯 내부의 열린 연결을 안전하게 해제한다.
+priv fn drop_client_slot(move slot: std.sync.Mutex<Option<redis.Client>>) needs { std.sys.Net, std.sys.Poll } {
+    let opt = std.sync.Mutex.into_inner<Option<redis.Client>>(move slot)
+    if move opt is .Some(c) {
+        c.close()
+    }
+}
+
+/// 현재 연결을 재사용하거나 필요 시 새로 연결해 Lua `EVAL`을 실행하고, 오류 시 연결을 폐기한다.
+priv fn exec_eval(
+    cfg: ValidatedConfig,
+    slot: std.sync.Mutex<Option<redis.Client>>,
+    script: str,
+    keys: [str],
+    args: [str]
+) -> Option<redis.Value> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    std.sync.Mutex.with(slot) { mut opt =>
+        let existing: Option<redis.Client> = std.mem.replace(mut opt, .None)
+        let client_opt: Option<redis.Client> = match move existing {
+            .Some(c) => if c.is_closed() {
+                c.close()
+                .None
+            } else {
+                .Some(move c)
+            }
+            .None => .None
+        }
+        let client: redis.Client = match move client_opt {
+            .Some(c) => move c
+            .None => try {
+                redis.Client.connect(cfg.redis.clone())?
+            } catch {
+                redis.Error.Config(_)
+                | redis.Error.Io(_)
+                | redis.Error.Timeout(_)
+                | redis.Error.Protocol(_)
+                | redis.Error.Server(_)
+                | redis.Error.Auth(_)
+                | redis.Error.Tls(_)
+                | redis.Error.TypeMismatch { .. }
+                | redis.Error.Closed
+                | redis.Error.BufferLimit(_)
+                | redis.Error.Unsupported(_) => return .None
+            }
+        }
+        let res: Option<redis.Value> = try {
+            Option<redis.Value>.Some(client.eval(script, keys, args)?)
+        } catch {
+            redis.Error.Config(_)
+            | redis.Error.Io(_)
+            | redis.Error.Timeout(_)
+            | redis.Error.Protocol(_)
+            | redis.Error.Server(_)
+            | redis.Error.Auth(_)
+            | redis.Error.Tls(_)
+            | redis.Error.TypeMismatch { .. }
+            | redis.Error.Closed
+            | redis.Error.BufferLimit(_)
+            | redis.Error.Unsupported(_) => .None
+        }
+        match move res {
+            .Some(val) => {
+                if !client.is_closed() {
+                    let old = std.mem.replace(mut opt, .Some(move client))
+                    if move old is .Some(prev) {
+                        prev.close()
+                    }
+                } else {
+                    client.close()
+                }
+                .Some(move val)
+            }
+            .None => {
+                client.close()
+                .None
+            }
+        }
+    }
+}
+
+/// Redis 응답 `Value`를 바이트 뷰 기반 문자열 태그 비교로 해석한다.
+priv fn value_as_bytes(v: redis.Value) -> Option<Vec<u8>> {
+    match v {
+        .SimpleString(s) => .Some(std.bytes.of_str(s))
+        .Bulk(xs) => .Some(xs.clone())
+        _ => .None
+    }
+}
+
+/// 인스턴스 고유 `owner_id`와 요청 단조 `token`을 결합한 전역 펜싱 토큰 문자열을 만든다.
+priv fn format_fencing_token(owner_id: str, token: u64) -> str {
+    "${owner_id}:${u64_dec(token)}"
+}
+
+/// 설정 검증과 `owner_id` 생성을 단일 호출로 수행한다(`layer` 초기화 제약 대응).
+priv fn init_validated_config(cfg: Config) -> ValidatedConfig needs { std.sys.Random } fails { ConfigError } {
+    let owner_id = generate_owner_id()?
+    validate_config(cfg, move owner_id)?
+}
+
+/// `pump.redis` 기반 분산 `pump.IdempotencyStore` 레이어.
+///
+/// 지연 연결(lazy connect)로 Redis `Client`를 내부 `Mutex`에 보유하며,
+/// `provide` 종료 시 `defer`로 열린 소켓을 자동 해제한다.
+pub layer RedisIdempotencyStore(config: Config): pump.IdempotencyStore needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { ConfigError } {
+    let cfg: ValidatedConfig = init_validated_config(config)?
+    let slot: std.sync.Mutex<Option<redis.Client>> = std.sync.Mutex.new<Option<redis.Client>>(Option.None)
+    defer drop_client_slot(move slot)
+
+    fn acquire(
+        scope: pump.IdempotencyScope,
+        fingerprint: [u8; 32],
+        token: u64,
+        _now_ns: u64,
+        policy: pump.IdempotencyStorePolicy
+    ) -> pump.IdempotencyAcquireResult {
+        // inflight_lease_ns == 0이어도 프로세스 강제 종료 시 영구 키 누수를 막기 위해 ttl_ms를 임대 상한으로 사용한다.
+        let lease_ns = if policy.inflight_lease_ns > 0u64 {
+            policy.inflight_lease_ns
+        } else {
+            policy.ttl_ns
+        }
+        let lease_ms_val = ns_to_ms_ceil(lease_ns)
+        if lease_ms_val == 0u64 {
+            return pump.IdempotencyAcquireResult.Unavailable503
+        }
+        let key = derive_redis_key(cfg.key_prefix, scope)
+        let fp_hex = bytes_to_hex(fingerprint[0..32])
+        let tok_str = format_fencing_token(cfg.owner_id, token)
+        let lease_ms = u64_dec(lease_ms_val)
+        let .Some(reply) = exec_eval(cfg, slot, ACQUIRE_LUA, [key], [fp_hex, tok_str, lease_ms]) else {
+            return pump.IdempotencyAcquireResult.Unavailable503
+        }
+        let items: Vec<redis.Value> = match move reply {
+            .Array(xs) => move xs
+            _ => return pump.IdempotencyAcquireResult.Unavailable503
+        }
+        if items.is_empty() {
+            return pump.IdempotencyAcquireResult.Unavailable503
+        }
+        let .Some(tag_bytes) = value_as_bytes(items[0u64]) else {
+            return pump.IdempotencyAcquireResult.Unavailable503
+        }
+        let tag: [u8] = tag_bytes.view_of()
+        if std.bytes.eq(tag, b"ACQUIRED") {
+            return pump.IdempotencyAcquireResult.Proceed
+        }
+        if std.bytes.eq(tag, b"CONFLICT") || std.bytes.eq(tag, b"TOOLARGE") {
+            return pump.IdempotencyAcquireResult.Conflict409
+        }
+        if std.bytes.eq(tag, b"MISMATCH") {
+            return pump.IdempotencyAcquireResult.Mismatch422
+        }
+        if std.bytes.eq(tag, b"REPLAY") && items.len() >= 2u64 {
+            let .Some(data_bytes) = value_as_bytes(items[1u64]) else {
+                return pump.IdempotencyAcquireResult.Unavailable503
+            }
+            return match move decode_cached_response_hex(data_bytes.view_of(), cfg.max_cached_body_bytes) {
+                .Some(resp) => pump.IdempotencyAcquireResult.Replay(move resp)
+                .None => pump.IdempotencyAcquireResult.Unavailable503
+            }
+        }
+        pump.IdempotencyAcquireResult.Unavailable503
+    }
+
+    fn complete(
+        scope: pump.IdempotencyScope,
+        token: u64,
+        fingerprint: [u8; 32],
+        entry: pump.IdempotencyCompletion,
+        _completed_ns: u64,
+        policy: pump.IdempotencyStorePolicy
+    ) {
+        let ttl_ms_val = ns_to_ms_ceil(policy.ttl_ns)
+        if ttl_ms_val == 0u64 {
+            return
+        }
+        let key = derive_redis_key(cfg.key_prefix, scope)
+        let fp_hex = bytes_to_hex(fingerprint[0..32])
+        let tok_str = format_fencing_token(cfg.owner_id, token)
+        let ttl_ms = u64_dec(ttl_ms_val)
+        let (state_name, data_hex): (str, str) = match entry {
+            .TooLarge => ("toolarge", "")
+            .Cached(resp) => match encode_cached_response_hex(resp, cfg.max_cached_body_bytes) {
+                .Some(hex) => ("completed", move hex)
+                .None => ("toolarge", "")
+            }
+        }
+        let _ = exec_eval(
+            cfg,
+            slot,
+            COMPLETE_LUA,
+            [key],
+            [tok_str, state_name, fp_hex, data_hex, ttl_ms]
+        )
+    }
+
+    fn abort(scope: pump.IdempotencyScope, token: u64) {
+        let key = derive_redis_key(cfg.key_prefix, scope)
+        let tok_str = format_fencing_token(cfg.owner_id, token)
+        let _ = exec_eval(cfg, slot, ABORT_LUA, [key], [tok_str])
+    }
+}
