@@ -95,9 +95,9 @@ test "modular pipeline covers health, drain, openapi, 401/403/404, 201/422/429, 
         pump.Authenticator.StaticTokens(move test_tokens()),
         pump.HealthProbe.AlwaysOk,
         ModularApp,
+        pump.OpenApiRoute(spec, "/openapi.json"),
         pump.RateLimit(rl_cfg),
         pump.AuthGuard(auth_policy),
-        pump.OpenApiRoute(spec, "/openapi.json"),
         pump.HealthRoutes(drain_routes),
         pump.BodyLimit(pump.BodyLimitConfig {}),
         pump.ProblemErrors,
@@ -131,8 +131,16 @@ test "modular pipeline covers health, drain, openapi, 401/403/404, 201/422/429, 
         let r_ready_ok = client.send(pump.TestRequest.get("/readyz"))
         assert r_ready_ok.status() == 200u16
 
-        let r_openapi = client.send(pump.TestRequest.get("/openapi.json"))
+        let r_openapi_unauth = client.send(pump.TestRequest.get("/openapi.json"))
+        assert r_openapi_unauth.status() == 401u16
+        assert r_openapi_unauth.header("www-authenticate").is_some()
+
+        let r_openapi = client.send(
+            pump.TestRequest.get("/openapi.json")
+                .with_bearer("test-admin-secret-tok")
+        )
         assert r_openapi.status() == 200u16
+        assert r_openapi.header("cache-control") == .Some("no-store")
         let doc_text = expect_body(r_openapi)
         assert doc_text.contains("\"openapi\":\"3.1.0\"")
         assert doc_text.contains("\"/v1/users\"")
@@ -218,7 +226,7 @@ test "modular pipeline covers health, drain, openapi, 401/403/404, 201/422/429, 
 
     // 6. 구조화 접근 로그 검증: request_id 포함, Bearer 비밀값 미노출
     let recs = log_buf.drain()
-    assert recs.len() == 14u64
+    assert recs.len() == 15u64
     let saw_create_req_id = false
     for rec in recs {
         assert !record_has_secret(rec, "test-user-secret-tok")
@@ -236,13 +244,204 @@ test "modular pipeline covers health, drain, openapi, 401/403/404, 201/422/429, 
     assert saw_create_req_id
 
     // 7. 고정 카디널리티 HTTP 메트릭 집계 검증
-    // 총 14건: 2xx=6(/healthz, /readyz ready, /openapi.json, POST 201, GET 200, /healthz drain)
-    //          4xx=6(401, 401, 403, 404, 422, 429)
+    // 총 15건: 2xx=6(/healthz, /readyz ready, /openapi.json auth, POST 201, GET 200, /healthz drain)
+    //          4xx=7(/openapi.json 401, 401, 401, 403, 404, 422, 429)
     //          5xx=2(/readyz starting, /readyz draining)
-    assert http_metrics.total() == 14u64
+    assert http_metrics.total() == 15u64
     assert http_metrics.status_2xx() == 6u64
     assert http_metrics.status_3xx() == 0u64
-    assert http_metrics.status_4xx() == 6u64
+    assert http_metrics.status_4xx() == 7u64
     assert http_metrics.status_5xx() == 2u64
-    assert http_metrics.duration_count() == 14u64
+    assert http_metrics.duration_count() == 15u64
+}
+
+test "tasks list and get enforce BOLA ownership isolation for non-admin users" {
+    let drain = pump.DrainState.new()
+    defer drain.release()
+    let drain_routes = drain.share()
+    defer drain_routes.release()
+
+    let spec = build_spec()
+    let auth_policy = build_auth_policy()
+    let rl_cfg = pump.RateLimitConfig {
+        key: pump.RateLimitKey.PrincipalSub
+        rate: ratelimit.Rate.per_second(10u64)
+        burst: 16u64
+    }
+
+    provide {
+        std.sys.Clock.Test,
+        std.Log.Null,
+        pump.RequestCtx.Slot,
+        pump.Authenticator.StaticTokens(move test_tokens()),
+        pump.HealthProbe.AlwaysOk,
+        ModularApp,
+        pump.OpenApiRoute(spec, "/openapi.json"),
+        pump.RateLimit(rl_cfg),
+        pump.AuthGuard(auth_policy),
+        pump.HealthRoutes(drain_routes),
+    } {
+        std.sys.Clock.Test.set_step(std.time.nanos(0u64))
+        let client = try {
+            pump.TestClient.new()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+
+        let r_alice_create = client.send(
+            pump.TestRequest.post_json("/v1/tasks", NewTask { title: "alice secret task" })
+                .with_bearer("test-admin-secret-tok")
+        )
+        assert r_alice_create.status() == 201u16
+
+        let r_bob_create = client.send(
+            pump.TestRequest.post_json("/v1/tasks", NewTask { title: "bob own task" })
+                .with_bearer("test-user-secret-tok")
+        )
+        assert r_bob_create.status() == 201u16
+
+        // 일반 사용자 bob은 타인(alice)의 작업을 목록과 단건 조회 모두에서 볼 수 없어야 한다.
+        let r_bob_list = client.send(
+            pump.TestRequest.get("/v1/tasks")
+                .with_bearer("test-user-secret-tok")
+        )
+        assert r_bob_list.status() == 200u16
+        let bob_items: Vec<TaskItem> = try {
+            r_bob_list.json<Vec<TaskItem>>()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert bob_items.len() == 1u64
+        assert bob_items[0] == TaskItem { id: 2u64, owner: "bob", title: "bob own task" }
+
+        let r_bob_get_alice = client.send(
+            pump.TestRequest.get("/v1/tasks/1")
+                .with_bearer("test-user-secret-tok")
+        )
+        assert r_bob_get_alice.status() == 404u16
+
+        let r_bob_get_missing = client.send(
+            pump.TestRequest.get("/v1/tasks/999")
+                .with_bearer("test-user-secret-tok")
+        )
+        assert r_bob_get_missing.status() == 404u16
+
+        let r_bob_get_own = client.send(
+            pump.TestRequest.get("/v1/tasks/2")
+                .with_bearer("test-user-secret-tok")
+        )
+        assert r_bob_get_own.status() == 200u16
+
+        // 관리자 alice는 전체 목록과 두 작업 단건 조회에 모두 접근할 수 있어야 한다.
+        let r_admin_list = client.send(
+            pump.TestRequest.get("/v1/tasks")
+                .with_bearer("test-admin-secret-tok")
+        )
+        assert r_admin_list.status() == 200u16
+        let admin_items: Vec<TaskItem> = try {
+            r_admin_list.json<Vec<TaskItem>>()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert admin_items.len() == 2u64
+
+        let r_admin_get_1 = client.send(
+            pump.TestRequest.get("/v1/tasks/1")
+                .with_bearer("test-admin-secret-tok")
+        )
+        assert r_admin_get_1.status() == 200u16
+
+        let r_admin_get_2 = client.send(
+            pump.TestRequest.get("/v1/tasks/2")
+                .with_bearer("test-admin-secret-tok")
+        )
+        assert r_admin_get_2.status() == 200u16
+    }
+}
+
+test "build_runtime_tokens fails closed unless env tokens are set or demo opt-in is enabled" {
+    provide { std.sys.Env.Empty } {
+        assert build_runtime_tokens().is_none()
+    }
+
+    let only_user = try {
+        std.sys.EnvMap.from([("PUMP_USER_TOKEN", "u-tok")])?
+    } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    provide { std.sys.Env.Fixed(move only_user) } {
+        assert build_runtime_tokens().is_none()
+    }
+
+    let blank_admin = try {
+        std.sys.EnvMap.from([("PUMP_USER_TOKEN", "u-tok"), ("PUMP_ADMIN_TOKEN", "   ")])?
+    } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    provide { std.sys.Env.Fixed(move blank_admin) } {
+        assert build_runtime_tokens().is_none()
+    }
+
+    let demo_off = try {
+        std.sys.EnvMap.from([("PUMP_ALLOW_DEMO_TOKENS", "0")])?
+    } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    provide { std.sys.Env.Fixed(move demo_off) } {
+        assert build_runtime_tokens().is_none()
+    }
+
+    let demo_on = try {
+        std.sys.EnvMap.from([("PUMP_ALLOW_DEMO_TOKENS", "1")])?
+    } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    provide { std.sys.Env.Fixed(move demo_on) } {
+        let .Some(entries) = build_runtime_tokens() else {
+            assert false
+            return
+        }
+        assert entries.len() == 2u64
+        assert entries[0].token == "demo-user-token"
+        assert entries[1].token == "demo-admin-token"
+    }
+
+    let explicit = try {
+        std.sys.EnvMap.from([("PUMP_USER_TOKEN", "real-user-tok"), ("PUMP_ADMIN_TOKEN", "real-admin-tok")])?
+    } catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    provide { std.sys.Env.Fixed(move explicit) } {
+        let .Some(entries) = build_runtime_tokens() else {
+            assert false
+            return
+        }
+        assert entries.len() == 2u64
+        assert entries[0].token == "real-user-tok"
+        assert entries[1].token == "real-admin-tok"
+    }
 }

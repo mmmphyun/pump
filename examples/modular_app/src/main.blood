@@ -2,10 +2,10 @@
 ///
 /// 파이프라인 순서(요청 진입 -> 핸들러, `provide` 블록에서는 오른쪽 -> 왼쪽으로 실행):
 /// `RequestId` -> `AccessLog` -> `Metrics` -> `SecurityHeaders` -> `Cors` -> `ProblemErrors`
-/// -> `BodyLimit` -> `HealthRoutes` -> `OpenApiRoute` -> `AuthGuard` -> `RateLimit` -> `ModularApp`.
+/// -> `BodyLimit` -> `HealthRoutes` -> `AuthGuard` -> `RateLimit` -> `OpenApiRoute` -> `ModularApp`.
 ///
-/// `HealthRoutes`와 `OpenApiRoute`를 `AuthGuard` 바깥에 두어 `/healthz`·`/readyz`·`/openapi.json`만
-/// 미인증 공개하고, 그 외 모든 요청은 `AuthGuard`에서 `401 -> 404/405 -> 403` 우선순위로 차단한다.
+/// `HealthRoutes`만 `AuthGuard` 바깥에 두어 `/healthz`·`/readyz` 프로브를 공개하고,
+/// `/openapi.json`을 포함한 나머지 모든 요청은 `AuthGuard`에서 `401 -> 404/405 -> 403` 우선순위로 차단한다.
 namespace modular
 
 /// `Users` 모듈의 라우트 ID 시작점.
@@ -230,16 +230,39 @@ priv layer ModularApp: http.App needs { pump.RequestCtx } {
             return handle_users_list()
         }
         if req.route_id == tasks_tbl.list_id {
-            let items = std.sync.Shared.with_mutex(store) { ts => ts.clone() }
+            let .Some(principal) = pump.RequestCtx.principal() else {
+                return http.Response.status_problem(401u16)
+            }
+            let is_admin = principal.has_role("admin")
+            let subject = principal.subject
+            let items: Vec<TaskItem> = std.sync.Shared.with_mutex(store) { ts =>
+                if is_admin {
+                    ts.clone()
+                } else {
+                    let owned: Vec<TaskItem> = []
+                    for t in ts {
+                        if t.owner == subject {
+                            owned.push(t.clone())
+                        }
+                    }
+                    owned
+                }
+            }
             return http.Response.json(200u16, items)
         }
         if req.route_id == tasks_tbl.get_id {
+            let .Some(principal) = pump.RequestCtx.principal() else {
+                return http.Response.status_problem(401u16)
+            }
             let .Some(id) = parse_task_id(req) else {
                 return http.Response.status_problem(400u16)
             }
+            let is_admin = principal.has_role("admin")
+            let subject = principal.subject
             let found: Option<TaskItem> = std.sync.Shared.with_mutex(store) { ts =>
-                ts.find { t => t.id == id }
+                ts.find { t => t.id == id && (is_admin || t.owner == subject) }
             }
+            // 타인 소유 작업과 미존재 작업 모두 동일한 404로 응답해 ID 존재 여부를 누출하지 않는다.
             return match found {
                 .Some(item) => http.Response.json(200u16, item)
                 .None => http.Response.status_problem(404u16)
@@ -288,13 +311,25 @@ priv layer ModularApp: http.App needs { pump.RequestCtx } {
     }
 }
 
-/// 환경 변수(또는 로컬 데모 전용 기본값)에서 정적 인증 토큰 목록을 구성한다.
+/// 환경 변수에서 정적 인증 토큰 목록을 구성한다.
 ///
-/// 주의: 기본값 문자열은 로컬 예제 실행 전용이며 운영 배포에서는 반드시 환경 변수로 주입해야 한다.
-priv fn build_runtime_tokens() -> Vec<pump.StaticTokenEntry> needs { std.sys.Env } {
-    let user_tok: str = std.sys.Env.var("PUMP_USER_TOKEN") ?? "demo-user-token"
-    let admin_tok: str = std.sys.Env.var("PUMP_ADMIN_TOKEN") ?? "demo-admin-token"
-    [
+/// 보안 제약:
+/// - `PUMP_USER_TOKEN`과 `PUMP_ADMIN_TOKEN` 중 하나라도 없거나 공백뿐이면 fail-closed로 `.None`을 반환한다.
+/// - `PUMP_ALLOW_DEMO_TOKENS=1`이 명시된 경우에만 로컬 예제 전용 기본 토큰으로 폴백한다.
+priv fn build_runtime_tokens() -> Option<Vec<pump.StaticTokenEntry>> needs { std.sys.Env } {
+    let allow_demo: bool = match std.sys.Env.var("PUMP_ALLOW_DEMO_TOKENS") {
+        .Some(v) => v == "1"
+        .None => false
+    }
+    let user_tok: str = match std.sys.Env.var("PUMP_USER_TOKEN") {
+        .Some(v) if !v.trim().is_empty() => v
+        _ => if allow_demo { "demo-user-token" } else { return .None }
+    }
+    let admin_tok: str = match std.sys.Env.var("PUMP_ADMIN_TOKEN") {
+        .Some(v) if !v.trim().is_empty() => v
+        _ => if allow_demo { "demo-admin-token" } else { return .None }
+    }
+    .Some([
         pump.StaticTokenEntry {
             token: user_tok
             principal: pump.Principal {
@@ -309,13 +344,13 @@ priv fn build_runtime_tokens() -> Vec<pump.StaticTokenEntry> needs { std.sys.Env
                 roles: ["admin", "user"]
             }
         }
-    ]
+    ])
 }
 
 /// 전체 보안·관측성·드레인 파이프라인을 조립해 `127.0.0.1:8080`에서 서버를 실행한다.
 ///
 /// `provide` 나열 순서는 안쪽 -> 바깥쪽이며 실행은 오른쪽(`RequestId`) -> 왼쪽(`ModularApp`)이다.
-pub fn main() needs {
+pub fn main() -> u8 needs {
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Net,
@@ -328,6 +363,11 @@ pub fn main() needs {
     pump.AuthConfigError,
     ratelimit.Error,
 } {
+    let .Some(tokens) = build_runtime_tokens() else {
+        std.sys.Stdio.eprintln("error: PUMP_USER_TOKEN and PUMP_ADMIN_TOKEN must be set and non-empty (set PUMP_ALLOW_DEMO_TOKENS=1 only for local demo)")
+        return 1u8
+    }
+
     let drain = pump.DrainState.new()
     defer drain.release()
     let drain_routes = drain.share()
@@ -340,7 +380,6 @@ pub fn main() needs {
 
     let spec = build_spec()
     let auth_policy = build_auth_policy()
-    let tokens = build_runtime_tokens()
     let rl_cfg = pump.RateLimitConfig {
         key: pump.RateLimitKey.PrincipalSub
         rate: ratelimit.Rate.per_second(10u64)
@@ -359,9 +398,9 @@ pub fn main() needs {
         pump.Authenticator.StaticTokens(move tokens),
         pump.HealthProbe.AlwaysOk,
         ModularApp,
+        pump.OpenApiRoute(spec, "/openapi.json"),
         pump.RateLimit(rl_cfg),
         pump.AuthGuard(auth_policy),
-        pump.OpenApiRoute(spec, "/openapi.json"),
         pump.HealthRoutes(drain_routes),
         pump.BodyLimit(pump.BodyLimitConfig {}),
         pump.ProblemErrors,
@@ -373,4 +412,5 @@ pub fn main() needs {
     } {
         pump.ops.serve_with_drain(drain, listener, signals, http.ServeOptions {})?
     }
+    0u8
 }
