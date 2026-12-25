@@ -1,5 +1,5 @@
 /// `idempotency.blood`의 순수 상태 머신 전수 검증(`pkg/verify`), `@budget(0)` 키 검증,
-/// 15개 신뢰 경계·엣지 케이스 및 전체 미들웨어 체인 통합 테스트.
+/// 21개 신뢰 경계·엣지 케이스 및 전체 미들웨어 체인 통합 테스트.
 namespace pump
 
 /// `decide_idempotency_step` 전수 검증 모델 상태: `IdempotencyStepState`(11) * `can_allocate_slot`(2) = 22 조합.
