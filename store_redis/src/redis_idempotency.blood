@@ -18,6 +18,12 @@ pub const DEFAULT_REDIS_TIMEOUT_MS: u64 = 200u64
 /// `key_prefix` 최대 바이트 길이.
 pub const MAX_KEY_PREFIX_BYTES: u64 = 64u64
 
+/// `RedisIdempotencyStore`가 저장·복원할 단일 응답 본문 상한의 절대 최대값(1 MiB).
+pub const MAX_CACHED_BODY_BYTES_CAP: u64 = 1_048_576u64
+
+/// 직렬화 바이너리 고정 헤더 최대 오버헤드(magic 4 + status 2 + kind 1 + sized 8 + ct_len 4 + hdr_len 4 + body_len 4).
+priv const RECORD_MAX_OVERHEAD_BYTES: u64 = 27u64
+
 /// 스코프 키 SHA-256 해시 도메인 분리 태그.
 priv const KEY_HASH_DOMAIN: str = "pump-redis-idem-v1"
 
@@ -107,10 +113,15 @@ priv fn validate_config(cfg: Config, move owner_id: str) -> ValidatedConfig fail
     if cfg.max_cached_body_bytes == 0u64 {
         fail ConfigError.ZeroMaxCachedBodyBytes
     }
+    let eff_max_body = if cfg.max_cached_body_bytes > MAX_CACHED_BODY_BYTES_CAP {
+        MAX_CACHED_BODY_BYTES_CAP
+    } else {
+        cfg.max_cached_body_bytes
+    }
     ValidatedConfig {
         redis: cfg.redis.clone()
         key_prefix: cfg.key_prefix.clone()
-        max_cached_body_bytes: cfg.max_cached_body_bytes
+        max_cached_body_bytes: eff_max_body
         owner_id
     }
 }
@@ -278,32 +289,42 @@ priv fn read_u64_le(data: [u8], mut off: u64) -> Option<u64> {
     .Some(v)
 }
 
-/// `content_type`에 CRLF 또는 NUL이 포함됐는지 검사한다.
-priv fn has_crlf_or_nul(s: str) -> bool {
+/// `content_type`에 ASCII 제어 문자(`0x00..=0x1F`, `0x7F`)가 포함됐는지 검사한다.
+priv fn has_ctl_byte(s: str) -> bool {
     let raw: [u8] = s
     for i in 0u64..raw.len() {
         let b = raw[i]
-        if b == 0u8 || b == '\r' || b == '\n' {
+        if b < 0x20u8 || b == 0x7Fu8 {
             return true
         }
     }
     false
 }
 
-/// 재생 시 복사를 허용하는 안전한 표현 헤더 이름인지 검사한다.
-priv fn is_allowed_replay_header(raw: [u8], name_start: u64, name_end: u64) -> bool {
-    std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "location")
-        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "etag")
-        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "last-modified")
-        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-language")
-        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-location")
-        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-encoding")
+/// 허용된 재생 표현 헤더의 중복 검출용 비트마스크를 반환한다(`0`이면 미허용 헤더).
+priv fn allowed_replay_header_bit(raw: [u8], name_start: u64, name_end: u64) -> u8 {
+    if std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "location") {
+        1u8
+    } else if std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "etag") {
+        2u8
+    } else if std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "last-modified") {
+        4u8
+    } else if std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-language") {
+        8u8
+    } else if std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-location") {
+        16u8
+    } else if std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-encoding") {
+        32u8
+    } else {
+        0u8
+    }
 }
 
-/// 오염된 Redis 페이로드의 헤더 주입을 막기 위해 줄 형식·제어 문자·허용 목록을 엄격 검증한다.
+/// 오염된 Redis 페이로드의 헤더 주입을 막기 위해 줄 형식·제어 문자·허용 목록·중복을 엄격 검증한다.
 priv fn validate_replay_headers(headers: str) -> bool {
     let raw: [u8] = headers
     let n = raw.len()
+    let seen_mask: u8 = 0u8
     let at: u64 = 0u64
     while at < n {
         // 선행 공백/탭(obs-fold) 거부
@@ -314,12 +335,12 @@ priv fn validate_replay_headers(headers: str) -> bool {
         if cr >= n || cr + 1u64 >= n || raw[cr + 1u64] != '\n' {
             return false
         }
-        // 라인 내부 단독 LF·NUL 거부
+        // RFC 9110 §5.5: 값 내부 CTL(0x00..=0x08, 0x0A..=0x1F, 0x7F) 거부(HTAB 0x09만 허용)
         let colon: u64 = cr
         let i: u64 = at
         while i < cr {
             let b = raw[i]
-            if b == 0u8 || b == '\n' {
+            if b != '\t' && (b < 0x20u8 || b == 0x7Fu8) {
                 return false
             }
             if b == ':' && colon == cr {
@@ -334,12 +355,33 @@ priv fn validate_replay_headers(headers: str) -> bool {
         if http.token_end(raw, at, colon) != colon {
             return false
         }
-        if !is_allowed_replay_header(raw, at, colon) {
+        let bit = allowed_replay_header_bit(raw, at, colon)
+        if bit == 0u8 || (seen_mask & bit) != 0u8 {
             return false
         }
+        seen_mask = seen_mask | bit
         at = cr + 2u64
     }
     true
+}
+
+/// 포화 덧셈으로 최대 허용 hex 길이를 계산한다(`Vec` 사전 할당 폭탄 방지).
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if std.u64.MAX - a < b { std.u64.MAX } else { a + b }
+}
+
+/// `max_cached_body_bytes` 기준 허용 가능한 최대 16진수 페이로드 바이트 길이를 반환한다.
+priv fn max_encoded_hex_len(max_cached_body_bytes: u64) -> u64 {
+    let eff_body = if max_cached_body_bytes > MAX_CACHED_BODY_BYTES_CAP {
+        MAX_CACHED_BODY_BYTES_CAP
+    } else {
+        max_cached_body_bytes
+    }
+    let raw_max = saturating_add_u64(
+        saturating_add_u64(RECORD_MAX_OVERHEAD_BYTES, pump.MAX_CACHED_HEADERS_BYTES),
+        eff_body
+    )
+    if raw_max > std.u64.MAX / 2u64 { std.u64.MAX } else { raw_max * 2u64 }
 }
 
 /// `pump.IdempotencyCachedResponse`를 상한 검증 후 바이너리 안전 16진수 문자열로 직렬화한다.
@@ -350,7 +392,7 @@ pub fn encode_cached_response_hex(
     if resp.status < 200u16 || resp.status > 299u16 {
         return .None
     }
-    if has_crlf_or_nul(resp.content_type) || !validate_replay_headers(resp.headers) {
+    if has_ctl_byte(resp.content_type) || !validate_replay_headers(resp.headers) {
         return .None
     }
     let ct_len = resp.content_type.len()
@@ -415,6 +457,10 @@ pub fn decode_cached_response_hex(
     hex_str: [u8],
     max_cached_body_bytes: u64
 ) -> Option<pump.IdempotencyCachedResponse> {
+    // 힙 할당 전에 hex 길이를 상한으로 차단해 과대·변조 페이로드 OOM을 방지한다.
+    if hex_str.len() > max_encoded_hex_len(max_cached_body_bytes) {
+        return .None
+    }
     let raw_vec = hex_to_bytes(hex_str)?
     let data: [u8] = raw_vec.view_of()
     let total = data.len()
@@ -450,7 +496,7 @@ pub fn decode_cached_response_hex(
         return .None
     }
     let content_type = (try std.bytes.to_str(data[off..off + ct_len])).ok()?
-    if has_crlf_or_nul(content_type) {
+    if has_ctl_byte(content_type) {
         return .None
     }
     off += ct_len
@@ -526,6 +572,9 @@ priv fn drop_client_slot(move slot: std.sync.Mutex<Option<redis.Client>>) needs 
 }
 
 /// 현재 연결을 재사용하거나 필요 시 새로 연결해 Lua `EVAL`을 실행하고, 오류 시 연결을 폐기한다.
+///
+/// 락 경계: `Mutex` 내부에서는 `Option<redis.Client>` 꺼내기·반납만 수행하고,
+/// 모든 블로킹 네트워크 I/O(`connect`, `eval`, `close`)는 락 밖에서 실행한다.
 priv fn exec_eval(
     cfg: ValidatedConfig,
     slot: std.sync.Mutex<Option<redis.Client>>,
@@ -533,37 +582,22 @@ priv fn exec_eval(
     keys: [str],
     args: [str]
 ) -> Option<redis.Value> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    std.sync.Mutex.with(slot) { mut opt =>
-        let existing: Option<redis.Client> = std.mem.replace(mut opt, .None)
-        let client_opt: Option<redis.Client> = match move existing {
-            .Some(c) => if c.is_closed() {
-                c.close()
-                .None
-            } else {
-                .Some(move c)
-            }
-            .None => .None
+    let existing: Option<redis.Client> = std.sync.Mutex.with(slot) { mut opt =>
+        std.mem.replace(mut opt, .None)
+    }
+    let client_opt: Option<redis.Client> = match move existing {
+        .Some(c) => if c.is_closed() {
+            c.close()
+            .None
+        } else {
+            .Some(move c)
         }
-        let client: redis.Client = match move client_opt {
-            .Some(c) => move c
-            .None => try {
-                redis.Client.connect(cfg.redis.clone())?
-            } catch {
-                redis.Error.Config(_)
-                | redis.Error.Io(_)
-                | redis.Error.Timeout(_)
-                | redis.Error.Protocol(_)
-                | redis.Error.Server(_)
-                | redis.Error.Auth(_)
-                | redis.Error.Tls(_)
-                | redis.Error.TypeMismatch { .. }
-                | redis.Error.Closed
-                | redis.Error.BufferLimit(_)
-                | redis.Error.Unsupported(_) => return .None
-            }
-        }
-        let res: Option<redis.Value> = try {
-            Option<redis.Value>.Some(client.eval(script, keys, args)?)
+        .None => .None
+    }
+    let client: redis.Client = match move client_opt {
+        .Some(c) => move c
+        .None => try {
+            redis.Client.connect(cfg.redis)?
         } catch {
             redis.Error.Config(_)
             | redis.Error.Io(_)
@@ -575,24 +609,45 @@ priv fn exec_eval(
             | redis.Error.TypeMismatch { .. }
             | redis.Error.Closed
             | redis.Error.BufferLimit(_)
-            | redis.Error.Unsupported(_) => .None
+            | redis.Error.Unsupported(_) => return .None
         }
-        match move res {
-            .Some(val) => {
-                if !client.is_closed() {
-                    let old = std.mem.replace(mut opt, .Some(move client))
-                    if move old is .Some(prev) {
-                        prev.close()
+    }
+    let res: Option<redis.Value> = try {
+        Option<redis.Value>.Some(client.eval(script, keys, args)?)
+    } catch {
+        redis.Error.Config(_)
+        | redis.Error.Io(_)
+        | redis.Error.Timeout(_)
+        | redis.Error.Protocol(_)
+        | redis.Error.Server(_)
+        | redis.Error.Auth(_)
+        | redis.Error.Tls(_)
+        | redis.Error.TypeMismatch { .. }
+        | redis.Error.Closed
+        | redis.Error.BufferLimit(_)
+        | redis.Error.Unsupported(_) => .None
+    }
+    match move res {
+        .Some(val) => {
+            if !client.is_closed() {
+                let excess: Option<redis.Client> = std.sync.Mutex.with(slot) { mut opt =>
+                    if opt is .None {
+                        std.mem.replace(mut opt, .Some(move client))
+                    } else {
+                        .Some(move client)
                     }
-                } else {
-                    client.close()
                 }
-                .Some(move val)
-            }
-            .None => {
+                if move excess is .Some(prev) {
+                    prev.close()
+                }
+            } else {
                 client.close()
-                .None
             }
+            .Some(move val)
+        }
+        .None => {
+            client.close()
+            .None
         }
     }
 }
@@ -621,6 +676,7 @@ priv fn init_validated_config(cfg: Config) -> ValidatedConfig needs { std.sys.Ra
 ///
 /// 지연 연결(lazy connect)로 Redis `Client`를 내부 `Mutex`에 보유하며,
 /// `provide` 종료 시 `defer`로 열린 소켓을 자동 해제한다.
+/// 분산 환경에서 영구 키 누수를 막기 위해 `policy.inflight_lease_ns == 0`이면 `policy.ttl_ns`를 임대 상한으로 사용한다.
 pub layer RedisIdempotencyStore(config: Config): pump.IdempotencyStore needs {
     std.sys.Net,
     std.sys.Dns,

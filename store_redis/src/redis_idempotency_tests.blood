@@ -178,6 +178,37 @@ test "encode_cached_response_hex and decode_cached_response_hex round-trip all b
         },
         1024u64
     ).is_none()
+
+    // ASCII CTL(0x07, 0x1F) 및 중복 허용 헤더 인코딩 거부 + 과대 hex 사전 할당 차단
+    assert encode_cached_response_hex(
+        pump.IdempotencyCachedResponse {
+            status: 200u16
+            content_type: "text/plain\u{7}"
+            headers: ""
+            body: pump.IdempotencyCachedBody.Empty
+        },
+        1024u64
+    ).is_none()
+    assert encode_cached_response_hex(
+        pump.IdempotencyCachedResponse {
+            status: 200u16
+            content_type: "text/plain"
+            headers: "Location: /a\u{1f}\r\n"
+            body: pump.IdempotencyCachedBody.Empty
+        },
+        1024u64
+    ).is_none()
+    assert encode_cached_response_hex(
+        pump.IdempotencyCachedResponse {
+            status: 200u16
+            content_type: "text/plain"
+            headers: "Location: /a\r\nlocation: /b\r\n"
+            body: pump.IdempotencyCachedBody.Empty
+        },
+        1024u64
+    ).is_none()
+    let huge_hex = "0".repeat(max_encoded_hex_len(4u64) + 2u64)
+    assert decode_cached_response_hex(std.bytes.of_str(huge_hex).view_of(), 4u64).is_none()
 }
 
 test "RedisIdempotencyStore validates prefix, timeout ceilings, body limit, and generates unique owner_id" {
@@ -432,6 +463,20 @@ priv fn mock_eval_reply(mut entries: Vec<MockEntry>, cmd: Vec<str>) -> str {
     if script == ACQUIRE_LUA && cmd.len() >= 7u64 {
         let fp = cmd[4u64]
         let tok = cmd[5u64]
+        let lease_ms = try { std.num.parse_u64(cmd[6u64])? } catch { std.Malformed { .. } | std.Overflow {} => 0u64 }
+        if lease_ms == 0u64 {
+            return "-ERR zero lease\r\n"
+        }
+        // 손상된 REPLAY 페이로드 fail-closed 검증용 예약 키(k-corrupt)
+        if key == derive_redis_key("pump:idem:", pump.IdempotencyScope {
+            tenant_id: .Some("t1")
+            subject: "alice"
+            method: http.Method.Post
+            route_pattern: "/orders"
+            key: "k-corrupt"
+        }) {
+            return "*2\r\n${resp_bulk("REPLAY")}${resp_bulk("DEADBEEF")}"
+        }
         match found_idx {
             .None => {
                 entries.push(MockEntry { key: key.clone(), state: "inflight", fp: fp.clone(), token: tok.clone(), data: "" })
@@ -454,6 +499,10 @@ priv fn mock_eval_reply(mut entries: Vec<MockEntry>, cmd: Vec<str>) -> str {
         let state_name = cmd[5u64]
         let fp = cmd[6u64]
         let data_hex = cmd[7u64]
+        let ttl_ms = try { std.num.parse_u64(cmd[8u64])? } catch { std.Malformed { .. } | std.Overflow {} => 0u64 }
+        if ttl_ms == 0u64 {
+            return "-ERR zero ttl\r\n"
+        }
         match found_idx {
             .Some(idx) => {
                 if entries[idx].state != "inflight" || entries[idx].token != tok {
@@ -510,9 +559,9 @@ priv fn run_mock_redis_server(
             let _ = mock_write_all(conn_fd, "+OK\r\n")
             break
         }
-        // 테스트에서 지정한 연결 단절 트리거(15번째 EVAL 직전 EOF)
+        // 테스트에서 지정한 연결 단절 트리거(16번째 EVAL 직전 EOF)
         served += 1u64
-        if served == 15u64 {
+        if served == 16u64 {
             break
         }
         let reply = mock_eval_reply(mut entries, cmd)
@@ -614,8 +663,18 @@ test "RedisIdempotencyStore enforces fencing, replay, mismatch, TooLarge, abort,
                     assert pump.IdempotencyStore.acquire(s2, fp_a, 12u64, 0u64, policy) is .Conflict409
                     assert pump.IdempotencyStore.acquire(s2, fp_b, 13u64, 0u64, policy) is .Mismatch422
 
-                    // 6) 서버가 15번째 EVAL에서 소켓을 닫으므로 fail-closed Unavailable503 확인
-                    assert pump.IdempotencyStore.acquire(s2, fp_a, 14u64, 0u64, policy) is .Unavailable503
+                    // 6) 손상된 REPLAY 페이로드 -> fail-closed Unavailable503
+                    let s_corrupt = pump.IdempotencyScope {
+                        tenant_id: .Some("t1")
+                        subject: "alice"
+                        method: http.Method.Post
+                        route_pattern: "/orders"
+                        key: "k-corrupt"
+                    }
+                    assert pump.IdempotencyStore.acquire(s_corrupt, fp_a, 14u64, 0u64, policy) is .Unavailable503
+
+                    // 7) 서버가 16번째 EVAL에서 소켓을 닫으므로 fail-closed Unavailable503 확인
+                    assert pump.IdempotencyStore.acquire(s2, fp_a, 15u64, 0u64, policy) is .Unavailable503
                 }
                 true
             } catch {
@@ -627,5 +686,132 @@ test "RedisIdempotencyStore enforces fencing, replay, mismatch, TooLarge, abort,
             ok_inner
         }
         assert ok
+    }
+}
+
+priv layer E2eClock: std.sys.Clock {
+    fn now() -> u64 { 1_000_000u64 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_700_000_000_000_000_000i64 } }
+    fn sleep(_d: std.time.Duration) {}
+    fn zone_offset(_ts: std.time.Timestamp) -> i64 { 0i64 }
+}
+
+priv layer E2eOrderApp(hits: std.sync.Shared<std.sync.Atomic<u64>>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/orders", 1u32)?
+    }
+    fn handle(mut _req: http.Request) -> http.Response {
+        std.sync.Shared.with(hits) { a =>
+            let _ = a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        }
+        http.Response {
+            status: 201u16
+            content_type: "application/json"
+            headers: ""
+            body: http.Body.Text("{\"created\":true}")
+        }.with_header("Location", "/orders/1")
+    }
+}
+
+priv layer SetE2ePrincipal: http.App needs { http.App, pump.RequestCtx } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        pump.RequestCtx.set_principal(pump.Principal { subject: "e2e-user", tenant_id: .Some("t1") })
+        http.App.handle(mut req)
+    }
+}
+
+test "IdempotencyWithStore replays and rejects mismatch over RedisIdempotencyStore loopback RESP2" {
+    if std.perf.steps() != 0u64 { return }
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks
+        std.sys.Net.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.Dns.Memory
+        std.sys.TlsRoots.Empty
+    } {
+        let listener = try {
+            std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = try {
+            std.sys.Net.local_port(listener)?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let stop = std.sync.Atomic.new<u32>(0u32)
+        let hits = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move hits)
+
+        let ok = scope {
+            let srv = fork { run_mock_redis_server(listener, stop) }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            }
+            let ok_redis = try {
+                provide { RedisIdempotencyStore(Config.basic("127.0.0.1", port)) } {
+                    let ok_idem = try {
+                        provide {
+                            E2eClock
+                            pump.RequestCtx.Slot
+                            E2eOrderApp(hits)
+                            pump.IdempotencyWithStore(pump.IdempotencyConfig {})
+                            SetE2ePrincipal
+                        } {
+                            let client = try { pump.TestClient.new()? } catch { _ => { assert false; return } }
+                            let r1 = pump.TestRequest.post_json("/orders", "a")
+                                .with_header("Idempotency-Key", "e2e-k1")
+                            let res1 = client.send(r1)
+                            assert res1.status() == 201u16
+                            assert res1.header(pump.IDEMPOTENCY_REPLAYED_HEADER).is_none()
+
+                            let r2 = pump.TestRequest.post_json("/orders", "a")
+                                .with_header("Idempotency-Key", "e2e-k1")
+                            let res2 = client.send(r2)
+                            assert res2.status() == 201u16
+                            assert res2.header(pump.IDEMPOTENCY_REPLAYED_HEADER) == .Some("true")
+                            assert res2.header("location") == .Some("/orders/1")
+
+                            let r3 = pump.TestRequest.post_json("/orders", "b")
+                                .with_header("Idempotency-Key", "e2e-k1")
+                            let res3 = client.send(r3)
+                            assert res3.status() == 422u16
+                        }
+                        true
+                    } catch {
+                        pump.IdempotencyConfigError.InvalidHeaderName
+                        | pump.IdempotencyConfigError.ZeroMaxKeyLen
+                        | pump.IdempotencyConfigError.ZeroTtl
+                        | pump.IdempotencyConfigError.ZeroMaxEntries
+                        | pump.IdempotencyConfigError.ZeroMaxPerPrincipal
+                        | pump.IdempotencyConfigError.ZeroMaxTotalBytes => false
+                    }
+                    ok_idem
+                }
+            } catch {
+                ConfigError.InvalidKeyPrefix
+                | ConfigError.InvalidTimeout
+                | ConfigError.ZeroMaxCachedBodyBytes
+                | ConfigError.RandomUnavailable => false
+            }
+            ok_redis
+        }
+        assert ok
+        std.sync.Shared.with(hits) { a =>
+            assert a.load(std.sync.Ordering.Acquire) == 1u64
+        }
     }
 }
