@@ -15,7 +15,7 @@
 | 배포 바이너리 크기 (`--release`) | `< 15 MiB` (단일 실행 파일) | 빌드 출력 파일 바이트 실측 |
 | `AuthGuard` 우선순위 (`401 -> 404/405 -> 403`) | 전수 소진(`30` 조합, `31` 상태) | `pkg/verify` `verify.Model` |
 | `Idempotency` 상태 전이 결정 | 전수 소진(`22` 조합, `23` 상태) | `pkg/verify` `verify.Model` |
-| `DrainState` 상태 전이 단조성 | 전수 소진(`16` 전이 엣지, `5` 상태) | `pkg/verify` `verify.Model` |
+| `DrainState` 상태 전이 단조성 | 전수 소진(`16` 전이 엣지, `5` 상태) | `pkg/verify` `verify.Model`(`5` 상태) + `4x4` 전수 루프(`16` 엣지) |
 
 ## 3. E2E 시나리오 및 공정성 규칙
 

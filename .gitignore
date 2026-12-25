@@ -15,11 +15,15 @@ dist/
 # Local upstream language reference snapshot (fetched per dev environment)
 docs/reference/
 
-# OS / Editor
+# OS / Editor / Secrets
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+.env
+.env.*
+*.pem
+*.key
 
 # Benchmark baseline deps
 node_modules/
