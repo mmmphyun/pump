@@ -23,7 +23,8 @@ flowchart LR
     BodyLimit --> HealthRoutes["HealthRoutes (/healthz, /readyz)"]
     HealthRoutes --> AuthGuard["AuthGuard (401 -> 404/405 -> 403)"]
     AuthGuard --> RateLimit["RateLimit (PrincipalSub)"]
-    RateLimit --> OpenApiRoute["OpenApiRoute (/openapi.json)"]
+    RateLimit --> Idempotency["Idempotency (Idempotency-Key)"]
+    Idempotency --> OpenApiRoute["OpenApiRoute (/openapi.json)"]
     OpenApiRoute --> App["App / Module Router"]
 ```
 
@@ -35,7 +36,7 @@ flowchart LR
 
 | 패키지 | 경로 | 역할 | 선언 `caps` |
 |---|---|---|---|
-| `pump` | `core/` | `RequestCtx`, `Validator`, `ProblemErrors`, `RequestId`, `SecurityHeaders`, `Cors`, `BodyLimit`, `AuthGuard`, `RateLimit`, `DrainState`, `HealthRoutes`, `mount_table`, `build_openapi_31`, `TestClient` | `.Clock`, `.Fs`, `.Net`, `.Process`, `.Random`, `.Scheduler` (`http` 매니페스트 상한 반영) |
+| `pump` | `core/` | `RequestCtx`, `Validator`, `ProblemErrors`, `RequestId`, `SecurityHeaders`, `Cors`, `BodyLimit`, `AuthGuard`, `RateLimit`, `Idempotency`, `DrainState`, `HealthRoutes`, `mount_table`, `build_openapi_31`, `TestClient` | `.Clock`, `.Fs`, `.Net`, `.Process`, `.Random`, `.Scheduler` (`http` 매니페스트 상한 반영) |
 | `pump.ops` | `ops/` | `AccessLog`(민감 헤더 마스킹), `Metrics`(`pkg/metrics`), `serve_with_drain` | `pump` 상한 + `.Env`, `.Stdio` (`log` 매니페스트 상한 반영) |
 
 `core/`를 루트와 분리하여 코어 `pump`만 사용하는 애플리케이션이 `.Env`·`.Stdio` 권한을 상속하지 않도록 격리했다.
@@ -45,9 +46,9 @@ flowchart LR
 Blood `v0.0.22`가 설치된 프로젝트에서 Git 태그로 추가한다.
 
 ```sh
-blood pkg add github:mmmphyun/pump@v0.1.0 --path core
+blood pkg add github:mmmphyun/pump@v0.2.0 --path core
 # 선택: 구조화 로그, Prometheus 메트릭, 우아한 종료 러너
-blood pkg add github:mmmphyun/pump@v0.1.0 --path ops
+blood pkg add github:mmmphyun/pump@v0.2.0 --path ops
 blood pkg lock
 ```
 
@@ -84,7 +85,8 @@ pub service Notes {
 
 | 경계 | 보장 내용 | 검증 수단 |
 |---|---|---|
-| 인증·인가 순서 | 비공개 라우트 미인증 요청은 미존재 경로라도 `401` 반환(`401 -> 404/405 -> 403`) | `pkg/verify` 19상태 전수 탐색 (`core/src/auth_tests.blood`) |
+| 인증·인가 순서 | 비공개 라우트 미인증 요청은 미존재 경로라도 `401` 반환(`401 -> 404/405 -> 403`) | `pkg/verify` 31상태 전수 탐색 (`core/src/auth_tests.blood`) |
+| 멱등성 제어 | Principal 스코프 `Idempotency-Key`, SHA-256 지문 불일치 `422`, `InFlight` `409`, `2xx` 허용 목록 캐싱, 테넌트 격리 퇴거 | `pkg/verify` 22조합(23상태) 전수 탐색 (`core/src/idempotency_tests.blood`) |
 | 드레인 상태 머신 | 락프리 `Atomic<u8>` 단조 전이(`0->1`, `0->2`, `1->2`, `2->3`만 허용) | `pkg/verify` 전수 탐색 (`core/src/module_tests.blood`) |
 | 컨텍스트 격리 | 비-`shareable` `RequestCtx`, 진입·종료 `defer` 정리 | 단위·통합 테스트 (`core/src/ctx_tests.blood`, `core/src/middleware_tests.blood`) |
 | 프레이밍·헤더 방어 | 중복 `Content-Length`, `CL+TE`, bare CR, obs-fold, 콜론 앞 공백 -> `400`; `5xx`는 `application/problem+json` 위장 포함 항상 본문 제거 | 부정 테스트 (`core/src/middleware_tests.blood`, `core/src/problem_tests.blood`) |
@@ -95,40 +97,42 @@ pub service Notes {
 
 상세 목표와 공정성 규칙은 [bench/TARGETS.md](bench/TARGETS.md), 실행 하네스는 [bench/run_bench.py](bench/run_bench.py), 전체 Linux x86-64 CI 결과 표는 [bench/RESULTS.md](bench/RESULTS.md)에 있다.
 
-### 결정적 지표 (하드웨어 무관, Blood `0.0.22` `--release`, Linux x86-64 CI Run `51742486971`)
+### 결정적 지표 (하드웨어 무관, Blood `0.0.22` `--release`, Linux x86-64 CI Run `51748886539`)
 
 | 아티팩트 | Linux x86-64 크기 | 비고 |
 |---|---:|---|
 | `target/raw_http_bench_server` | `825K` (`0.80 MiB`) | 순수 `pkg/http` 기준 서버 |
 | `target/pump_bench_server` | `888K` (`0.87 MiB`) | 전체 `pump` 미들웨어 스택 (`+63K`) |
 | `target/minimal_api` | `884K` (`0.86 MiB`) | FastAPI형 최소 예제 |
-| `target/modular_app` | `1008K` (`0.98 MiB`) | NestJS형 다중 모듈 + `pump.ops` 예제 |
+| `target/modular_app` | `1.1M` | NestJS형 다중 모듈 + `Idempotency` + `pump.ops` 예제 |
 
-- 테스트 검증(CI Run `51742486971`): `blood check` 통과, `blood lint` 워크스페이스 `0`건, `blood test` `93/93` 통과, `blood test --release`(VM 전용 `std.Tape` 제외) `82/82` 통과.
-- 핫 패스 제로 할당: `Principal.has_role`, `Validator` 유효 경로, `is_valid_request_id`, `is_blank_header_value`, `retry_after_secs_ceil`, `can_transition_drain`, `MountRange.contains`에 `@budget(max_heap_allocs: 0)` 검증 적용.
+- 테스트 검증(CI Run `51748886539`): `blood check` 통과, `blood lint` 워크스페이스 `0`건, `blood test` `120/120` 통과, `blood test --release`(VM 전용 `std.Tape` 제외) `119/119` 통과.
+- 핫 패스 제로 할당: `Principal.has_role`, `Validator` 유효 경로, `is_valid_request_id`, `is_blank_header_value`, `retry_after_secs_ceil`, `can_transition_drain`, `MountRange.contains`, `is_valid_idempotency_key`에 `@budget(max_heap_allocs: 0)` 검증 적용.
 
-### 마이크로 벤치마크 (`blood bench -k bench_dispatch`, `-O3`, Linux x86-64 CI Run `51742486971`)
+### 마이크로 벤치마크 (`blood bench -k bench_dispatch`, `-O3`, 공유 VM, Linux x86-64 CI Run `51748886539`)
 
 | 벤치마크 | 중앙값 (ns/iter) | p95 (ns/iter) | Peak RSS |
 |---|---:|---:|---:|
-| `pump.bench_dispatch_bare_app` | `26.80` | `27.39` | `2.4 MiB` |
-| `pump.bench_dispatch_pump_stack_401` | `941.6` | `1002.6` | `2.4 MiB` |
-| `pump.bench_dispatch_pump_stack_authed` | `998.2` | `1003.8` | `2.4 MiB` |
+| `pump.bench_dispatch_bare_app` | `42.75` | `43.23` | `2.4 MiB` |
+| `pump.bench_dispatch_pump_stack_401` | `1502.5` | `2235.4` | `2.4 MiB` |
+| `pump.bench_dispatch_pump_stack_authed` | `1648.7` | `1683.6` | `2.4 MiB` |
 
-### E2E 크로스 언어 벤치마크 (공유 VM 변동 포함, `ubuntu-latest` 4 vCPU, `Linux-7.0.0-1024-azure-x86_64`, `concurrency=16`, `4` client procs, `0` errors, CI Run `51742486971`)
+> 참고: 공유 CI VM 절대 속도가 `v0.1.0` Run `51742486971`(`bare_app` `26.80 ns`) 대비 약 `1.6x` 느렸다. 동일 로컬 Windows 11 호스트 전후 비교에서는 `401` `1738.3 -> 1623.1 ns`(`-6.6%`), `authed` `1758.1 -> 1677.1 ns`(`-4.6%`) 단축을 확인했다.
+
+### E2E 크로스 언어 벤치마크 (공유 VM 변동 포함, `ubuntu-latest` 4 vCPU, `Linux-7.0.0-1024-azure-x86_64`, `concurrency=16`, `4` client procs, `0` errors, CI Run `51748886539`)
 
 | 대상 | 배포 크기 | 콜드 스타트 중앙값 | 안정 RSS | S1 401 RPS (p99) | S2 422 RPS (p99) | S3 200 RPS (p99) | S4 201 RPS (p99) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `pump` | `0.87 MiB` | `1.35 ms` | `2.85 MiB` | `32,215.0` (`3.41ms`) | `33,475.7` (`3.41ms`) | `35,167.7` (`3.39ms`) | `34,092.0` (`3.42ms`) |
-| `raw_pkg_http` | `0.80 MiB` | `1.25 ms` | `2.77 MiB` | `33,858.7` (`2.48ms`) | `35,046.3` (`3.36ms`) | `31,775.7` (`2.27ms`) | `34,561.3` (`3.17ms`) |
-| `express_node` | `2.36 MiB`* | `108.81 ms` | `116.64 MiB` | `10,740.3` (`3.05ms`) | `7,833.0` (`4.21ms`) | `9,145.7` (`3.58ms`) | `8,167.3` (`4.15ms`) |
-| `fastapi_uvicorn` | `9.81 MiB`* | `270.14 ms` | `93.21 MiB` | `3,614.7` (`5.59ms`) | `1,402.7` (`14.45ms`) | `1,938.7` (`9.84ms`) | `1,443.3` (`13.48ms`) |
+| `pump` | `0.87 MiB` | `1.24 ms` | `2.84 MiB` | `33,983.3` (`3.39ms`) | `33,680.3` (`3.40ms`) | `34,244.0` (`3.41ms`) | `32,678.7` (`3.39ms`) |
+| `raw_pkg_http` | `0.80 MiB` | `1.23 ms` | `2.78 MiB` | `34,430.0` (`2.33ms`) | `33,885.3` (`2.71ms`) | `33,690.3` (`2.01ms`) | `29,860.0` (`1.88ms`) |
+| `express_node` | `2.36 MiB`* | `102.42 ms` | `112.82 MiB` | `11,114.7` (`3.06ms`) | `7,940.7` (`4.11ms`) | `9,337.3` (`3.48ms`) | `7,937.0` (`4.05ms`) |
+| `fastapi_uvicorn` | `9.81 MiB`* | `258.61 ms` | `95.62 MiB` | `3,568.7` (`5.99ms`) | `1,412.0` (`12.80ms`) | `2,129.3` (`8.73ms`) | `1,578.7` (`11.40ms`) |
 
 `*` 런타임 본체를 제외한 의존성 디렉터리 크기(`node_modules` / 격리 `site-packages`).
 
-- `pump` vs `raw_pkg_http`: RPS `S1 95.1%`, `S2 95.5%`, `S3 110.7%`(공유 VM 변동), `S4 98.6%` (`>= 85%` 목표 충족). 다만 `p99` 지연 비율은 `S1 1.37x`, `S2 1.01x`, `S3 1.49x`, `S4 1.08x`로 `S1`/`S3`에서 공유 VM 꼬리 지연 목표(`<= 1.2x`)를 초과했다.
-- `pump` vs `fastapi_uvicorn`: 콜드 스타트 `200.1x` 빠름, 안정 RSS `32.7x` 낮음, RPS `8.91x`-`23.87x`.
-- `pump` vs `express_node`: 콜드 스타트 `80.6x` 빠름, 안정 RSS `40.9x` 낮음, RPS `3.00x`-`4.27x`.
+- `pump` vs `raw_pkg_http`: RPS `S1 98.7%`, `S2 99.4%`, `S3 101.6%`(공유 VM 변동), `S4 109.4%`(공유 VM 변동)로 `>= 85%` 목표를 충족했다. `p99` 지연 비율은 `S1 1.46x`, `S2 1.25x`, `S3 1.70x`, `S4 1.80x`로 공유 VM 꼬리 지연 목표(`<= 1.2x`)를 초과했다.
+- `pump` vs `fastapi_uvicorn`: 콜드 스타트 `208.6x` 빠름, 안정 RSS `33.7x` 낮음, RPS `9.52x`-`23.85x`.
+- `pump` vs `express_node`: 콜드 스타트 `82.6x` 빠름, 안정 RSS `39.7x` 낮음, RPS `3.06x`-`4.24x`.
 
 ## 검증 명령
 
@@ -137,7 +141,7 @@ blood check
 blood lint
 blood test
 # VM 전용 `std.Tape` 퍼즈 테스트를 제외한 릴리즈 네이티브 테스트
-blood test --release core/src/ctx_tests.blood core/src/problem_tests.blood core/src/middleware_tests.blood core/src/auth_tests.blood core/src/ratelimit_tests.blood core/src/module_tests.blood core/src/openapi_tests.blood core/src/testkit_tests.blood ops/ examples/
+blood test --release core/src/ctx_tests.blood core/src/problem_tests.blood core/src/validate_tests.blood core/src/middleware_tests.blood core/src/auth_tests.blood core/src/ratelimit_tests.blood core/src/module_tests.blood core/src/openapi_tests.blood core/src/testkit_tests.blood core/src/idempotency_tests.blood ops/ examples/
 blood bench -k bench_dispatch
 ```
 
