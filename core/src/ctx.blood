@@ -1,0 +1,202 @@
+/// 요청 스코프 컨텍스트와 인증 주체(`Principal`) 타입, `RequestCtx` 서비스 및 기본 레이어.
+///
+/// 왜 필요한가:
+/// 핸들러와 미들웨어가 요청 ID, 라우트 패턴, 인증 주체를 인자 시그니처 변경 없이 공유하면서도
+/// `shareable`을 의도적으로 배제해 태스크 경계(`fork`/`scope`)를 넘는 상태 유출을 컴파일 타임에 막기 위함.
+namespace pump
+
+/// 인증된 요청 주체(사용자, 서비스 계정 등)의 최소 식별 정보.
+///
+/// 제약:
+/// - `roles`와 `scopes`는 소유 `Vec<str>`로 보관하며 `AuthGuard`가 주입 시 정규화할 책임이 있음.
+/// - 모든 필드는 제로-RC 소유 타입이므로 `std.Portable`을 만족하고 요청 간 참조 공유가 없음.
+@derive(Eq, Show)
+pub struct Principal {
+    /// 주체의 고유 식별자(예: JWT `sub`).
+    pub subject: str
+    /// 멀티테넌트 격리용 테넌트 식별자. 단일 테넌트 환경에서는 `.None`.
+    pub tenant_id: Option<str> = .None
+    /// RBAC 역할 목록.
+    pub roles: Vec<str> = []
+    /// 세부 권한 스코프 목록(예: `read:users`).
+    pub scopes: Vec<str> = []
+}
+
+/// 주체가 지정한 역할을 보유하는지 검사한다.
+///
+/// 제약: 대소문자 구분 정확 일치(exact match)로 비교하며 요소를 복제하거나 힙을 할당하지 않음.
+pub fn Principal.has_role(p: Principal, role: str) -> bool {
+    for r in p.roles {
+        if r == role {
+            return true
+        }
+    }
+    false
+}
+
+/// 주체가 지정한 스코프를 보유하는지 검사한다.
+///
+/// 제약: 대소문자 구분 정확 일치(exact match)로 비교하며 요소를 복제하거나 힙을 할당하지 않음.
+pub fn Principal.has_scope(p: Principal, scope: str) -> bool {
+    for s in p.scopes {
+        if s == scope {
+            return true
+        }
+    }
+    false
+}
+
+/// 주체가 후보 역할 중 하나 이상을 보유하는지 검사한다.
+///
+/// 제약: `roles`가 비어 있으면 항상 `false`를 반환한다.
+pub fn Principal.has_any_role(p: Principal, roles: [str]) -> bool {
+    for wanted in roles {
+        if Principal.has_role(p, wanted) {
+            return true
+        }
+    }
+    false
+}
+
+/// 단일 요청 처리 동안 `RequestCtx.Slot` 뮤텍스가 보호하는 가변 상태.
+@derive(Eq, Show)
+pub struct RequestState {
+    /// 로그 상관관계 및 응답 헤더 전파용 요청 식별자.
+    pub request_id: str = ""
+    /// 매칭된 라우트 템플릿 패턴(실제 경로가 아닌 카디널리티 제한 패턴).
+    pub route_pattern: str = ""
+    /// 인증 미들웨어가 검증 후 주입한 주체. 미인증 요청은 `.None`.
+    pub principal: Option<Principal> = .None
+}
+
+/// 모든 필드를 빈 문자열과 `.None`으로 초기화한 `RequestState`를 반환한다.
+pub fn RequestState.empty() -> RequestState {
+    RequestState {
+        request_id: ""
+        route_pattern: ""
+        principal: .None
+    }
+}
+
+/// 단일 HTTP 요청 스코프의 메타데이터와 인증 주체를 보관하는 서비스.
+///
+/// 설계 이유:
+/// 의도적으로 `shareable`을 부여하지 않아 `fork` 등 자식 태스크로 요청 슬롯을 자동 전파하거나
+/// 교차 태스크에서 뮤텍스를 중첩 보유하는 패턴을 차단한다.
+///
+/// 부작용 및 주의사항:
+/// - `RequestCtx.Slot`을 재사용하는 서버 루프는 요청마다 `defer RequestCtx.clear()`로 상태를 비워야 함.
+pub service RequestCtx {
+    /// 현재 요청 슬롯의 모든 필드(`request_id`, `route_pattern`, `principal`)를 초기화한다.
+    fn reset()
+    /// `reset()`과 동일하게 요청 슬롯을 비운다. `defer RequestCtx.clear()` 관용구용 별칭.
+    fn clear()
+    /// 현재 요청의 식별자를 기록한다. 기존 값은 덮어쓴다.
+    fn set_request_id(id: str)
+    /// 현재 요청의 식별자를 복제해 반환한다. 미설정 시 `""`.
+    fn request_id() -> str
+    /// 매칭된 라우트 패턴을 기록한다. 기존 값은 덮어쓴다.
+    fn set_route_pattern(pattern: str)
+    /// 매칭된 라우트 패턴을 복제해 반환한다. 미설정 시 `""`.
+    fn route_pattern() -> str
+    /// 검증된 주체를 소유권 이전(`move`)으로 저장한다. 기존 주체는 대체된다.
+    fn set_principal(move p: Principal)
+    /// 저장된 주체만 `.None`으로 지우고 `request_id`와 `route_pattern`은 유지한다.
+    fn clear_principal()
+    /// 현재 요청 주체의 복제본을 반환한다. 미인증 상태면 `.None`.
+    fn principal() -> Option<Principal>
+}
+
+/// `Shared<Mutex<RequestState>>` 단일 슬롯으로 상태를 유지하는 `RequestCtx` 구현.
+///
+/// 제약 및 락 경계:
+/// - 모든 `with_mutex` 임계 구역 내부에서는 필드 대입 및 복제만 수행하고 즉시 락을 해제한다.
+/// - 임계 구역 내에서 핸들러, 콜백, I/O 또는 중첩 서비스 호출을 절대 수행하지 않는다.
+/// - `set_request_id`/`set_route_pattern`은 힙 복제를 락 밖에서 끝내 임계 구역 체류 시간을 줄인다.
+///
+/// 부작용:
+/// - `slot`은 선형 `Shared<Mutex<RequestState>>`이며 `provide` 프레임 종료 시 자동 해제된다.
+/// - `RequestCtx.Slot`이 동시에 활성화된 요청을 공유하면 교차 오염이 발생하므로
+///   요청별 `provide` 블록으로 격리하거나 단일 순차 처리 루프에서 `clear()`와 함께 사용해야 함.
+pub layer RequestCtx.Slot: RequestCtx {
+    let slot: std.sync.Shared<std.sync.Mutex<RequestState>> =
+        std.sync.Shared.new_mutex(RequestState.empty())
+
+    fn reset() {
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.request_id = ""
+            s.route_pattern = ""
+            s.principal = .None
+        }
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.request_id = ""
+            s.route_pattern = ""
+            s.principal = .None
+        }
+    }
+
+    fn set_request_id(id: str) {
+        let next = id.clone()
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.request_id = move next
+        }
+    }
+
+    fn request_id() -> str {
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.request_id.clone()
+        }
+    }
+
+    fn set_route_pattern(pattern: str) {
+        let next = pattern.clone()
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.route_pattern = move next
+        }
+    }
+
+    fn route_pattern() -> str {
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.route_pattern.clone()
+        }
+    }
+
+    fn set_principal(move p: Principal) {
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.principal = .Some(move p)
+        }
+    }
+
+    fn clear_principal() {
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.principal = .None
+        }
+    }
+
+    fn principal() -> Option<Principal> {
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.principal.clone()
+        }
+    }
+}
+
+/// 모든 쓰기를 무시하고 빈 기본값을 반환하는 no-op `RequestCtx` 스텁.
+///
+/// 제약:
+/// - `AuthGuard`를 사용하지 않는 순수 단위 테스트 전용이다.
+/// - `set_principal` 호출을 조용히 폐기하고 `principal()`이 항상 `.None`을 반환하므로
+///   인증 경계 테스트나 프로덕션 서버에는 절대 제공하지 말 것.
+pub layer RequestCtx.Empty: RequestCtx {
+    fn reset() {}
+    fn clear() {}
+    fn set_request_id(_id: str) {}
+    fn request_id() -> str { "" }
+    fn set_route_pattern(_pattern: str) {}
+    fn route_pattern() -> str { "" }
+    fn set_principal(move _p: Principal) {}
+    fn clear_principal() {}
+    fn principal() -> Option<Principal> { .None }
+}

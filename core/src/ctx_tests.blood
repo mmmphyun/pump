@@ -1,0 +1,185 @@
+/// `ctx.blood`의 `Principal`, `RequestState`, `RequestCtx` 레이어 단위 테스트.
+namespace pump
+
+/// 테스트 간 중복 생성을 줄이는 샘플 `Principal` 헬퍼.
+priv fn sample_principal(subject: str) -> Principal {
+    Principal {
+        subject: subject.clone()
+        tenant_id: .Some("tenant-a")
+        roles: ["reader", "editor"]
+        scopes: ["items:read", "items:write"]
+    }
+}
+
+/// 인라인 SSO 문자열(23바이트 이하)에서 `has_role`이 힙 할당을 유발하지 않음을 검증하는 래퍼.
+///
+/// 제약: `@budget`은 핫 리프 대신 비공개 테스트 래퍼에 부여한다.
+@budget(max_heap_allocs: 0)
+priv fn check_has_role_zero_alloc(p: Principal, role: str) -> bool {
+    Principal.has_role(p, role)
+}
+
+/// `RequestCtx.Slot` 위에서 단일 요청을 처리하고 종료 시 `defer`로 상태를 비우는 헬퍼.
+priv fn handle_request_with_defer(
+    id: str,
+    pattern: str,
+    move maybe_user: Option<Principal>
+) -> (str, str, Option<Principal>) needs { RequestCtx } {
+    defer RequestCtx.clear()
+    RequestCtx.set_request_id(id)
+    RequestCtx.set_route_pattern(pattern)
+    if move maybe_user is .Some(user) {
+        RequestCtx.set_principal(move user)
+    }
+    (RequestCtx.request_id(), RequestCtx.route_pattern(), RequestCtx.principal())
+}
+
+test "Principal has_role matches exact entries and rejects empty or missing" {
+    let empty = Principal { subject: "anon" }
+    assert !empty.has_role("admin")
+    assert !empty.has_role("")
+
+    let p = sample_principal("user-1")
+    assert p.has_role("reader")
+    assert p.has_role("editor")
+    assert !p.has_role("admin")
+    assert !p.has_role("Reader")
+    assert !p.has_role("read")
+}
+
+test "Principal has_scope matches exact entries and rejects empty or missing" {
+    let empty = Principal { subject: "anon" }
+    assert !empty.has_scope("items:read")
+
+    let p = sample_principal("user-1")
+    assert p.has_scope("items:read")
+    assert p.has_scope("items:write")
+    assert !p.has_scope("items:delete")
+    assert !p.has_scope("ITEMS:READ")
+}
+
+test "Principal has_any_role handles matching, non-matching, and empty slices" {
+    let p = sample_principal("user-1")
+    let none_list: [str; 0] = []
+    assert !p.has_any_role(none_list)
+    assert !p.has_any_role(["admin", "owner"])
+    assert p.has_any_role(["admin", "editor"])
+    assert p.has_any_role(["reader"])
+
+    let empty = Principal { subject: "anon" }
+    assert !empty.has_any_role(["reader", "editor"])
+}
+
+test "Principal has_role performs zero heap allocations on inline strings" {
+    let p = sample_principal("user-inline")
+    assert check_has_role_zero_alloc(p, "editor")
+    assert !check_has_role_zero_alloc(p, "admin")
+}
+
+test "RequestState empty initializes blank fields and no principal" {
+    let s = RequestState.empty()
+    assert s.request_id == ""
+    assert s.route_pattern == ""
+    assert s.principal.is_none()
+}
+
+test "RequestCtx Slot supports set, get, overwrite, clear_principal, reset, and clear" {
+    provide { RequestCtx.Slot } {
+        assert RequestCtx.request_id() == ""
+        assert RequestCtx.route_pattern() == ""
+        assert RequestCtx.principal().is_none()
+
+        RequestCtx.set_request_id("req-1")
+        RequestCtx.set_route_pattern("/users/:id")
+        RequestCtx.set_principal(sample_principal("alice"))
+
+        assert RequestCtx.request_id() == "req-1"
+        assert RequestCtx.route_pattern() == "/users/:id"
+        let first = RequestCtx.principal()
+        assert first is .Some(p) && p.subject == "alice" && p.tenant_id == .Some("tenant-a")
+
+        // 덮어쓰기 동작 및 장문 문자열(> 23B 힙 경로) 검증
+        let long_id = "req-0123456789abcdefghijklmnopqrstuvwxyz"
+        RequestCtx.set_request_id(long_id)
+        RequestCtx.set_route_pattern("/api/v1/projects/:project_id/items/:item_id")
+        RequestCtx.set_principal(Principal { subject: "bob", roles: ["admin"] })
+
+        assert RequestCtx.request_id() == long_id
+        assert RequestCtx.route_pattern() == "/api/v1/projects/:project_id/items/:item_id"
+        let second = RequestCtx.principal()
+        assert second is .Some(p) && p.subject == "bob" && p.has_role("admin")
+
+        // clear_principal은 요청 메타데이터를 유지하고 주체만 비워야 함
+        RequestCtx.clear_principal()
+        assert RequestCtx.principal().is_none()
+        assert RequestCtx.request_id() == long_id
+        assert RequestCtx.route_pattern() == "/api/v1/projects/:project_id/items/:item_id"
+
+        // reset은 모든 필드를 초기화함
+        RequestCtx.reset()
+        assert RequestCtx.request_id() == ""
+        assert RequestCtx.route_pattern() == ""
+        assert RequestCtx.principal().is_none()
+
+        // clear도 reset과 동일하게 모든 필드를 초기화함
+        RequestCtx.set_request_id("req-3")
+        RequestCtx.set_route_pattern("/health")
+        RequestCtx.set_principal(sample_principal("carol"))
+        RequestCtx.clear()
+        assert RequestCtx.request_id() == ""
+        assert RequestCtx.route_pattern() == ""
+        assert RequestCtx.principal().is_none()
+    }
+}
+
+test "RequestCtx Slot isolates sequential requests via defer clear" {
+    provide { RequestCtx.Slot } {
+        let first = handle_request_with_defer(
+            "req-first",
+            "/orders/:id",
+            .Some(sample_principal("alice"))
+        )
+        assert first.0 == "req-first"
+        assert first.1 == "/orders/:id"
+        assert first.2 is .Some(p) && p.subject == "alice"
+
+        // 첫 요청 종료 후 defer clear가 실행되어 슬롯이 비어 있어야 함
+        assert RequestCtx.request_id() == ""
+        assert RequestCtx.route_pattern() == ""
+        assert RequestCtx.principal().is_none()
+
+        // 미인증 두 번째 요청에 이전 주체나 라우트가 누출되지 않아야 함
+        let second = handle_request_with_defer("req-second", "/public", .None)
+        assert second.0 == "req-second"
+        assert second.1 == "/public"
+        assert second.2.is_none()
+
+        assert RequestCtx.request_id() == ""
+        assert RequestCtx.route_pattern() == ""
+        assert RequestCtx.principal().is_none()
+    }
+}
+
+test "RequestCtx Empty returns empty defaults without trapping" {
+    provide { RequestCtx.Empty } {
+        assert RequestCtx.request_id() == ""
+        assert RequestCtx.route_pattern() == ""
+        assert RequestCtx.principal().is_none()
+
+        RequestCtx.set_request_id("ignored")
+        RequestCtx.set_route_pattern("/ignored")
+        RequestCtx.set_principal(sample_principal("ignored"))
+
+        assert RequestCtx.request_id() == ""
+        assert RequestCtx.route_pattern() == ""
+        assert RequestCtx.principal().is_none()
+
+        RequestCtx.clear_principal()
+        RequestCtx.reset()
+        RequestCtx.clear()
+
+        assert RequestCtx.request_id() == ""
+        assert RequestCtx.route_pattern() == ""
+        assert RequestCtx.principal().is_none()
+    }
+}
