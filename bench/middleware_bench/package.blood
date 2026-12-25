@@ -1,0 +1,12 @@
+/// 인메모리 `http.dispatch` 기준 `pump` 미들웨어 스택 마이크로 벤치마크 패키지.
+Package {
+    name: "bench.middleware"
+    src: "src"
+    version: "0.2.1"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "pump", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -3,7 +3,7 @@
 /// 비교 범위:
 /// `RequestId` + `SecurityHeaders` + `Cors` + `ProblemErrors` + `BodyLimit` + `AuthGuard`
 /// (`RateLimit`은 `std.sys.Clock` 의존성이 있어 `needs` 없는 `blood bench` 규약에서 제외).
-namespace pump
+namespace bench_middleware
 
 /// 벤치마크에서 사용하는 고정 Bearer 토큰.
 priv const BENCH_MW_TOKEN: str = "pump-bench-bearer-token-2026"
@@ -55,12 +55,12 @@ priv fn bench_build_request(with_auth: bool) -> Option<http.Request> {
     }
 }
 
-/// `Authenticator.StaticTokens`용 벤치마크 토큰 목록을 생성한다.
-priv fn bench_mw_tokens() -> Vec<StaticTokenEntry> {
+/// `pump.Authenticator.StaticTokens`용 벤치마크 토큰 목록을 생성한다.
+priv fn bench_mw_tokens() -> Vec<pump.StaticTokenEntry> {
     [
-        StaticTokenEntry {
+        pump.StaticTokenEntry {
             token: BENCH_MW_TOKEN
-            principal: Principal {
+            principal: pump.Principal {
                 subject: "bench-user"
                 tenant_id: .Some("bench")
                 roles: ["user"]
@@ -107,19 +107,19 @@ pub fn bench_dispatch_pump_stack_authed(mut b: std.perf.Bencher) -> u64 {
     }
     let tokens = bench_mw_tokens()
     let cors_cfg = http.CorsConfig { allow_origins: ["https://app.example"] }
-    let auth_policy = AuthPolicy { realm: "bench" }
+    let auth_policy = pump.AuthPolicy { realm: "bench" }
     let acc: u64 = 0u64
     let ok = try {
         provide {
-            RequestCtx.Slot,
-            Authenticator.StaticTokens(move tokens),
+            pump.RequestCtx.Slot,
+            pump.Authenticator.StaticTokens(move tokens),
             BenchEchoApp,
-            AuthGuard(auth_policy),
-            BodyLimit(BodyLimitConfig {}),
-            ProblemErrors,
-            Cors(cors_cfg),
-            SecurityHeaders(SecurityHeadersConfig {}),
-            RequestId(RequestIdConfig {}),
+            pump.AuthGuard(auth_policy),
+            pump.BodyLimit(pump.BodyLimitConfig {}),
+            pump.ProblemErrors,
+            pump.Cors(cors_cfg),
+            pump.SecurityHeaders(pump.SecurityHeadersConfig {}),
+            pump.RequestId(pump.RequestIdConfig {}),
         } {
             let router = http.compile_app()?
             while b.step() {
@@ -129,9 +129,9 @@ pub fn bench_dispatch_pump_stack_authed(mut b: std.perf.Bencher) -> u64 {
         }
         true
     } catch {
-        AuthConfigError.TooManyTokens { .. }
-        | AuthConfigError.EmptyToken { .. }
-        | AuthConfigError.TokenTooLong { .. }
+        pump.AuthConfigError.TooManyTokens { .. }
+        | pump.AuthConfigError.EmptyToken { .. }
+        | pump.AuthConfigError.TokenTooLong { .. }
         | http.RouteConflict.Duplicate { .. }
         | http.RouteConflict.AmbiguousParam { .. }
         | http.RouteConflict.AmbiguousAffix { .. }
@@ -150,19 +150,19 @@ pub fn bench_dispatch_pump_stack_401(mut b: std.perf.Bencher) -> u64 {
     }
     let tokens = bench_mw_tokens()
     let cors_cfg = http.CorsConfig { allow_origins: ["https://app.example"] }
-    let auth_policy = AuthPolicy { realm: "bench" }
+    let auth_policy = pump.AuthPolicy { realm: "bench" }
     let acc: u64 = 0u64
     let ok = try {
         provide {
-            RequestCtx.Slot,
-            Authenticator.StaticTokens(move tokens),
+            pump.RequestCtx.Slot,
+            pump.Authenticator.StaticTokens(move tokens),
             BenchEchoApp,
-            AuthGuard(auth_policy),
-            BodyLimit(BodyLimitConfig {}),
-            ProblemErrors,
-            Cors(cors_cfg),
-            SecurityHeaders(SecurityHeadersConfig {}),
-            RequestId(RequestIdConfig {}),
+            pump.AuthGuard(auth_policy),
+            pump.BodyLimit(pump.BodyLimitConfig {}),
+            pump.ProblemErrors,
+            pump.Cors(cors_cfg),
+            pump.SecurityHeaders(pump.SecurityHeadersConfig {}),
+            pump.RequestId(pump.RequestIdConfig {}),
         } {
             let router = http.compile_app()?
             while b.step() {
@@ -172,9 +172,9 @@ pub fn bench_dispatch_pump_stack_401(mut b: std.perf.Bencher) -> u64 {
         }
         true
     } catch {
-        AuthConfigError.TooManyTokens { .. }
-        | AuthConfigError.EmptyToken { .. }
-        | AuthConfigError.TokenTooLong { .. }
+        pump.AuthConfigError.TooManyTokens { .. }
+        | pump.AuthConfigError.EmptyToken { .. }
+        | pump.AuthConfigError.TokenTooLong { .. }
         | http.RouteConflict.Duplicate { .. }
         | http.RouteConflict.AmbiguousParam { .. }
         | http.RouteConflict.AmbiguousAffix { .. }
