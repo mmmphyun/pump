@@ -107,7 +107,20 @@ jobs:
           set -euo pipefail
           rev="$(git rev-parse HEAD)"
           tmp="$(mktemp -d)"
-          trap 'rm -rf "$tmp"' EXIT
+          purge_local_git_mirrors() {
+            local git_cache="${HOME}/.cache/blood/v1/pkgs/git"
+            [ -d "${git_cache}" ] || return 0
+            local repo url
+            for repo in "${git_cache}"/*; do
+              [ -d "${repo}" ] || continue
+              url="$(git -C "${repo}" config --get remote.origin.url 2>/dev/null || true)"
+              if [[ "${url}" == file://* ]]; then
+                rm -rf "${repo}"
+              fi
+            done
+          }
+          purge_local_git_mirrors
+          trap 'purge_local_git_mirrors; rm -rf "$tmp"' EXIT
 
           mkdir -p "${tmp}/core_only/src" "${tmp}/with_ops/src" "${tmp}/ops_only/src" "${tmp}/with_jwt/src" "${tmp}/with_redis/src"
 
