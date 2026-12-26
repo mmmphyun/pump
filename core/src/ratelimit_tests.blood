@@ -240,12 +240,26 @@ test "RateLimit PrincipalTenant handles missing tenant with 400 and shares tenan
         assert unauth_res.status == 401u16
         assert unauth_res.content_type == http.PROBLEM_MEDIA_TYPE
 
-        // subject가 비어 있으면 tenant_id가 있어도 401로 거부하고 핸들러를 호출하지 않는다.
+        // subject가 비어 있거나 공백 전용이면 tenant_id가 있어도 401로 거부하고 핸들러를 호출하지 않는다.
         RequestCtx.set_principal(Principal { subject: "", tenant_id: .Some("tenant-a") })
         let empty_sub_req = rl_build_req("")
         let empty_sub_res = http.App.handle(mut empty_sub_req)
         assert empty_sub_res.status == 401u16
         assert empty_sub_res.content_type == http.PROBLEM_MEDIA_TYPE
+        assert RlHitCounter.count() == 0u64
+
+        RequestCtx.set_principal(Principal { subject: "   ", tenant_id: .Some("tenant-a") })
+        let space_sub_req = rl_build_req("")
+        let space_sub_res = http.App.handle(mut space_sub_req)
+        assert space_sub_res.status == 401u16
+        assert space_sub_res.content_type == http.PROBLEM_MEDIA_TYPE
+        assert RlHitCounter.count() == 0u64
+
+        RequestCtx.set_principal(Principal { subject: "\t ", tenant_id: .Some("tenant-a") })
+        let tab_sub_req = rl_build_req("")
+        let tab_sub_res = http.App.handle(mut tab_sub_req)
+        assert tab_sub_res.status == 401u16
+        assert tab_sub_res.content_type == http.PROBLEM_MEDIA_TYPE
         assert RlHitCounter.count() == 0u64
 
         // tenant_id가 None이거나 빈 문자열인 인증 주체는 400으로 거부된다.
@@ -593,4 +607,28 @@ test "RateLimitStore InMemory normalizes Header case and isolates Global and Pri
     }
     let dup_calls: u64 = std.sync.Shared.with(spy_obs) { a => a.load(std.sync.Ordering.Acquire) }
     assert dup_calls == 0u64
+
+    // PrincipalTenant의 공백 전용 subject는 tenant_id 검사(400)와 스토어 호출 전에 401로 차단한다.
+    let t_spy = std.sync.Shared.new_atomic(0u64)
+    let t_spy_obs = std.sync.Shared.share(t_spy)
+    defer std.sync.Shared.release_atomic(move t_spy_obs)
+    provide {
+        AtomicTestClock
+        RequestCtx.Slot
+        RlHitCounter.Slot
+        SpyRateLimitStore(move t_spy, RateLimitStoreDecision.Allowed)
+        RlOkApp
+        RateLimitWithStore(tenant_cfg)
+    } {
+        RequestCtx.set_principal(Principal { subject: "   ", tenant_id: .Some("t-a") })
+        let sp = rl_build_req("")
+        assert http.App.handle(mut sp).status == 401u16
+
+        RequestCtx.set_principal(Principal { subject: "\t ", tenant_id: .Some("t-a") })
+        let tb = rl_build_req("")
+        assert http.App.handle(mut tb).status == 401u16
+        assert RlHitCounter.count() == 0u64
+    }
+    let t_spy_calls: u64 = std.sync.Shared.with(t_spy_obs) { a => a.load(std.sync.Ordering.Acquire) }
+    assert t_spy_calls == 0u64
 }
