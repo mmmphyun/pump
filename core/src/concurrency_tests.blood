@@ -269,7 +269,7 @@ test "InflightCounter CAS loop never exceeds max_inflight under concurrent fork 
     let max_seen = std.sync.Shared.new_atomic(0u64)
     defer std.sync.Shared.release_atomic(move max_seen)
 
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         scope {
             let t1 = fork { run_concurrency_worker(std.sync.Shared.share(active), 2u64, std.sync.Shared.share(max_seen)) }
             let t2 = fork { run_concurrency_worker(std.sync.Shared.share(active), 2u64, std.sync.Shared.share(max_seen)) }
