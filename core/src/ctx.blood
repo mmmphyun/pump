@@ -78,6 +78,22 @@ pub fn RequestState.empty() -> RequestState {
     }
 }
 
+/// 단일 요청 처리 동안 `RequestCtx.Slot` 뮤텍스가 보호하는 내부 상태.
+///
+/// 공개 `RequestState`의 `@derive(Eq, Show)` 계약을 보존하기 위해 `http.TraceContext`를 분리 보관한다.
+priv struct RequestSlotState {
+    req: RequestState
+    trace: Option<http.TraceContext>
+}
+
+/// 모든 필드를 빈 상태와 `.None`으로 초기화한 `RequestSlotState`를 반환한다.
+priv fn empty_slot_state() -> RequestSlotState {
+    RequestSlotState {
+        req: RequestState.empty()
+        trace: .None
+    }
+}
+
 /// 단일 HTTP 요청 스코프의 메타데이터와 인증 주체를 보관하는 서비스.
 ///
 /// 설계 이유:
@@ -87,7 +103,7 @@ pub fn RequestState.empty() -> RequestState {
 /// 부작용 및 주의사항:
 /// - `RequestCtx.Slot`을 재사용하는 서버 루프는 요청마다 `defer RequestCtx.clear()`로 상태를 비워야 함.
 pub service RequestCtx {
-    /// 현재 요청 슬롯의 모든 필드(`request_id`, `route_pattern`, `principal`)를 초기화한다.
+    /// 현재 요청 슬롯의 모든 필드(`request_id`, `route_pattern`, `principal`, `trace`)를 초기화한다.
     fn reset()
     /// `reset()`과 동일하게 요청 슬롯을 비운다. `defer RequestCtx.clear()` 관용구용 별칭.
     fn clear()
@@ -105,7 +121,7 @@ pub service RequestCtx {
     fn clear_principal()
     /// 현재 요청 주체의 복제본을 반환한다. 미인증 상태면 `.None`.
     fn principal() -> Option<Principal>
-    /// 이전 요청의 `route_pattern`·`principal`을 비우고 `request_id`를 단일 락으로 기록한다.
+    /// 이전 요청의 `route_pattern`·`principal`·`trace`를 비우고 `request_id`를 단일 락으로 기록한다.
     fn begin_request(id: str)
     /// `route_pattern`과 `principal`을 단일 락으로 함께 기록해 인증 통과 경로의 락 횟수를 줄인다.
     fn set_auth_context(pattern: str, move p: Principal)
@@ -113,32 +129,46 @@ pub service RequestCtx {
     fn principal_subject() -> Option<str>
     /// `roles`/`scopes` `Vec<str>` 복제 없이 현재 주체의 `tenant_id`만 반환한다. 미인증이거나 테넌트가 없으면 `.None`.
     fn principal_tenant_id() -> Option<str>
+    /// 현재 요청의 W3C `http.TraceContext`를 기록한다.
+    fn set_trace_context(tc: http.TraceContext)
+    /// 저장된 `http.TraceContext`만 `.None`으로 지우고 나머지 메타데이터는 유지한다.
+    fn clear_trace_context()
+    /// 현재 요청의 `http.TraceContext`를 반환한다. 미설정 시 `.None`.
+    fn trace_context() -> Option<http.TraceContext>
 }
 
-/// `Shared<Mutex<RequestState>>` 단일 슬롯으로 상태를 유지하는 `RequestCtx` 구현.
+/// `Shared<Mutex<RequestSlotState>>` 단일 슬롯으로 상태를 유지하는 `RequestCtx` 구현.
 ///
 /// 제약 및 락 경계:
 /// - 모든 `with_mutex` 임계 구역 내부에서는 필드 대입 및 복제만 수행하고 즉시 락을 해제한다.
 /// - 임계 구역 내에서 핸들러, 콜백, I/O 또는 중첩 서비스 호출을 절대 수행하지 않는다.
 /// - `set_request_id`/`set_route_pattern`은 힙 복제를 락 밖에서 끝내 임계 구역 체류 시간을 줄인다.
+/// - `has_principal`·`has_trace` 원자 플래그로 미설정 상태의 조회·해제 시 뮤텍스 획득을 생략한다.
 ///
 /// 부작용:
-/// - `slot`은 선형 `Shared<Mutex<RequestState>>`이며 `provide` 프레임 종료 시 자동 해제된다.
+/// - `slot`은 선형 `Shared<Mutex<RequestSlotState>>`이며 `provide` 프레임 종료 시 자동 해제된다.
 /// - `RequestCtx.Slot`이 동시에 활성화된 요청을 공유하면 교차 오염이 발생하므로
 ///   요청별 `provide` 블록으로 격리하거나 단일 순차 처리 루프에서 `clear()`와 함께 사용해야 함.
 pub layer RequestCtx.Slot: RequestCtx {
-    let slot: std.sync.Shared<std.sync.Mutex<RequestState>> =
-        std.sync.Shared.new_mutex(RequestState.empty())
+    let slot: std.sync.Shared<std.sync.Mutex<RequestSlotState>> =
+        std.sync.Shared.new_mutex(empty_slot_state())
     // 빈 슬롯에서 AuthGuard가 진입·종료마다 호출하는 clear_principal()의 불필요한 뮤텍스 획득을 생략한다.
     let has_principal: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new_atomic(false)
+    // TraceContext 미사용 경로에서 AccessLog·clear_trace_context의 뮤텍스 획득을 생략한다.
+    let has_trace: std.sync.Shared<std.sync.Atomic<bool>> =
         std.sync.Shared.new_atomic(false)
 
     fn reset() {
         std.sync.Shared.with_mutex(slot) { mut s =>
-            s.request_id = ""
-            s.route_pattern = ""
-            s.principal = .None
+            s.req.request_id = ""
+            s.req.route_pattern = ""
+            s.req.principal = .None
+            s.trace = .None
             std.sync.Shared.with(has_principal) { atom =>
+                std.sync.Atomic.store(atom, false, std.sync.Ordering.Release)
+            }
+            std.sync.Shared.with(has_trace) { atom =>
                 std.sync.Atomic.store(atom, false, std.sync.Ordering.Release)
             }
         }
@@ -146,10 +176,14 @@ pub layer RequestCtx.Slot: RequestCtx {
 
     fn clear() {
         std.sync.Shared.with_mutex(slot) { mut s =>
-            s.request_id = ""
-            s.route_pattern = ""
-            s.principal = .None
+            s.req.request_id = ""
+            s.req.route_pattern = ""
+            s.req.principal = .None
+            s.trace = .None
             std.sync.Shared.with(has_principal) { atom =>
+                std.sync.Atomic.store(atom, false, std.sync.Ordering.Release)
+            }
+            std.sync.Shared.with(has_trace) { atom =>
                 std.sync.Atomic.store(atom, false, std.sync.Ordering.Release)
             }
         }
@@ -158,32 +192,32 @@ pub layer RequestCtx.Slot: RequestCtx {
     fn set_request_id(id: str) {
         let next = id.clone()
         std.sync.Shared.with_mutex(slot) { mut s =>
-            s.request_id = move next
+            s.req.request_id = move next
         }
     }
 
     fn request_id() -> str {
         std.sync.Shared.with_mutex(slot) { mut s =>
-            s.request_id.clone()
+            s.req.request_id.clone()
         }
     }
 
     fn set_route_pattern(pattern: str) {
         let next = pattern.clone()
         std.sync.Shared.with_mutex(slot) { mut s =>
-            s.route_pattern = move next
+            s.req.route_pattern = move next
         }
     }
 
     fn route_pattern() -> str {
         std.sync.Shared.with_mutex(slot) { mut s =>
-            s.route_pattern.clone()
+            s.req.route_pattern.clone()
         }
     }
 
     fn set_principal(move p: Principal) {
         std.sync.Shared.with_mutex(slot) { mut s =>
-            s.principal = .Some(move p)
+            s.req.principal = .Some(move p)
             std.sync.Shared.with(has_principal) { atom =>
                 std.sync.Atomic.store(atom, true, std.sync.Ordering.Release)
             }
@@ -198,7 +232,7 @@ pub layer RequestCtx.Slot: RequestCtx {
             return
         }
         std.sync.Shared.with_mutex(slot) { mut s =>
-            s.principal = .None
+            s.req.principal = .None
             std.sync.Shared.with(has_principal) { atom =>
                 std.sync.Atomic.store(atom, false, std.sync.Ordering.Release)
             }
@@ -207,17 +241,21 @@ pub layer RequestCtx.Slot: RequestCtx {
 
     fn principal() -> Option<Principal> {
         std.sync.Shared.with_mutex(slot) { mut s =>
-            s.principal.clone()
+            s.req.principal.clone()
         }
     }
 
     fn begin_request(id: str) {
         let next = id.clone()
         std.sync.Shared.with_mutex(slot) { mut s =>
-            s.request_id = move next
-            s.route_pattern = ""
-            s.principal = .None
+            s.req.request_id = move next
+            s.req.route_pattern = ""
+            s.req.principal = .None
+            s.trace = .None
             std.sync.Shared.with(has_principal) { atom =>
+                std.sync.Atomic.store(atom, false, std.sync.Ordering.Release)
+            }
+            std.sync.Shared.with(has_trace) { atom =>
                 std.sync.Atomic.store(atom, false, std.sync.Ordering.Release)
             }
         }
@@ -226,8 +264,8 @@ pub layer RequestCtx.Slot: RequestCtx {
     fn set_auth_context(pattern: str, move p: Principal) {
         let next_pattern = pattern.clone()
         std.sync.Shared.with_mutex(slot) { mut s =>
-            s.route_pattern = move next_pattern
-            s.principal = .Some(move p)
+            s.req.route_pattern = move next_pattern
+            s.req.principal = .Some(move p)
             std.sync.Shared.with(has_principal) { atom =>
                 std.sync.Atomic.store(atom, true, std.sync.Ordering.Release)
             }
@@ -236,7 +274,7 @@ pub layer RequestCtx.Slot: RequestCtx {
 
     fn principal_subject() -> Option<str> {
         std.sync.Shared.with_mutex(slot) { mut s =>
-            match s.principal {
+            match s.req.principal {
                 .Some(p) => .Some(p.subject.clone())
                 .None => .None
             }
@@ -245,10 +283,46 @@ pub layer RequestCtx.Slot: RequestCtx {
 
     fn principal_tenant_id() -> Option<str> {
         std.sync.Shared.with_mutex(slot) { mut s =>
-            match s.principal {
+            match s.req.principal {
                 .Some(p) => p.tenant_id.clone()
                 .None => .None
             }
+        }
+    }
+
+    fn set_trace_context(tc: http.TraceContext) {
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.trace = .Some(tc)
+            std.sync.Shared.with(has_trace) { atom =>
+                std.sync.Atomic.store(atom, true, std.sync.Ordering.Release)
+            }
+        }
+    }
+
+    fn clear_trace_context() {
+        let present: bool = std.sync.Shared.with(has_trace) { atom =>
+            std.sync.Atomic.load(atom, std.sync.Ordering.Acquire)
+        }
+        if !present {
+            return
+        }
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.trace = .None
+            std.sync.Shared.with(has_trace) { atom =>
+                std.sync.Atomic.store(atom, false, std.sync.Ordering.Release)
+            }
+        }
+    }
+
+    fn trace_context() -> Option<http.TraceContext> {
+        let present: bool = std.sync.Shared.with(has_trace) { atom =>
+            std.sync.Atomic.load(atom, std.sync.Ordering.Acquire)
+        }
+        if !present {
+            return .None
+        }
+        std.sync.Shared.with_mutex(slot) { mut s =>
+            s.trace
         }
     }
 }
@@ -273,4 +347,7 @@ pub layer RequestCtx.Empty: RequestCtx {
     fn set_auth_context(_pattern: str, move _p: Principal) {}
     fn principal_subject() -> Option<str> { .None }
     fn principal_tenant_id() -> Option<str> { .None }
+    fn set_trace_context(_tc: http.TraceContext) {}
+    fn clear_trace_context() {}
+    fn trace_context() -> Option<http.TraceContext> { .None }
 }

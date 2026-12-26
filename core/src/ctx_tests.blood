@@ -285,3 +285,42 @@ test "RequestCtx Slot clear_principal atomic flag stays consistent across all tr
         assert RequestCtx.principal().is_none()
     }
 }
+
+test "RequestCtx Slot trace_context atomic flag stays consistent across clear and begin_request" {
+    let .Some(tc) = http.TraceContext.parse("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") else {
+        assert false
+        return
+    }
+    provide { RequestCtx.Slot } {
+        assert RequestCtx.trace_context().is_none()
+        RequestCtx.clear_trace_context()
+        assert RequestCtx.trace_context().is_none()
+
+        RequestCtx.set_request_id("req-trace-1")
+        RequestCtx.set_trace_context(tc)
+        let got = RequestCtx.trace_context()
+        assert got is .Some(parsed) && parsed.format() == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+        // clear_trace_context는 request_id를 보존하고 trace만 비운다.
+        RequestCtx.clear_trace_context()
+        assert RequestCtx.trace_context().is_none()
+        assert RequestCtx.request_id() == "req-trace-1"
+
+        // begin_request와 clear 모두 trace_context를 비운다.
+        RequestCtx.set_trace_context(tc)
+        RequestCtx.begin_request("req-trace-2")
+        assert RequestCtx.trace_context().is_none()
+        assert RequestCtx.request_id() == "req-trace-2"
+
+        RequestCtx.set_trace_context(tc)
+        RequestCtx.clear()
+        assert RequestCtx.trace_context().is_none()
+    }
+
+    provide { RequestCtx.Empty } {
+        RequestCtx.set_trace_context(tc)
+        assert RequestCtx.trace_context().is_none()
+        RequestCtx.clear_trace_context()
+        assert RequestCtx.trace_context().is_none()
+    }
+}
