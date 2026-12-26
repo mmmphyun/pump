@@ -1,36 +1,83 @@
 /// `pkg/redis` `PING` 기반 실환경 준비성 프로브(`RedisHealthProbe`).
 ///
 /// 보안 및 아키텍처 주의:
-/// - `pkg/redis`의 `Client`는 동기 블로킹 I/O 클라이언트다. `/readyz` 폴링이 단일 워커 HTTP 리액터를
-///   장시간 점유하지 않도록 타임아웃을 `1..=5000ms`(기본 `200ms`)로 제한한다.
-/// - `Mutex<Option<redis.Client>>` 내부에서는 핸들 꺼내기·반납만 수행하고,
+/// - `HealthRoutes`는 `ConcurrencyLimit`·`RateLimit`·`AuthGuard` 바깥에 배치되므로,
+///   비인증 `/readyz` 폭주에 따른 동기 블로킹 `PING` 증폭 DoS를 차단하기 위해
+///   기본 `1000ms` TTL 캐시와 단일 비행(`singleflight`) 가드를 강제한다.
+/// - 모든 `Mutex` 임계 구역 내부에서는 캐시 조회·핸들 교체만 수행하고,
 ///   `connect`, `ping`, `close`는 모두 락 밖에서 실행한다.
 /// - 실패 시 호스트·포트·비밀번호·원시 에러 메시지를 절대 반환하지 않고 고정 오류 문자열만 돌려준다.
 namespace pump.redis
+
+/// `/readyz` Redis `PING` 결과 기본 캐시 유지 시간(밀리초).
+pub const DEFAULT_HEALTH_CACHE_TTL_MS: u64 = 1_000u64
+
+/// `/readyz` Redis `PING` 결과 캐시 유지 시간 최대 상한(밀리초).
+pub const MAX_HEALTH_CACHE_TTL_MS: u64 = 5_000u64
 
 /// `RedisHealthProbe` 설정.
 pub struct HealthConfig {
     /// `pkg/redis` 연결 설정(`std.Show`에서 비밀번호 자동 마스킹).
     pub redis: redis.Config
+    /// `PING` 결과 캐시 유지 시간(밀리초, 기본 `1000ms`, `0`이면 비캐싱, `5000ms` 초과 시 `5000ms` 클램프).
+    pub cache_ttl_ms: u64 = DEFAULT_HEALTH_CACHE_TTL_MS
 }
 
-/// 로컬·LAN 기본 타임아웃(`200ms`)과 `RESP2` 프로토콜을 적용한 [[HealthConfig]]를 반환한다.
+/// 로컬·LAN 기본 타임아웃(`200ms`), `RESP2` 프로토콜, `1000ms` 캐시를 적용한 [[HealthConfig]]를 반환한다.
 pub fn HealthConfig.basic(host: str, port: u16) -> HealthConfig {
     HealthConfig { redis: basic_redis_config(host, port) }
 }
 
-/// `HealthConfig`의 타임아웃(`1..=5000ms`)을 검증한다.
-priv fn init_validated_health_config(cfg: HealthConfig) -> ValidatedRedisConn fails { ConfigError } {
-    init_validated_redis_conn(cfg.redis)?
+/// 검증을 마친 `RedisHealthProbe` 설정 스냅샷.
+priv struct ValidatedHealthConfig {
+    redis: redis.Config
+    cache_ttl_ns: u64
+}
+
+/// `HealthCache` 상태(`Mutex` 내부 전용).
+@derive(Copy)
+priv struct HealthCache {
+    checked: bool
+    healthy: bool
+    expires_ns: u64
+}
+
+/// `HealthConfig`의 타임아웃(`1..=5000ms`)을 검증하고 캐시 TTL을 나노초로 클램프·변환한다.
+priv fn init_validated_health_config(cfg: HealthConfig) -> ValidatedHealthConfig fails { ConfigError } {
+    validate_timeouts(cfg.redis)?
+    let eff_ms: u64 = if cfg.cache_ttl_ms > MAX_HEALTH_CACHE_TTL_MS {
+        MAX_HEALTH_CACHE_TTL_MS
+    } else {
+        cfg.cache_ttl_ms
+    }
+    ValidatedHealthConfig {
+        redis: cfg.redis.clone()
+        cache_ttl_ns: eff_ms * 1_000_000u64
+    }
+}
+
+/// 포화 덧셈으로 캐시 만료 시각을 계산한다.
+priv fn health_expires_at(now_ns: u64, ttl_ns: u64) -> u64 {
+    if std.u64.MAX - now_ns < ttl_ns {
+        std.u64.MAX
+    } else {
+        now_ns + ttl_ns
+    }
+}
+
+/// 단일 비행(`singleflight`) 플래그를 해제한다.
+priv fn release_probe_inflight(atom: std.sync.Atomic<bool>) {
+    atom.store(false, std.sync.Ordering.Release)
 }
 
 /// `pump.HealthProbe` 체이닝에 결합되는 Redis `PING` 준비성 프로브 레이어.
 ///
 /// 동작 규칙:
 /// - 안쪽 `pump.HealthProbe.check_ready()?`를 먼저 호출해 이미 비정상이면 Redis `PING` I/O를 생략한다(fail-fast).
+/// - `cache_ttl_ns > 0`이면 캐시 유효 기간 내 재요청은 Redis I/O 없이 즉시 응답하며,
+///   만료 직후 동시 요청은 단일 비행(`singleflight`)으로 1건만 `PING`을 수행한다.
 /// - `PING` 응답이 `"PONG"`(ASCII 대소문자 무시)일 때만 `.Ok(())`를 반환한다.
 /// - 연결 실패·타임아웃·인증 오류·비-`PONG` 응답 시 소켓을 즉시 폐기하고 `.Err("redis health probe failed")`를 반환한다.
-/// - `provide` 종료 시 `defer`로 열린 소켓을 자동 해제한다.
 pub layer RedisHealthProbe(config: HealthConfig): pump.HealthProbe needs {
     pump.HealthProbe,
     std.sys.Net,
@@ -40,13 +87,46 @@ pub layer RedisHealthProbe(config: HealthConfig): pump.HealthProbe needs {
     std.sys.Random,
     std.sys.TlsRoots,
 } fails { ConfigError } {
-    let cfg: ValidatedRedisConn = init_validated_health_config(config)?
-    let slot: std.sync.Mutex<Option<redis.Client>> = std.sync.Mutex.new<Option<redis.Client>>(Option.None)
-    defer drop_client_slot(move slot)
+    let cfg: ValidatedHealthConfig = init_validated_health_config(config)?
+    let pool: std.sync.Mutex<ClientPool> = new_client_pool(DEFAULT_MAX_REDIS_CONNS)
+    let cache: std.sync.Mutex<HealthCache> = std.sync.Mutex.new<HealthCache>(HealthCache {
+        checked: false
+        healthy: false
+        expires_ns: 0u64
+    })
+    let inflight: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    defer drop_client_pool(move pool)
 
     fn check_ready() -> Result<(), str> {
         pump.HealthProbe.check_ready()?
-        if exec_ping(cfg.redis, slot) {
+        if cfg.cache_ttl_ns > 0u64 {
+            let now_ns: u64 = std.sys.Clock.now()
+            let snap: HealthCache = std.sync.Mutex.with(cache) { c => c }
+            if snap.checked && now_ns < snap.expires_ns {
+                return if snap.healthy { .Ok(()) } else { .Err("redis health probe failed") }
+            }
+            let (_, acquired) = inflight.compare_exchange(
+                false,
+                true,
+                std.sync.Ordering.AcqRel,
+                std.sync.Ordering.Acquire
+            )
+            if !acquired {
+                // 다른 요청이 이미 Redis PING 중이므로 기존 캐시 결과로 즉시 응답한다(미확인 시 fail-closed).
+                return if snap.checked && snap.healthy { .Ok(()) } else { .Err("redis health probe failed") }
+            }
+            defer release_probe_inflight(inflight)
+            let ok = exec_ping(cfg.redis, pool)
+            let end_ns: u64 = std.sys.Clock.now()
+            let expires_ns = health_expires_at(end_ns, cfg.cache_ttl_ns)
+            std.sync.Mutex.with(cache) { mut c =>
+                c.checked = true
+                c.healthy = ok
+                c.expires_ns = expires_ns
+            }
+            return if ok { .Ok(()) } else { .Err("redis health probe failed") }
+        }
+        if exec_ping(cfg.redis, pool) {
             .Ok(())
         } else {
             .Err("redis health probe failed")

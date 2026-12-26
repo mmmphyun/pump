@@ -200,12 +200,17 @@ test "RedisHealthProbe checks PONG, hides NOAUTH errors, reconnects, and short-c
             }
             defer {
                 stop.store(1u32, std.sync.Ordering.Release)
+                mock_wake_accept(port)
                 let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
             }
             let inner_ok = try {
+                let uncached_cfg = HealthConfig {
+                    redis: HealthConfig.basic("127.0.0.1", port).redis
+                    cache_ttl_ms: 0u64
+                }
                 provide {
                     pump.HealthProbe.AlwaysOk
-                    RedisHealthProbe(HealthConfig.basic("127.0.0.1", port))
+                    RedisHealthProbe(uncached_cfg)
                     HealthEmptyApp
                     pump.HealthRoutes(d_live)
                     pump.ProblemErrors
@@ -279,5 +284,49 @@ test "RedisHealthProbe checks PONG, hides NOAUTH errors, reconnects, and short-c
         assert short_ok
         let pings_after_short: u64 = std.sync.Shared.with(pings) { a => a.load(std.sync.Ordering.Acquire) }
         assert pings_after_short == 4u64
+
+        // 캐시 TTL 검증: 5000ms 캐시 활성화 시 연속 5회 /readyz 요청은 PING 1회만 수행한다.
+        let stop2 = std.sync.Atomic.new<u32>(0u32)
+        let mode2 = std.sync.Shared.new_atomic(0u32)
+        defer std.sync.Shared.release_atomic(move mode2)
+        let pings2 = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move pings2)
+        let d_cache = drain.share()
+        defer d_cache.release()
+        let cache_ok = scope {
+            let srv2 = fork {
+                run_mock_ping_server(listener, stop2, std.sync.Shared.share(mode2), std.sync.Shared.share(pings2))
+            }
+            defer {
+                stop2.store(1u32, std.sync.Ordering.Release)
+                mock_wake_accept(port)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv2)
+            }
+            let res_ok = try {
+                let cached_cfg = HealthConfig {
+                    redis: HealthConfig.basic("127.0.0.1", port).redis
+                    cache_ttl_ms: 5_000u64
+                }
+                provide {
+                    pump.HealthProbe.AlwaysOk
+                    RedisHealthProbe(cached_cfg)
+                    HealthEmptyApp
+                    pump.HealthRoutes(d_cache)
+                    pump.ProblemErrors
+                } {
+                    let client = try { pump.TestClient.new()? } catch { _ => { assert false; return } }
+                    for _ in 0u64..5u64 {
+                        assert client.send(pump.TestRequest.get("/readyz")).status() == 200u16
+                    }
+                }
+                true
+            } catch {
+                ConfigError.InvalidTimeout | ConfigError.InvalidKeyPrefix | ConfigError.ZeroMaxCachedBodyBytes | ConfigError.RandomUnavailable => false
+            }
+            res_ok
+        }
+        assert cache_ok
+        let cached_ping_count: u64 = std.sync.Shared.with(pings2) { a => a.load(std.sync.Ordering.Acquire) }
+        assert cached_ping_count == 1u64
     }
 }
