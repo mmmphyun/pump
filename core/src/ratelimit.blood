@@ -188,7 +188,7 @@ priv fn init_keyed_limiter(
 ///   전 키 기반 모드의 HashDoS 방어선으로 강제하고, `RateLimitKey.Header`에는 절단 충돌 방지 및
 ///   인라인 키 길이 유지를 위해 `max_len <= 55` 상한을 추가로 적용한다.
 ///   (`PrincipalSub`·`PrincipalTenant`는 서버 인증 주체이므로 55바이트를 초과할 수 있다.)
-/// - `ShardedKeyedLimiter`는 `layer`에 drop 훅이 없어 선형 자원 누수가 생기므로 사용하지 않는다.
+/// - 단일 `KeyedLimiter` 뮤텍스 사용으로 초기화·관리 오버헤드를 최소화하고 전역 `max_keys` 상한을 엄격히 집행한다.
 pub layer RateLimit(config: RateLimitConfig): http.App needs { http.App, RequestCtx, std.sys.Clock } fails { ratelimit.Error } {
     let global_lim: ratelimit.AtomicLimiter = init_global_limiter(config)
     let keyed_lim: std.sync.Shared<std.sync.Mutex<ratelimit.KeyedLimiter<str>>> =

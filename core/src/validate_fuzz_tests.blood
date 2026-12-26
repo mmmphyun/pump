@@ -1,7 +1,7 @@
 /// `Validator`의 VM 전용 `std.Tape` 속성 퍼즈 테스트.
 ///
-/// 이유: Blood `v0.0.22`에서 `blood test --release`는 VM 전용 `std.Tape` 테스트를 거부(`exit 2`)하므로,
-/// 결정적 단위 테스트·`@budget(0)` 검증(`validate_tests.blood`)이 `--release`에서 실행되도록 분리한다.
+/// 이유: Blood `v0.0.23`에서 `blood test --release`는 VM 전용 `std.Tape` 테스트를 거부(`exit 2`)하므로,
+/// `@tag("vm-fuzz")`로 분리해 `--skip-tag vm-fuzz` 실행 시 결정적 단위 테스트·`@budget(0)` 검증(`validate_tests.blood`)이 `--release`에서 통과하도록 한다.
 namespace pump
 
 @tag("vm-fuzz")
