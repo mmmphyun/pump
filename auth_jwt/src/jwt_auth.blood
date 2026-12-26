@@ -13,7 +13,7 @@
 namespace pump.jwt
 
 /// 확장 패키지 버전 문자열.
-pub const VERSION: str = "0.3.0"
+pub const VERSION: str = "0.4.0"
 
 /// 등록 가능한 최대 검증 키 개수(키 로테이션 상한).
 pub const MAX_JWT_KEYS: u64 = 32u64

@@ -8,7 +8,7 @@
 namespace pump.redis
 
 /// 확장 패키지 버전 문자열.
-pub const VERSION: str = "0.3.0"
+pub const VERSION: str = "0.4.0"
 
 /// 허용할 최대 Redis 연결·읽기·쓰기 타임아웃(밀리초).
 pub const MAX_REDIS_TIMEOUT_MS: u64 = 5_000u64
