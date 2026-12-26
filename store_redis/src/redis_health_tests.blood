@@ -337,3 +337,174 @@ test "RedisHealthProbe checks PONG, hides NOAUTH errors, reconnects, and short-c
         assert clamped.cache_ttl_ns == 5_000_000_000u64
     }
 }
+
+/// `singleflight` 검증용 게이트형 루프백 모의 Redis 서버.
+/// 첫 `PING` 수신 직후 `started_barrier`로 리더 진입을 알리고 `release_barrier`가 열릴 때까지 응답을 보류한다.
+priv fn run_singleflight_mock_server(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<u32>,
+    move ping_count: std.sync.Shared<std.sync.Atomic<u64>>,
+    started_barrier: std.sync.Barrier,
+    release_barrier: std.sync.Barrier,
+) needs { std.sys.Net } {
+    defer std.sync.Shared.release_atomic(move ping_count)
+    let conns: u64 = 0u64
+
+    while stop.load(std.sync.Ordering.Acquire) == 0u32 && conns < 4u64 {
+        let conn = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        conns += 1u64
+        let buf = std.bytes.Bytes.new()
+        let pos: u64 = 0u64
+        while stop.load(std.sync.Ordering.Acquire) == 0u32 {
+            let .Some(args) = mock_read_cmd(conn, mut buf, mut pos) else {
+                break
+            }
+            if args.is_empty() {
+                break
+            }
+            let cmd = args[0u64]
+            if cmd.eq_ignore_ascii_case("HELLO") {
+                if !mock_write_all(conn, "-ERR unknown command\r\n") {
+                    break
+                }
+            } else if cmd.eq_ignore_ascii_case("PING") {
+                std.sync.Shared.with(ping_count) { a =>
+                    let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.AcqRel)
+                }
+                let _ = started_barrier.wait()
+                let _ = release_barrier.wait()
+                if stop.load(std.sync.Ordering.Acquire) != 0u32 {
+                    break
+                }
+                if !mock_write_all(conn, "+PONG\r\n") {
+                    break
+                }
+            } else if cmd.eq_ignore_ascii_case("QUIT") {
+                let _ = mock_write_all(conn, "+OK\r\n")
+                break
+            } else {
+                if !mock_write_all(conn, "+OK\r\n") {
+                    break
+                }
+            }
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+/// 동시 `HealthProbe.check_ready()` 호출 워커.
+priv fn run_probe_worker() -> bool needs { pump.HealthProbe } {
+    pump.HealthProbe.check_ready().is_ok()
+}
+
+test "RedisHealthProbe singleflight deduplicates concurrent cold PINGs and fails closed for followers" {
+    if std.perf.steps() != 0u64 { return }
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks
+        std.sys.Net.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.Dns.Memory
+        std.sys.TlsRoots.Empty
+    } {
+        let listener = try {
+            std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = try {
+            std.sys.Net.local_port(listener)?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let stop = std.sync.Atomic.new<u32>(0u32)
+        let ping_count = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move ping_count)
+        let started_barrier = std.sync.Barrier.new(2u64)
+        let release_barrier = std.sync.Barrier.new(2u64)
+
+        let cfg = HealthConfig {
+            redis: redis.Config {
+                host: "127.0.0.1"
+                port
+                protocol: .Resp2
+                connect_timeout_ms: 2_000u64
+                read_timeout_ms: 2_000u64
+                write_timeout_ms: 2_000u64
+            }
+            cache_ttl_ms: 5_000u64
+        }
+
+        let ok = scope {
+            let srv = fork {
+                run_singleflight_mock_server(
+                    listener,
+                    stop,
+                    std.sync.Shared.share(ping_count),
+                    started_barrier,
+                    release_barrier,
+                )
+            }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                mock_wake_accept(port)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            }
+            let inner_ok = try {
+                provide {
+                    pump.HealthProbe.AlwaysOk
+                    RedisHealthProbe(cfg)
+                } {
+                    let leader = fork { run_probe_worker() }
+                    let _ = started_barrier.wait()
+
+                    // 리더가 PING 응답 대기 중일 때 동시 콜드 요청 2건은 추가 PING 없이 즉시 fail-closed(false) 반환.
+                    let f1 = fork { run_probe_worker() }
+                    let f2 = fork { run_probe_worker() }
+                    let f1_res = std.tasks.Task.join<bool, std.tasks.NoError>(move f1)
+                    let f2_res = std.tasks.Task.join<bool, std.tasks.NoError>(move f2)
+                    assert f1_res is .Ok(false)
+                    assert f2_res is .Ok(false)
+
+                    let pings_during: u64 = std.sync.Shared.with(ping_count) { a => a.load(std.sync.Ordering.Acquire) }
+                    assert pings_during == 1u64
+
+                    let _ = release_barrier.wait()
+                    let leader_res = std.tasks.Task.join<bool, std.tasks.NoError>(move leader)
+                    assert leader_res is .Ok(true)
+
+                    // 캐시 적중 이후 동시 요청 2건은 추가 PING 없이 모두 true 반환.
+                    let w1 = fork { run_probe_worker() }
+                    let w2 = fork { run_probe_worker() }
+                    let w1_res = std.tasks.Task.join<bool, std.tasks.NoError>(move w1)
+                    let w2_res = std.tasks.Task.join<bool, std.tasks.NoError>(move w2)
+                    assert w1_res is .Ok(true)
+                    assert w2_res is .Ok(true)
+                }
+                true
+            } catch {
+                ConfigError.InvalidTimeout
+                | ConfigError.InvalidKeyPrefix
+                | ConfigError.ZeroMaxCachedBodyBytes
+                | ConfigError.RandomUnavailable => false
+            }
+            stop.store(1u32, std.sync.Ordering.Release)
+            inner_ok
+        }
+        assert ok
+        let total_pings: u64 = std.sync.Shared.with(ping_count) { a => a.load(std.sync.Ordering.Acquire) }
+        assert total_pings == 1u64
+    }
+}
