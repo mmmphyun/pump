@@ -353,9 +353,11 @@ priv fn store_decision_denied_response(dec: RateLimitStoreDecision) -> Option<ht
     }
 }
 
-/// 헤더 이름을 ASCII 소문자로 정규화해 `X-Client`와 `x-client`가 동일 버킷으로 매핑되게 한다.
-priv fn ascii_lowercase_str(s: str) -> str {
-    let raw: [u8] = s
+/// RFC 9110 대소문자 무관 헤더 이름을 ASCII 소문자로 정규화한다(`RateLimitStore` 어댑터 공용).
+///
+/// 제약: ASCII `A-Z` 바이트만 소문자로 변환하고 나머지 바이트(비-ASCII UTF-8 포함)는 변경 없이 보존한다.
+pub fn normalize_header_name(name: str) -> str {
+    let raw: [u8] = name
     let n: u64 = raw.len()
     let out = std.bytes.Bytes.with_capacity(n)
     for i in 0u64..n {
@@ -373,7 +375,7 @@ priv fn encode_in_memory_scope_key(scope: RateLimitScope) -> Option<str> {
         .PrincipalSub(sub) => .Some("s:${sub}")
         .PrincipalTenant(tid) => .Some("t:${tid}")
         .Header { name, value } => {
-            let norm_name = ascii_lowercase_str(name)
+            let norm_name = normalize_header_name(name)
             .Some("h:${norm_name.len()}:${norm_name}:${value}")
         }
     }

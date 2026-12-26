@@ -521,6 +521,9 @@ test "RateLimitWithStore rejects unauth, invalid header, and zero burst before c
 }
 
 test "RateLimitStore InMemory normalizes Header case and isolates Global and PrincipalTenant scopes" {
+    assert normalize_header_name("X-Client-ID") == "x-client-id"
+    assert normalize_header_name("") == ""
+    assert normalize_header_name("X-한글-Key") == "x-한글-key"
     assert encode_in_memory_scope_key(RateLimitScope.Header { name: "X-Client", value: "v1" })
         == encode_in_memory_scope_key(RateLimitScope.Header { name: "x-client", value: "v1" })
     assert encode_in_memory_scope_key(RateLimitScope.PrincipalSub("alice"))

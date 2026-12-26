@@ -132,19 +132,6 @@ priv fn bytes_to_hex(data: [u8]) -> str {
     (try out.to_str()).ok() ?? ""
 }
 
-/// ASCII 대문자를 소문자로 정규화한다(헤더 이름 대소문자 무관 버킷 격리용).
-priv fn ascii_lowercase_str(s: str) -> str {
-    let raw: [u8] = s
-    let n = raw.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    for i in 0u64..n {
-        let b = raw[i]
-        let lower: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
-        out.push_byte(lower)
-    }
-    (try out.to_str()).ok() ?? ""
-}
-
 /// 8바이트 리틀엔디언 길이 접두사와 함께 바이트를 SHA-256에 주입한다.
 priv fn hash_lp(mut h: std.crypto.Sha256, data: [u8]) {
     let n = data.len()

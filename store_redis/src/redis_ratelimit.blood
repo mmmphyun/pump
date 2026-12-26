@@ -79,7 +79,7 @@ pub fn derive_ratelimit_key(prefix: str, scope: pump.RateLimitScope) -> str {
         .Header { name, value } => {
             let tag: [u8; 1] = [3u8]
             std.crypto.Sha256.update(mut h, tag[0..1])
-            let norm = ascii_lowercase_str(name)
+            let norm = pump.normalize_header_name(name)
             let nb = std.bytes.of_str(norm)
             let vb = std.bytes.of_str(value)
             hash_lp(mut h, nb.view_of())
