@@ -1,0 +1,283 @@
+/// `redis_health.blood`의 타임아웃 검증, 도달 불가 fail-closed `/readyz 503`,
+/// 루프백 RESP2 `PING` 프로브(정상·인증 오류·비-PONG·재연결 복구·단락 평가) 테스트.
+namespace pump.redis
+
+/// 테스트 전용 빈 라우트 앱(`/readyz` 전용).
+priv layer HealthEmptyApp: http.App {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut req: http.Request) -> http.Response {
+        http.Response.status_problem(req.match_status)
+    }
+}
+
+test "RedisHealthProbe rejects out-of-range timeouts and fails closed when Redis is unreachable" {
+    provide {
+        std.sim.SimTapeStore
+        std.sim.SimClockStore
+        std.sim.SimNetStore
+        std.sim.NetEnv
+        std.sys.Dns.Memory
+        std.sys.Random.Fixed
+        std.sys.TlsRoots.Empty
+    } {
+        let base = HealthConfig.basic("127.0.0.1", 6379u16).redis
+        let zero_timeout = try {
+            let cfg = HealthConfig {
+                redis: redis.Config {
+                    host: base.host.clone()
+                    port: base.port
+                    protocol: .Resp2
+                    connect_timeout_ms: 0u64
+                    read_timeout_ms: 200u64
+                    write_timeout_ms: 200u64
+                }
+            }
+            provide { pump.HealthProbe.AlwaysOk, RedisHealthProbe(cfg) } {}
+            false
+        } catch {
+            ConfigError.InvalidTimeout => true
+            ConfigError.InvalidKeyPrefix | ConfigError.ZeroMaxCachedBodyBytes | ConfigError.RandomUnavailable => false
+        }
+        assert zero_timeout
+
+        let huge_timeout = try {
+            let cfg = HealthConfig {
+                redis: redis.Config {
+                    host: base.host.clone()
+                    port: base.port
+                    protocol: .Resp2
+                    connect_timeout_ms: 5_001u64
+                    read_timeout_ms: 200u64
+                    write_timeout_ms: 200u64
+                }
+            }
+            provide { pump.HealthProbe.AlwaysOk, RedisHealthProbe(cfg) } {}
+            false
+        } catch {
+            ConfigError.InvalidTimeout => true
+            ConfigError.InvalidKeyPrefix | ConfigError.ZeroMaxCachedBodyBytes | ConfigError.RandomUnavailable => false
+        }
+        assert huge_timeout
+
+        let drain = pump.DrainState.new()
+        defer drain.release()
+        assert drain.mark_ready()
+        let d_routes = drain.share()
+        defer d_routes.release()
+
+        let ok = try {
+            provide {
+                pump.HealthProbe.AlwaysOk
+                RedisHealthProbe(HealthConfig.basic("127.0.0.1", 6379u16))
+                HealthEmptyApp
+                pump.HealthRoutes(d_routes)
+                pump.ProblemErrors
+            } {
+                let client = try { pump.TestClient.new()? } catch { _ => { assert false; return } }
+                let res = client.send(pump.TestRequest.get("/readyz"))
+                assert res.status() == 503u16
+                assert res.header("cache-control") == .Some("no-store")
+                let body = res.body_text()?
+                assert body == "{\"title\":\"Service Unavailable\",\"status\":503}"
+            }
+            true
+        } catch {
+            ConfigError.InvalidTimeout
+            | ConfigError.InvalidKeyPrefix
+            | ConfigError.ZeroMaxCachedBodyBytes
+            | ConfigError.RandomUnavailable
+            | std.Malformed { .. } => false
+        }
+        assert ok
+        std.test.assert_eq("no sockets leaked on unreachable Redis", std.sim.NetCtrl.open_socket_count(), 0)
+    }
+}
+
+/// `PING` 프로브 통합 테스트용 루프백 모의 Redis 서버.
+priv fn run_mock_ping_server(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<u32>,
+    move mode: std.sync.Shared<std.sync.Atomic<u32>>,
+    move ping_count: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { std.sys.Net } {
+    defer std.sync.Shared.release_atomic(move mode)
+    defer std.sync.Shared.release_atomic(move ping_count)
+    let conns: u64 = 0u64
+
+    while stop.load(std.sync.Ordering.Acquire) == 0u32 && conns < 4u64 {
+        let conn = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        conns += 1u64
+        let buf = std.bytes.Bytes.new()
+        let pos: u64 = 0u64
+        while stop.load(std.sync.Ordering.Acquire) == 0u32 {
+            let .Some(args) = mock_read_cmd(conn, mut buf, mut pos) else {
+                break
+            }
+            if args.is_empty() {
+                break
+            }
+            let cmd = args[0u64]
+            if cmd.eq_ignore_ascii_case("HELLO") {
+                if !mock_write_all(conn, "-ERR unknown command\r\n") {
+                    break
+                }
+            } else if cmd.eq_ignore_ascii_case("PING") {
+                std.sync.Shared.with(ping_count) { a =>
+                    let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.AcqRel)
+                }
+                let m = std.sync.Shared.with(mode) { a => a.load(std.sync.Ordering.Acquire) }
+                if m == 0u32 {
+                    if !mock_write_all(conn, "+PONG\r\n") {
+                        break
+                    }
+                } else if m == 1u32 {
+                    let _ = mock_write_all(conn, "-NOAUTH secret-redis-pass\r\n")
+                    break
+                } else {
+                    let _ = mock_write_all(conn, "+WRONG\r\n")
+                    break
+                }
+            } else if cmd.eq_ignore_ascii_case("QUIT") {
+                let _ = mock_write_all(conn, "+OK\r\n")
+                break
+            } else {
+                if !mock_write_all(conn, "+OK\r\n") {
+                    break
+                }
+            }
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+test "RedisHealthProbe checks PONG, hides NOAUTH errors, reconnects, and short-circuits on inner Fail" {
+    if std.perf.steps() != 0u64 { return }
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks
+        std.sys.Net.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.Dns.Memory
+        std.sys.TlsRoots.Empty
+    } {
+        let listener = try {
+            std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = try {
+            std.sys.Net.local_port(listener)?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let stop = std.sync.Atomic.new<u32>(0u32)
+        let mode = std.sync.Shared.new_atomic(0u32)
+        defer std.sync.Shared.release_atomic(move mode)
+        let pings = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move pings)
+
+        let drain = pump.DrainState.new()
+        defer drain.release()
+        assert drain.mark_ready()
+        let d_live = drain.share()
+        defer d_live.release()
+
+        let ok = scope {
+            let srv = fork {
+                run_mock_ping_server(listener, stop, std.sync.Shared.share(mode), std.sync.Shared.share(pings))
+            }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            }
+            let inner_ok = try {
+                provide {
+                    pump.HealthProbe.AlwaysOk
+                    RedisHealthProbe(HealthConfig.basic("127.0.0.1", port))
+                    HealthEmptyApp
+                    pump.HealthRoutes(d_live)
+                    pump.ProblemErrors
+                } {
+                    let client = try { pump.TestClient.new()? } catch { _ => { assert false; return } }
+                    // +PONG -> 200
+                    let r1 = client.send(pump.TestRequest.get("/readyz"))
+                    assert r1.status() == 200u16
+                    assert r1.header("cache-control") == .Some("no-store")
+
+                    // -NOAUTH -> 503 고정 본문(비밀 문구 미노출) + 소켓 폐기
+                    std.sync.Shared.with(mode) { a => a.store(1u32, std.sync.Ordering.Release) }
+                    let r2 = client.send(pump.TestRequest.get("/readyz"))
+                    assert r2.status() == 503u16
+                    assert r2.header("cache-control") == .Some("no-store")
+                    let b2 = r2.body_text()?
+                    assert b2 == "{\"title\":\"Service Unavailable\",\"status\":503}"
+                    assert !b2.contains("secret-redis-pass")
+
+                    // +WRONG -> 503 + 소켓 폐기
+                    std.sync.Shared.with(mode) { a => a.store(2u32, std.sync.Ordering.Release) }
+                    let r3 = client.send(pump.TestRequest.get("/readyz"))
+                    assert r3.status() == 503u16
+
+                    // 정상 복구 -> 재연결 후 200
+                    std.sync.Shared.with(mode) { a => a.store(0u32, std.sync.Ordering.Release) }
+                    let r4 = client.send(pump.TestRequest.get("/readyz"))
+                    assert r4.status() == 200u16
+                }
+                true
+            } catch {
+                ConfigError.InvalidTimeout
+                | ConfigError.InvalidKeyPrefix
+                | ConfigError.ZeroMaxCachedBodyBytes
+                | ConfigError.RandomUnavailable
+                | std.Malformed { .. } => false
+            }
+            stop.store(1u32, std.sync.Ordering.Release)
+            inner_ok
+        }
+        assert ok
+        let pings_after_live: u64 = std.sync.Shared.with(pings) { a => a.load(std.sync.Ordering.Acquire) }
+        assert pings_after_live == 4u64
+
+        // 단락 평가 검증: 안쪽 HealthProbe.Fail이면 Redis PING을 전혀 호출하지 않는다.
+        let d_short = drain.share()
+        defer d_short.release()
+        let short_ok = try {
+            provide {
+                pump.HealthProbe.Fail("inner-down")
+                RedisHealthProbe(HealthConfig.basic("127.0.0.1", port))
+                HealthEmptyApp
+                pump.HealthRoutes(d_short)
+                pump.ProblemErrors
+            } {
+                let client = try { pump.TestClient.new()? } catch { _ => { assert false; return } }
+                let res = client.send(pump.TestRequest.get("/readyz"))
+                assert res.status() == 503u16
+                let body = res.body_text()?
+                assert body == "{\"title\":\"Service Unavailable\",\"status\":503}"
+                assert !body.contains("inner-down")
+            }
+            true
+        } catch {
+            ConfigError.InvalidTimeout
+            | ConfigError.InvalidKeyPrefix
+            | ConfigError.ZeroMaxCachedBodyBytes
+            | ConfigError.RandomUnavailable
+            | std.Malformed { .. } => false
+        }
+        assert short_ok
+        let pings_after_short: u64 = std.sync.Shared.with(pings) { a => a.load(std.sync.Ordering.Acquire) }
+        assert pings_after_short == 4u64
+    }
+}

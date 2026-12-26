@@ -1,0 +1,55 @@
+/// `pkg/redis` `PING` 기반 실환경 준비성 프로브(`RedisHealthProbe`).
+///
+/// 보안 및 아키텍처 주의:
+/// - `pkg/redis`의 `Client`는 동기 블로킹 I/O 클라이언트다. `/readyz` 폴링이 단일 워커 HTTP 리액터를
+///   장시간 점유하지 않도록 타임아웃을 `1..=5000ms`(기본 `200ms`)로 제한한다.
+/// - `Mutex<Option<redis.Client>>` 내부에서는 핸들 꺼내기·반납만 수행하고,
+///   `connect`, `ping`, `close`는 모두 락 밖에서 실행한다.
+/// - 실패 시 호스트·포트·비밀번호·원시 에러 메시지를 절대 반환하지 않고 고정 오류 문자열만 돌려준다.
+namespace pump.redis
+
+/// `RedisHealthProbe` 설정.
+pub struct HealthConfig {
+    /// `pkg/redis` 연결 설정(`std.Show`에서 비밀번호 자동 마스킹).
+    pub redis: redis.Config
+}
+
+/// 로컬·LAN 기본 타임아웃(`200ms`)과 `RESP2` 프로토콜을 적용한 [[HealthConfig]]를 반환한다.
+pub fn HealthConfig.basic(host: str, port: u16) -> HealthConfig {
+    HealthConfig { redis: basic_redis_config(host, port) }
+}
+
+/// `HealthConfig`의 타임아웃(`1..=5000ms`)을 검증한다.
+priv fn init_validated_health_config(cfg: HealthConfig) -> ValidatedRedisConn fails { ConfigError } {
+    init_validated_redis_conn(cfg.redis)?
+}
+
+/// `pump.HealthProbe` 체이닝에 결합되는 Redis `PING` 준비성 프로브 레이어.
+///
+/// 동작 규칙:
+/// - 안쪽 `pump.HealthProbe.check_ready()?`를 먼저 호출해 이미 비정상이면 Redis `PING` I/O를 생략한다(fail-fast).
+/// - `PING` 응답이 `"PONG"`(ASCII 대소문자 무시)일 때만 `.Ok(())`를 반환한다.
+/// - 연결 실패·타임아웃·인증 오류·비-`PONG` 응답 시 소켓을 즉시 폐기하고 `.Err("redis health probe failed")`를 반환한다.
+/// - `provide` 종료 시 `defer`로 열린 소켓을 자동 해제한다.
+pub layer RedisHealthProbe(config: HealthConfig): pump.HealthProbe needs {
+    pump.HealthProbe,
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { ConfigError } {
+    let cfg: ValidatedRedisConn = init_validated_health_config(config)?
+    let slot: std.sync.Mutex<Option<redis.Client>> = std.sync.Mutex.new<Option<redis.Client>>(Option.None)
+    defer drop_client_slot(move slot)
+
+    fn check_ready() -> Result<(), str> {
+        pump.HealthProbe.check_ready()?
+        if exec_ping(cfg.redis, slot) {
+            .Ok(())
+        } else {
+            .Err("redis health probe failed")
+        }
+    }
+}
