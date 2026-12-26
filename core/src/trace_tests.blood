@@ -1,0 +1,268 @@
+/// `trace.blood`의 W3C `traceparent` 검증, 중복/손상 헤더 거부, CSPRNG 실패 폴백,
+/// `@budget(0)` 스캐너 검증 및 `RequestCtx` 격리 테스트.
+namespace pump
+
+/// 항상 `std.os.Errno`로 실패하는 테스트용 `std.sys.Random` 레이어.
+priv layer FailingRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: 5i32 }
+    }
+}
+
+/// 항상 0 바이트만 반환하는 테스트용 `std.sys.Random` 레이어(all-zero 거부 검증용).
+priv layer ZeroRandom: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let out: Vec<u8> = Vec.with_capacity(n)
+        for _ in 0u64..n {
+            out.push(0u8)
+        }
+        out
+    }
+}
+
+/// 현재 `RequestCtx.trace_context()` 포맷 문자열을 본문으로 돌려주는 테스트 앱.
+priv layer TraceEchoApp: http.App needs { RequestCtx } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/trace", 1u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.match_status != 200u16 {
+            return http.Response.status_problem(req.match_status)
+        }
+        match RequestCtx.trace_context() {
+            .Some(tc) => http.Response.ok(tc.format())
+            .None => http.Response.ok("none")
+        }
+    }
+}
+
+/// 원시 헤더 블록을 그대로 포함한 합성 `http.Request`를 만든다.
+priv fn trace_build_raw_req(header_lines: str) -> http.Request {
+    let target = "/trace"
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(target)
+    let headers_off = buf.len()
+    buf.push_str(header_lines)
+    let headers_len = buf.len() - headers_off
+    let body_off = buf.len()
+    let head = http.RequestHead {
+        method: http.Method.Get
+        target: std.bytes.Span { off: 0u32, len: target.len().to_u32() }
+        path_len: target.len().to_u32()
+        minor: 1u8
+        headers: std.bytes.Span { off: headers_off.to_u32(), len: headers_len.to_u32() }
+        header_count: 1u32
+        content_length: 0u64
+        chunked: false
+        keep_alive: true
+    }
+    http.Request {
+        head
+        body_span: std.bytes.Span { off: body_off.to_u32(), len: 0u32 }
+        rx: move buf
+    }
+}
+
+/// `find_single_traceparent_span`과 all-zero 검사 헬퍼가 힙 할당 0회임을 검증하는 래퍼.
+@budget(max_heap_allocs: 0)
+priv fn check_trace_helpers_zero_alloc(req: http.Request, tid: [u8; 16], sid: [u8; 8]) -> bool {
+    let span_ok = find_single_traceparent_span(req) is .Present { .. }
+    let zt = is_all_zero_trace_id(tid)
+    let zs = is_all_zero_span_id(sid)
+    span_ok && !zt && !zs
+}
+
+test "TraceContext helper scan and all-zero checks perform zero heap allocations" {
+    let req = trace_build_raw_req("traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n")
+    let tid: [u8; 16] = [1u8; 16]
+    let sid: [u8; 8] = [2u8; 8]
+    assert check_trace_helpers_zero_alloc(req, tid, sid)
+}
+
+test "TraceContext adopts valid incoming trace_id, mints new span_id, preserves sampled flag, and clears ctx" {
+    let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+    let .Some(parent) = http.TraceContext.parse(incoming) else {
+        assert false
+        return
+    }
+    provide {
+        std.sys.Random.Fixed
+        RequestCtx.Slot
+        TraceEchoApp
+        TraceContext(TraceContextConfig {})
+    } {
+        let client = try { TestClient.new()? } catch { _ => { assert false; return } }
+        let res = client.send(TestRequest.get("/trace").with_header("traceparent", incoming))
+        assert res.status() == 200u16
+        let .Some(hdr) = res.header("traceparent") else {
+            assert false
+            return
+        }
+        let body = res.body_text()?
+        assert hdr == body
+        let .Some(child) = http.TraceContext.parse(hdr) else {
+            assert false
+            return
+        }
+        assert child.is_valid()
+        assert child.trace_id == parent.trace_id
+        assert child.parent_id != parent.parent_id
+        assert !child.is_sampled()
+        // 요청 종료 후 슬롯이 정리되어야 한다.
+        assert RequestCtx.trace_context().is_none()
+    }
+}
+
+test "TraceContext respects accept_incoming=false and emit_response_header=false" {
+    let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let .Some(parent) = http.TraceContext.parse(incoming) else {
+        assert false
+        return
+    }
+    provide {
+        std.sys.Random.Fixed
+        RequestCtx.Slot
+        TraceEchoApp
+        TraceContext(TraceContextConfig {
+            accept_incoming: false
+            emit_response_header: false
+            default_sampled: false
+        })
+    } {
+        let client = try { TestClient.new()? } catch { _ => { assert false; return } }
+        let res = client.send(TestRequest.get("/trace").with_header("traceparent", incoming))
+        assert res.status() == 200u16
+        assert res.header("traceparent").is_none()
+        let body = res.body_text()?
+        let .Some(root) = http.TraceContext.parse(body) else {
+            assert false
+            return
+        }
+        assert root.is_valid()
+        assert root.trace_id != parent.trace_id
+        assert !root.is_sampled()
+        assert RequestCtx.trace_context().is_none()
+    }
+}
+
+test "TraceContext rejects duplicate, malformed, all-zero, ff-version, and oversized traceparent headers" {
+    let dup_req = trace_build_raw_req(
+        "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\nTraceparent: 00-11111111111111111111111111111111-2222222222222222-01\r\n"
+    )
+    assert find_single_traceparent_span(dup_req) is .Rejected
+
+    let bare_lf_req = trace_build_raw_req(
+        "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\n"
+    )
+    assert find_single_traceparent_span(bare_lf_req) is .Rejected
+
+    let obs_fold_req = trace_build_raw_req(
+        "traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n continued\r\n"
+    )
+    assert find_single_traceparent_span(obs_fold_req) is .Rejected
+
+    let oversized = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-01234567890123456789012345678901234567890123456789012345678901234567890123456789"
+    let over_req = trace_build_raw_req("traceparent: ${oversized}\r\n")
+    assert find_single_traceparent_span(over_req) is .Rejected
+
+    let bad_inputs: [str; 4] = [
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "not-a-valid-traceparent",
+    ]
+    provide {
+        std.sys.Random.Fixed
+        RequestCtx.Slot
+        TraceEchoApp
+        TraceContext(TraceContextConfig {})
+    } {
+        let client = try { TestClient.new()? } catch { _ => { assert false; return } }
+        for bad in bad_inputs {
+            let res = client.send(TestRequest.get("/trace").with_header("traceparent", bad))
+            assert res.status() == 200u16
+            let .Some(hdr) = res.header("traceparent") else {
+                assert false
+                return
+            }
+            let .Some(tc) = http.TraceContext.parse(hdr) else {
+                assert false
+                return
+            }
+            assert tc.is_valid()
+        }
+    }
+}
+
+test "TraceContext falls back without trapping when Random fails or returns all zeros" {
+    provide {
+        FailingRandom
+        RequestCtx.Slot
+        TraceEchoApp
+        TraceContext(TraceContextConfig {})
+    } {
+        let client = try { TestClient.new()? } catch { _ => { assert false; return } }
+        let res = client.send(TestRequest.get("/trace"))
+        assert res.status() == 200u16
+        let .Some(hdr) = res.header("traceparent") else {
+            assert false
+            return
+        }
+        let .Some(tc) = http.TraceContext.parse(hdr) else {
+            assert false
+            return
+        }
+        assert tc.is_valid()
+    }
+
+    provide {
+        ZeroRandom
+        RequestCtx.Slot
+        TraceEchoApp
+        TraceContext(TraceContextConfig {})
+    } {
+        let client = try { TestClient.new()? } catch { _ => { assert false; return } }
+        let res = client.send(TestRequest.get("/trace"))
+        assert res.status() == 200u16
+        let .Some(hdr) = res.header("traceparent") else {
+            assert false
+            return
+        }
+        let .Some(tc) = http.TraceContext.parse(hdr) else {
+            assert false
+            return
+        }
+        assert tc.is_valid()
+    }
+}
+
+test "TraceContext placed outside ProblemErrors preserves traceparent on 404 responses" {
+    let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let .Some(parent) = http.TraceContext.parse(incoming) else {
+        assert false
+        return
+    }
+    provide {
+        std.sys.Random.Fixed
+        RequestCtx.Slot
+        TraceEchoApp
+        ProblemErrors
+        TraceContext(TraceContextConfig {})
+    } {
+        let client = try { TestClient.new()? } catch { _ => { assert false; return } }
+        let res = client.send(TestRequest.get("/missing").with_header("traceparent", incoming))
+        assert res.status() == 404u16
+        assert res.header("content-type") == .Some("application/problem+json")
+        let .Some(hdr) = res.header("traceparent") else {
+            assert false
+            return
+        }
+        let .Some(child) = http.TraceContext.parse(hdr) else {
+            assert false
+            return
+        }
+        assert child.trace_id == parent.trace_id
+        assert child.parent_id != parent.parent_id
+    }
+}

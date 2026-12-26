@@ -1,0 +1,247 @@
+/// `pkg/http`의 `http.TraceContext`를 재사용하는 W3C Trace Context(`traceparent`) 미들웨어.
+///
+/// 왜 필요한가:
+/// W3C `traceparent` 파싱·검증·포맷을 중복 구현하지 않고 `pkg/http` 내장 `http.TraceContext`를 그대로
+/// 재사용하면서, 중복 헤더 차단·자식 `span_id` 강제 발급·CSPRNG 실패 무트랩 폴백·`RequestCtx` 전파를
+/// 단일 신뢰 경계 미들웨어로 표준화하기 위함이다.
+namespace pump
+
+/// W3C Trace Context 표준 헤더 이름(소문자 정규형).
+pub const TRACEPARENT_HEADER: str = "traceparent"
+
+/// 신뢰할 `traceparent` 헤더 값의 최대 허용 바이트 길이(OWS 제거 후 기준).
+///
+/// 표준 v00 `traceparent`는 55바이트이며, 향후 버전 확장 여지를 두면서 과대 헤더 파싱 DoS를 차단한다.
+pub const MAX_TRACEPARENT_LEN: u64 = 128u64
+
+/// `TraceContext` 미들웨어 설정.
+@derive(Copy, Eq, Show)
+pub struct TraceContextConfig {
+    /// `true`이면 유효한 단일 수신 `traceparent`를 부모로 채택하고, `false`이면 항상 새 루트 트레이스를 시작한다.
+    pub accept_incoming: bool = true
+    /// `true`이면 응답에 현재 서버 스팬의 `traceparent` 헤더를 기록한다.
+    pub emit_response_header: bool = true
+    /// 신규 루트 트레이스 생성 시 `sampled` 비트(`0x01`) 기본값.
+    pub default_sampled: bool = true
+}
+
+/// 원시 헤더 단일 패스 스캔 결과.
+@derive(Copy, Eq, Show)
+priv enum RawTraceparent {
+    Absent
+    Present { start: u64, end: u64 }
+    Rejected
+}
+
+/// 원시 `req.head.headers`를 힙 할당 없이 1패스 스캔해 단일 `traceparent` 값 구간을 추출한다.
+///
+/// 보안 제약:
+/// - 범위 이탈 스팬, `Malformed` 헤더 줄(bare CR/LF, obs-fold, 비-`tchar`, 내부 빈 줄)은 거부한다.
+/// - `traceparent` 헤더가 2개 이상 중복되면 모호성 공격 방지를 위해 거부한다.
+/// - OWS 제거 후 빈 값이거나 [[MAX_TRACEPARENT_LEN]]을 초과하면 거부한다.
+priv fn find_single_traceparent_span(req: http.Request) -> RawTraceparent {
+    let raw: [u8] = req.rx.view_of()
+    let (start, end) = match raw_header_bounds(raw, req.head.headers) {
+        .Some(b) => b
+        .None => return RawTraceparent.Rejected
+    }
+    let found: bool = false
+    let val_start: u64 = 0u64
+    let val_end: u64 = 0u64
+    loop (at: u64 = start) {
+        match next_raw_header_line(raw, at, end) {
+            .Done => break
+            .Malformed => return RawTraceparent.Rejected
+            .Line(line) => {
+                if std.bytes.eq_ignore_ascii_case(raw, line.name_start, line.name_end, TRACEPARENT_HEADER) {
+                    if found {
+                        return RawTraceparent.Rejected
+                    }
+                    let s: u64 = line.val_start
+                    while s < line.val_end && (raw[s] == ' ' || raw[s] == '\t') {
+                        s += 1u64
+                    }
+                    let e: u64 = line.val_end
+                    while e > s && (raw[e - 1u64] == ' ' || raw[e - 1u64] == '\t') {
+                        e -= 1u64
+                    }
+                    if s == e || e - s > MAX_TRACEPARENT_LEN {
+                        return RawTraceparent.Rejected
+                    }
+                    found = true
+                    val_start = s
+                    val_end = e
+                }
+                continue(line.next_at)
+            }
+        }
+    }
+    if found {
+        RawTraceparent.Present { start: val_start, end: val_end }
+    } else {
+        RawTraceparent.Absent
+    }
+}
+
+/// 16바이트 `trace_id`가 전부 `0`인지 힙 할당 없이 검사한다(W3C §3.2.2.3 금지 값).
+priv fn is_all_zero_trace_id(id: [u8; 16]) -> bool {
+    for i in 0u64..16u64 {
+        if id[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// 8바이트 `parent_id`/`span_id`가 전부 `0`인지 힙 할당 없이 검사한다(W3C §3.2.2.4 금지 값).
+priv fn is_all_zero_span_id(id: [u8; 8]) -> bool {
+    for i in 0u64..8u64 {
+        if id[i] != 0u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// `u64`를 빅엔디언 8바이트 배열로 변환한다.
+priv fn u64_to_be_8(v: u64) -> [u8; 8] {
+    [
+        ((v >> 56u64) & 0xFFu64).to_u8(),
+        ((v >> 48u64) & 0xFFu64).to_u8(),
+        ((v >> 40u64) & 0xFFu64).to_u8(),
+        ((v >> 32u64) & 0xFFu64).to_u8(),
+        ((v >> 24u64) & 0xFFu64).to_u8(),
+        ((v >> 16u64) & 0xFFu64).to_u8(),
+        ((v >> 8u64) & 0xFFu64).to_u8(),
+        (v & 0xFFu64).to_u8(),
+    ]
+}
+
+/// CSPRNG 장애 또는 all-zero 반환 시 트랩 없이 유효한 non-zero `span_id`를 생성한다.
+///
+/// 주의: 보안 토큰이나 비밀 nonce 용도가 아닌 관측 상관관계 식별자 폴백 전용이다.
+priv fn fallback_span_id() -> [u8; 8] {
+    let seq = std.sync.next_unique_id()
+    let non_zero = if seq == 0u64 { 1u64 } else { seq }
+    u64_to_be_8(non_zero)
+}
+
+/// CSPRNG 장애 또는 all-zero 반환 시 트랩 없이 유효한 non-zero `trace_id`를 생성한다.
+priv fn fallback_trace_id() -> [u8; 16] {
+    let hi = std.sync.next_unique_id()
+    let lo = std.sync.next_unique_id()
+    let eff_lo = if hi == 0u64 && lo == 0u64 { 1u64 } else { lo }
+    let hb = u64_to_be_8(hi)
+    let lb = u64_to_be_8(eff_lo)
+    [
+        hb[0u64], hb[1u64], hb[2u64], hb[3u64],
+        hb[4u64], hb[5u64], hb[6u64], hb[7u64],
+        lb[0u64], lb[1u64], lb[2u64], lb[3u64],
+        lb[4u64], lb[5u64], lb[6u64], lb[7u64],
+    ]
+}
+
+/// CSPRNG에서 non-zero 8바이트 `span_id`를 발급하고 실패 시 `fallback_span_id`로 수렴한다.
+priv fn generate_span_id() -> [u8; 8] needs { std.sys.Random } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(8u64)?
+    } catch {
+        std.os.Errno { .. } => return fallback_span_id()
+    }
+    if raw.len() != 8u64 {
+        return fallback_span_id()
+    }
+    let out: [u8; 8] = [
+        raw[0u64], raw[1u64], raw[2u64], raw[3u64],
+        raw[4u64], raw[5u64], raw[6u64], raw[7u64],
+    ]
+    if is_all_zero_span_id(out) {
+        fallback_span_id()
+    } else {
+        out
+    }
+}
+
+/// CSPRNG에서 non-zero 16바이트 `trace_id`를 발급하고 실패 시 `fallback_trace_id`로 수렴한다.
+priv fn generate_trace_id() -> [u8; 16] needs { std.sys.Random } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        std.os.Errno { .. } => return fallback_trace_id()
+    }
+    if raw.len() != 16u64 {
+        return fallback_trace_id()
+    }
+    let out: [u8; 16] = [
+        raw[0u64], raw[1u64], raw[2u64], raw[3u64],
+        raw[4u64], raw[5u64], raw[6u64], raw[7u64],
+        raw[8u64], raw[9u64], raw[10u64], raw[11u64],
+        raw[12u64], raw[13u64], raw[14u64], raw[15u64],
+    ]
+    if is_all_zero_trace_id(out) {
+        fallback_trace_id()
+    } else {
+        out
+    }
+}
+
+/// 수신 요청과 설정으로부터 이번 요청의 서버 `http.TraceContext`를 결정한다.
+///
+/// 불변식:
+/// - 유효한 수신 `traceparent`를 채택해도 항상 서버가 새로 발급한 `span_id`로 `child`를 생성한다.
+/// - 중복·손상·길이 초과·비유효 `traceparent`는 무시하고 새 루트 트레이스를 생성한다(트랩 금지).
+priv fn resolve_trace_context(req: http.Request, config: TraceContextConfig) -> http.TraceContext needs { std.sys.Random } {
+    let span_id = generate_span_id()
+    if config.accept_incoming {
+        if find_single_traceparent_span(req) is .Present { start, end } {
+            let raw: [u8] = req.rx.view_of()
+            if (try std.bytes.to_str(raw[start..end])).ok() is .Some(hdr_val) {
+                if http.TraceContext.parse(hdr_val) is .Some(parent) {
+                    if parent.is_valid() {
+                        return parent.child(span_id, parent.is_sampled())
+                    }
+                }
+            }
+        }
+    }
+    let trace_id = generate_trace_id()
+    let flags: u8 = if config.default_sampled { 1u8 } else { 0u8 }
+    http.TraceContext {
+        version: 0u8
+        trace_id
+        parent_id: span_id
+        flags
+    }
+}
+
+/// W3C `traceparent`를 파싱·검증해 `RequestCtx`와 응답 헤더에 전파하는 `http.App` 미들웨어.
+///
+/// 배치 규칙:
+/// - `RequestId` 안쪽, `AccessLog`·`ProblemErrors` 바깥쪽에 배치해
+///   `AccessLog`가 `SpanContext`를 함께 기록하고 `4xx`/`5xx` 응답에도 `traceparent`가 남도록 한다.
+/// - 진입 시와 `defer` 종료 시 `RequestCtx.clear_trace_context()`를 호출해
+///   `RequestId` 미사용 환경에서도 요청 간 상태 누출을 차단한다.
+pub layer TraceContext(config: TraceContextConfig): http.App needs { http.App, RequestCtx, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        RequestCtx.clear_trace_context()
+        defer RequestCtx.clear_trace_context()
+        let tc = resolve_trace_context(req, config)
+        RequestCtx.set_trace_context(tc)
+        let res = http.App.handle(mut req)
+        if !config.emit_response_header {
+            return res
+        }
+        let formatted = tc.format()
+        if !has_response_header(res.headers, TRACEPARENT_HEADER) {
+            res.headers.push("traceparent: ")
+            res.headers.push(formatted)
+            res.headers.push("\r\n")
+            return res
+        }
+        res.with_header(TRACEPARENT_HEADER, formatted)
+    }
+}
