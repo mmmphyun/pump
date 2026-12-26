@@ -1,0 +1,195 @@
+/// `pkg/redis` 기반 분산 GCRA 레이트리미터 저장소(`RedisRateLimitStore`).
+///
+/// 보안 및 아키텍처 주의:
+/// - `pkg/redis`의 `Client`는 동기 블로킹 I/O 클라이언트다. 단일 워커 HTTP 리액터에서 직접 호출하면
+///   Redis 왕복 시간 동안 이벤트 루프 전체가 대기하므로, 저지연 로컬/LAN 환경이나 멀티워커 샤딩과 함께 사용한다.
+/// - Blood의 `std.crypto`, `pkg/tls`(`rediss://`)는 1.0 이전 미감사(unaudited) 프리알파 구현이다.
+/// - 모든 판정은 Redis 서버 `TIME`과 원자적 GCRA Lua 스크립트로 실행해 인스턴스 간 클록 스큐를 차단한다.
+/// - 연결·타임아웃·프로토콜·손상 응답·오버플로 오류는 항상 fail-closed `Unavailable503`으로 차단한다.
+namespace pump.redis
+
+/// GCRA Lua 연산에서 IEEE-754 double 53비트 정수 정밀도를 유지하기 위한 최대 창(10^15 마이크로초).
+pub const MAX_GCRA_WINDOW_US: u64 = 1_000_000_000_000_000u64
+
+/// 레이트리밋 키 SHA-256 해시 도메인 분리 태그.
+priv const RL_HASH_DOMAIN: str = "pump-redis-rl-v1"
+
+/// Redis 서버 `TIME` 기반 원자적 GCRA 레이트리밋 Lua 스크립트.
+///
+/// 반환: `{1, 0}` 허용, `{0, wait_us}` 거부, `{-1, 0}` 비정상 인자.
+/// `string.format('%.0f', ...)`으로 과학적 표기법 없이 정수 문자열을 저장한다.
+priv const GCRA_LUA: str =
+    "local t=redis.call('TIME'); local now=tonumber(t[1])*1000000+tonumber(t[2]); local emission=tonumber(ARGV[1]); local burst_off=tonumber(ARGV[2]); if not emission or emission<1 or not burst_off or burst_off<0 then return {-1,0} end; local raw=redis.call('GET',KEYS[1]); local tat=raw and tonumber(raw) or now; if not tat or tat<now then tat=now end; local allow_at=tat-burst_off; if now<allow_at then return {0,allow_at-now} end; local new_tat=tat+emission; local ttl_ms=math.floor((new_tat-now+999)/1000); if ttl_ms<1 then ttl_ms=1 end; redis.call('SET',KEYS[1],string.format('%.0f',new_tat),'PX',ttl_ms); return {1,0}"
+
+/// 분산 레이트리미터 저장소 설정.
+pub struct RateLimitConfig {
+    /// `pkg/redis` 연결 설정(`std.Show`에서 비밀번호 자동 마스킹).
+    pub redis: redis.Config
+    /// Redis 키 접두사(기본 `"pump:rl:"`, 공백 없는 가시 ASCII `1..=64`바이트).
+    pub key_prefix: str = "pump:rl:"
+}
+
+/// 로컬·LAN 기본 타임아웃(`200ms`)과 `RESP2` 프로토콜을 적용한 [[RateLimitConfig]]를 반환한다.
+pub fn RateLimitConfig.basic(host: str, port: u16) -> RateLimitConfig {
+    RateLimitConfig { redis: basic_redis_config(host, port) }
+}
+
+/// 검증을 마친 불변 설정 복사본.
+priv struct ValidatedRateLimitConfig {
+    redis: redis.Config
+    key_prefix: str
+}
+
+/// `RateLimitConfig`의 접두사와 타임아웃 상한(`1..=5000ms`)을 검증한다.
+priv fn init_validated_ratelimit_config(cfg: RateLimitConfig) -> ValidatedRateLimitConfig fails { ConfigError } {
+    validate_prefix(cfg.key_prefix)?
+    validate_timeouts(cfg.redis)?
+    ValidatedRateLimitConfig {
+        redis: cfg.redis.clone()
+        key_prefix: cfg.key_prefix.clone()
+    }
+}
+
+/// `pump.RateLimitScope`를 변형별 충돌·키 주입·헤더 대소문자 불일치 없는 고정 길이 Redis 키로 변환한다.
+pub fn derive_ratelimit_key(prefix: str, scope: pump.RateLimitScope) -> str {
+    let h = std.crypto.Sha256.new()
+    let dom = std.bytes.of_str(RL_HASH_DOMAIN)
+    std.crypto.Sha256.update(mut h, dom.view_of())
+    match scope {
+        .Global => {
+            let tag: [u8; 1] = [0u8]
+            std.crypto.Sha256.update(mut h, tag[0..1])
+        }
+        .PrincipalSub(sub) => {
+            let tag: [u8; 1] = [1u8]
+            std.crypto.Sha256.update(mut h, tag[0..1])
+            let sb = std.bytes.of_str(sub)
+            hash_lp(mut h, sb.view_of())
+        }
+        .PrincipalTenant(tid) => {
+            let tag: [u8; 1] = [2u8]
+            std.crypto.Sha256.update(mut h, tag[0..1])
+            let tb = std.bytes.of_str(tid)
+            hash_lp(mut h, tb.view_of())
+        }
+        .Header { name, value } => {
+            let tag: [u8; 1] = [3u8]
+            std.crypto.Sha256.update(mut h, tag[0..1])
+            let norm = ascii_lowercase_str(name)
+            let nb = std.bytes.of_str(norm)
+            let vb = std.bytes.of_str(value)
+            hash_lp(mut h, nb.view_of())
+            hash_lp(mut h, vb.view_of())
+        }
+    }
+    let digest: [u8; 32] = std.crypto.Sha256.finish(mut h)
+    let out: str = ""
+    out.push(prefix)
+    out.push(bytes_to_hex(digest[0..32]))
+    out
+}
+
+/// `RateLimitPolicy`를 오버플로·정밀도 손실 없이 GCRA `(emission_us, burst_offset_us)`로 변환한다.
+priv fn gcra_params_us(policy: pump.RateLimitPolicy) -> Option<(u64, u64)> {
+    if policy.burst == 0u64 {
+        return .None
+    }
+    let tokens = policy.rate.tokens()
+    let period_ns = policy.rate.period_ns()
+    if tokens == 0u64 || period_ns == 0u64 {
+        return .None
+    }
+    let period_us: u64 = (period_ns - 1u64) / 1_000u64 + 1u64
+    let raw_emission_us: u64 = (period_us - 1u64) / tokens + 1u64
+    let emission_us: u64 = if raw_emission_us == 0u64 { 1u64 } else { raw_emission_us }
+    if emission_us > MAX_GCRA_WINDOW_US {
+        return .None
+    }
+    let burst_minus_1: u64 = policy.burst - 1u64
+    if burst_minus_1 > 0u64 && emission_us > MAX_GCRA_WINDOW_US / burst_minus_1 {
+        return .None
+    }
+    let burst_offset_us: u64 = emission_us * burst_minus_1
+    if burst_offset_us > MAX_GCRA_WINDOW_US {
+        return .None
+    }
+    .Some((emission_us, burst_offset_us))
+}
+
+/// 포화 곱셈으로 마이크로초 대기 시간을 나노초로 변환한다.
+priv fn us_to_ns_saturating(us: u64) -> u64 {
+    if us > std.u64.MAX / 1_000u64 {
+        std.u64.MAX
+    } else {
+        us * 1_000u64
+    }
+}
+
+/// GCRA Lua 응답 `[allowed, wait_us]`를 엄격 검증해 `RateLimitStoreDecision`으로 변환한다.
+priv fn parse_gcra_reply(move reply: redis.Value) -> pump.RateLimitStoreDecision {
+    let items: Vec<redis.Value> = match move reply {
+        .Array(xs) => move xs
+        _ => return pump.RateLimitStoreDecision.Unavailable503
+    }
+    if items.len() != 2u64 {
+        return pump.RateLimitStoreDecision.Unavailable503
+    }
+    let allowed: i64 = match items[0u64] {
+        .Int(v) => v
+        _ => return pump.RateLimitStoreDecision.Unavailable503
+    }
+    let wait_us: i64 = match items[1u64] {
+        .Int(v) => v
+        _ => return pump.RateLimitStoreDecision.Unavailable503
+    }
+    if allowed == 1i64 {
+        pump.RateLimitStoreDecision.Allowed
+    } else if allowed == 0i64 && wait_us >= 0i64 {
+        pump.RateLimitStoreDecision.Denied { retry_after_ns: us_to_ns_saturating(wait_us.to_u64()) }
+    } else {
+        pump.RateLimitStoreDecision.Unavailable503
+    }
+}
+
+/// `pump.redis` 기반 분산 `pump.RateLimitStore` 레이어.
+///
+/// 지연 연결(lazy connect)로 Redis `Client`를 내부 `Mutex`에 보유하며,
+/// `provide` 종료 시 `defer`로 열린 소켓을 자동 해제한다.
+pub layer RedisRateLimitStore(config: RateLimitConfig): pump.RateLimitStore needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { ConfigError } {
+    let cfg: ValidatedRateLimitConfig = init_validated_ratelimit_config(config)?
+    let slot: std.sync.Mutex<Option<redis.Client>> = std.sync.Mutex.new<Option<redis.Client>>(Option.None)
+    defer drop_client_slot(move slot)
+
+    fn check(
+        scope: pump.RateLimitScope,
+        policy: pump.RateLimitPolicy,
+        _now_ns: u64
+    ) -> pump.RateLimitStoreDecision {
+        if policy.burst == 0u64 {
+            return pump.RateLimitStoreDecision.ExceedsBurst
+        }
+        if policy.rate.is_unlimited() {
+            return pump.RateLimitStoreDecision.Allowed
+        }
+        if policy.rate.is_zero() {
+            return pump.RateLimitStoreDecision.Unavailable503
+        }
+        let .Some((emission_us, burst_off_us)) = gcra_params_us(policy) else {
+            return pump.RateLimitStoreDecision.Unavailable503
+        }
+        let key = derive_ratelimit_key(cfg.key_prefix, scope)
+        let em_arg = u64_dec(emission_us)
+        let off_arg = u64_dec(burst_off_us)
+        let .Some(reply) = exec_eval(cfg.redis, slot, GCRA_LUA, [key], [em_arg, off_arg]) else {
+            return pump.RateLimitStoreDecision.Unavailable503
+        }
+        parse_gcra_reply(move reply)
+    }
+}

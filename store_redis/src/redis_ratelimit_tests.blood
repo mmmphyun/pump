@@ -1,0 +1,284 @@
+/// `redis_ratelimit.blood`의 키 격리, 설정 검증, GCRA 오버플로 방어, fail-closed `503`
+/// 및 인프로세스 루프백 RESP2 모의 서버 기반 실소켓 통합 테스트.
+namespace pump.redis
+
+test "derive_ratelimit_key isolates variants, header boundaries, and normalizes header case" {
+    let k_global = derive_ratelimit_key("pump:rl:", pump.RateLimitScope.Global)
+    let k_sub = derive_ratelimit_key("pump:rl:", pump.RateLimitScope.PrincipalSub("global"))
+    let k_tenant = derive_ratelimit_key("pump:rl:", pump.RateLimitScope.PrincipalTenant("global"))
+    let k_hdr_upper = derive_ratelimit_key("pump:rl:", pump.RateLimitScope.Header { name: "X-Client", value: "v1" })
+    let k_hdr_lower = derive_ratelimit_key("pump:rl:", pump.RateLimitScope.Header { name: "x-client", value: "v1" })
+    let k_hdr_a = derive_ratelimit_key("pump:rl:", pump.RateLimitScope.Header { name: "a", value: "bc" })
+    let k_hdr_ab = derive_ratelimit_key("pump:rl:", pump.RateLimitScope.Header { name: "ab", value: "c" })
+
+    // 접두사 8B + SHA-256 hex 64B = 72B 고정 길이
+    assert k_global.len() == 72u64
+    assert k_global.starts_with("pump:rl:")
+    assert k_global != k_sub
+    assert k_global != k_tenant
+    assert k_sub != k_tenant
+    assert k_hdr_upper == k_hdr_lower
+    assert k_hdr_a != k_hdr_ab
+}
+
+test "RedisRateLimitStore rejects invalid prefix and timeout config" {
+    provide {
+        std.sim.SimTapeStore
+        std.sim.SimClockStore
+        std.sim.SimNetStore
+        std.sim.NetEnv
+        std.sys.Dns.Memory
+        std.sys.Random.Fixed
+        std.sys.TlsRoots.Empty
+    } {
+        let bad_prefix = try {
+            let cfg = RateLimitConfig { redis: RateLimitConfig.basic("127.0.0.1", 6379u16).redis, key_prefix: "bad prefix" }
+            provide { RedisRateLimitStore(cfg) } {}
+            false
+        } catch {
+            ConfigError.InvalidKeyPrefix => true
+            ConfigError.InvalidTimeout | ConfigError.ZeroMaxCachedBodyBytes | ConfigError.RandomUnavailable => false
+        }
+        assert bad_prefix
+
+        let bad_timeout = try {
+            let base = RateLimitConfig.basic("127.0.0.1", 6379u16).redis
+            let cfg = RateLimitConfig {
+                redis: redis.Config {
+                    host: base.host
+                    port: base.port
+                    protocol: .Resp2
+                    connect_timeout_ms: 0u64
+                    read_timeout_ms: 200u64
+                    write_timeout_ms: 200u64
+                }
+            }
+            provide { RedisRateLimitStore(cfg) } {}
+            false
+        } catch {
+            ConfigError.InvalidTimeout => true
+            ConfigError.InvalidKeyPrefix | ConfigError.ZeroMaxCachedBodyBytes | ConfigError.RandomUnavailable => false
+        }
+        assert bad_timeout
+    }
+}
+
+test "RedisRateLimitStore handles burst=0, unlimited, zero rate, overflow, and unreachable Redis safely" {
+    assert gcra_params_us(pump.RateLimitPolicy { rate: ratelimit.Rate.per_second(1u64), burst: 0u64 }).is_none()
+    let overflow_rate = ratelimit.Rate.every(1_000_000_000u64)?
+    assert gcra_params_us(pump.RateLimitPolicy { rate: overflow_rate, burst: std.u64.MAX }).is_none()
+
+    assert parse_gcra_reply(redis.Value.SimpleString("OK")) is .Unavailable503
+    assert parse_gcra_reply(redis.Value.Array([redis.Value.Int(-1i64), redis.Value.Int(0i64)])) is .Unavailable503
+    assert parse_gcra_reply(redis.Value.Array([redis.Value.Int(0i64), redis.Value.Int(-5i64)])) is .Unavailable503
+    assert parse_gcra_reply(redis.Value.Array([redis.Value.Int(1i64)])) is .Unavailable503
+
+    provide {
+        std.sim.SimTapeStore
+        std.sim.SimClockStore
+        std.sim.SimNetStore
+        std.sim.NetEnv
+        std.sys.Dns.Memory
+        std.sys.Random.Fixed
+        std.sys.TlsRoots.Empty
+    } {
+        let cfg = RateLimitConfig.basic("127.0.0.1", 6379u16)
+        let ok = try {
+            provide { RedisRateLimitStore(cfg) } {
+                let s = pump.RateLimitScope.PrincipalSub("alice")
+                assert pump.RateLimitStore.check(s, pump.RateLimitPolicy { rate: ratelimit.Rate.per_second(1u64), burst: 0u64 }, 0u64) is .ExceedsBurst
+                assert pump.RateLimitStore.check(s, pump.RateLimitPolicy { rate: ratelimit.Rate.unlimited(), burst: 1u64 }, 0u64) is .Allowed
+                assert pump.RateLimitStore.check(s, pump.RateLimitPolicy { rate: ratelimit.Rate.zero(), burst: 1u64 }, 0u64) is .Unavailable503
+                assert pump.RateLimitStore.check(s, pump.RateLimitPolicy { rate: ratelimit.Rate.per_second(1u64), burst: 2u64 }, 0u64) is .Unavailable503
+            }
+            true
+        } catch {
+            ConfigError.InvalidKeyPrefix | ConfigError.InvalidTimeout | ConfigError.ZeroMaxCachedBodyBytes | ConfigError.RandomUnavailable => false
+        }
+        assert ok
+        std.test.assert_eq("no sockets leaked on unreachable Redis", std.sim.NetCtrl.open_socket_count(), 0)
+    }
+}
+
+/// GCRA 통합 테스트용 루프백 모의 Redis 서버(허용 -> 429 거부 -> 시간 경과 허용 -> -ERR/손상 응답 -> 복구).
+priv fn run_mock_rl_server(
+    listener: std.os.Fd,
+    stop: std.sync.Atomic<u32>,
+    move clock_us: std.sync.Shared<std.sync.Atomic<u64>>,
+    move mode: std.sync.Shared<std.sync.Atomic<u32>>,
+) needs { std.sys.Net } {
+    defer std.sync.Shared.release_atomic(move clock_us)
+    defer std.sync.Shared.release_atomic(move mode)
+    let tat_us: u64 = 0u64
+    let conns: u64 = 0u64
+
+    while stop.load(std.sync.Ordering.Acquire) == 0u32 && conns < 3u64 {
+        let conn = try {
+            std.sys.Net.accept(listener)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        conns += 1u64
+        let buf = std.bytes.Bytes.new()
+        let pos: u64 = 0u64
+        while stop.load(std.sync.Ordering.Acquire) == 0u32 {
+            let .Some(args) = mock_read_cmd(conn, mut buf, mut pos) else {
+                break
+            }
+            if args.is_empty() {
+                break
+            }
+            let cmd = args[0u64]
+            if cmd.eq_ignore_ascii_case("HELLO") {
+                if !mock_write_all(conn, "-ERR unknown command\r\n") {
+                    break
+                }
+            } else if cmd.eq_ignore_ascii_case("EVAL") && args.len() >= 6u64 {
+                let m = std.sync.Shared.with(mode) { a => a.load(std.sync.Ordering.Acquire) }
+                if m == 1u32 {
+                    let _ = mock_write_all(conn, "-ERR script boom\r\n")
+                    break
+                }
+                if m == 2u32 {
+                    if !mock_write_all(conn, "*1\r\n+BAD\r\n") {
+                        break
+                    }
+                    continue
+                }
+                let now = std.sync.Shared.with(clock_us) { a => a.load(std.sync.Ordering.Acquire) }
+                let em = (try std.num.parse_u64(args[4u64])).ok() ?? 1u64
+                let boff = (try std.num.parse_u64(args[5u64])).ok() ?? 0u64
+                let base_tat = if tat_us < now { now } else { tat_us }
+                let allow_at = if base_tat > boff { base_tat - boff } else { 0u64 }
+                if now < allow_at {
+                    let wait = allow_at - now
+                    let reply = "*2\r\n:0\r\n:${u64_dec(wait)}\r\n"
+                    if !mock_write_all(conn, reply) {
+                        break
+                    }
+                } else {
+                    tat_us = base_tat + em
+                    if !mock_write_all(conn, "*2\r\n:1\r\n:0\r\n") {
+                        break
+                    }
+                }
+            } else if cmd.eq_ignore_ascii_case("QUIT") {
+                let _ = mock_write_all(conn, "+OK\r\n")
+                break
+            } else {
+                if !mock_write_all(conn, "+OK\r\n") {
+                    break
+                }
+            }
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+/// 루프백 테스트용 `RateLimitWithStore` 단순 통과 앱.
+priv layer RlMockApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/api", 1u32)?
+    }
+
+    fn handle(mut _req: http.Request) -> http.Response {
+        http.Response.ok("ok")
+    }
+}
+
+test "RedisRateLimitStore enforces GCRA over loopback RESP2, fails closed on errors, and reconnects" {
+    if std.perf.steps() != 0u64 { return }
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks
+        std.sys.Net.Live
+        std.sys.Poll.Live
+        std.sys.Clock.Live
+        std.sys.Random.Live
+        std.sys.Dns.Memory
+        std.sys.TlsRoots.Empty
+    } {
+        let listener = try {
+            std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = try {
+            std.sys.Net.local_port(listener)?
+        } catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let stop = std.sync.Atomic.new<u32>(0u32)
+        let clock_us = std.sync.Shared.new_atomic(1_000_000u64)
+        defer std.sync.Shared.release_atomic(move clock_us)
+        let mode = std.sync.Shared.new_atomic(0u32)
+        defer std.sync.Shared.release_atomic(move mode)
+
+        let rl_cfg = pump.RateLimitConfig {
+            key: pump.RateLimitKey.Header { name: "x-client" }
+            rate: ratelimit.Rate.per_second(1u64)
+            burst: 2u64
+        }
+        let ok = scope {
+            let srv = fork {
+                run_mock_rl_server(listener, stop, std.sync.Shared.share(clock_us), std.sync.Shared.share(mode))
+            }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            }
+            let inner_ok = try {
+                provide { RedisRateLimitStore(RateLimitConfig.basic("127.0.0.1", port)) } {
+                    provide {
+                        pump.RequestCtx.Slot
+                        RlMockApp
+                        pump.RateLimitWithStore(rl_cfg)
+                        pump.ProblemErrors
+                    } {
+                        let client = try { pump.TestClient.new()? } catch { _ => { assert false; return } }
+                        // burst=2 -> 첫 2건 허용, 3번째 429 + Retry-After: 1
+                        assert client.send(pump.TestRequest.get("/api").with_header("X-Client", "u1")).status() == 200u16
+                        assert client.send(pump.TestRequest.get("/api").with_header("X-Client", "u1")).status() == 200u16
+                        let r3 = client.send(pump.TestRequest.get("/api").with_header("X-Client", "u1"))
+                        assert r3.status() == 429u16
+                        assert r3.header("retry-after") == .Some("1")
+
+                        // 1초 경과 -> 토큰 1개 보충되어 허용
+                        std.sync.Shared.with(clock_us) { a => a.store(2_000_000u64, std.sync.Ordering.Release) }
+                        assert client.send(pump.TestRequest.get("/api").with_header("X-Client", "u1")).status() == 200u16
+
+                        // 손상 Lua 응답(유효한 RESP2 프레임) -> fail-closed 503
+                        std.sync.Shared.with(mode) { a => a.store(2u32, std.sync.Ordering.Release) }
+                        let r_bad = client.send(pump.TestRequest.get("/api").with_header("X-Client", "u1"))
+                        assert r_bad.status() == 503u16
+                        assert r_bad.header("retry-after") == .Some("1")
+
+                        // -ERR + 연결 종료 -> fail-closed 503 + 클라이언트 폐기
+                        std.sync.Shared.with(mode) { a => a.store(1u32, std.sync.Ordering.Release) }
+                        let r_err = client.send(pump.TestRequest.get("/api").with_header("X-Client", "u1"))
+                        assert r_err.status() == 503u16
+                        assert r_err.header("retry-after") == .Some("1")
+
+                        // 정상 복구 -> 재연결 후 허용
+                        std.sync.Shared.with(mode) { a => a.store(0u32, std.sync.Ordering.Release) }
+                        std.sync.Shared.with(clock_us) { a => a.store(5_000_000u64, std.sync.Ordering.Release) }
+                        assert client.send(pump.TestRequest.get("/api").with_header("X-Client", "u1")).status() == 200u16
+                    }
+                }
+                true
+            } catch {
+                ConfigError.InvalidKeyPrefix | ConfigError.InvalidTimeout | ConfigError.ZeroMaxCachedBodyBytes | ConfigError.RandomUnavailable => false
+            }
+            // 루프백 accept가 대기 중인 경우에만 1회 더미 연결로 깨워 즉시 종료시킨다.
+            stop.store(1u32, std.sync.Ordering.Release)
+            inner_ok
+        }
+        assert ok
+    }
+}
