@@ -16,10 +16,14 @@ priv const RL_HASH_DOMAIN: str = "pump-redis-rl-v1"
 
 /// Redis 서버 `TIME` 기반 원자적 GCRA 레이트리밋 Lua 스크립트.
 ///
-/// 반환: `{1, 0}` 허용, `{0, wait_us}` 거부, `{-1, 0}` 비정상 인자.
-/// `string.format('%.0f', ...)`으로 과학적 표기법 없이 정수 문자열을 저장한다.
+/// 보안 및 호환성 제약:
+/// - Redis 5/6(effect replication 기본) 호환을 위해 선두에서 `redis.replicate_commands()`를 조건부 호출한다.
+/// - 손상 키(`NaN`, `Inf`, `1e30` 등)나 시계 역행에 따른 영구 잠금·`503`을 막기 위해
+///   `tat ~= tat or tat < now or tat > now + burst_off + emission`이면 `now`로 초기화한다.
+/// - `string.format('%.0f', ...)`으로 과학적 표기법 없이 정수 문자열을 저장한다.
+/// - 반환: `{1, 0}` 허용, `{0, wait_us}` 거부, `{-1, 0}` 비정상 인자.
 priv const GCRA_LUA: str =
-    "local t=redis.call('TIME'); local now=tonumber(t[1])*1000000+tonumber(t[2]); local emission=tonumber(ARGV[1]); local burst_off=tonumber(ARGV[2]); if not emission or emission<1 or not burst_off or burst_off<0 then return {-1,0} end; local raw=redis.call('GET',KEYS[1]); local tat=raw and tonumber(raw) or now; if not tat or tat<now then tat=now end; local allow_at=tat-burst_off; if now<allow_at then return {0,allow_at-now} end; local new_tat=tat+emission; local ttl_ms=math.floor((new_tat-now+999)/1000); if ttl_ms<1 then ttl_ms=1 end; redis.call('SET',KEYS[1],string.format('%.0f',new_tat),'PX',ttl_ms); return {1,0}"
+    "if redis.replicate_commands then redis.replicate_commands() end; local t=redis.call('TIME'); local now=tonumber(t[1])*1000000+tonumber(t[2]); local emission=tonumber(ARGV[1]); local burst_off=tonumber(ARGV[2]); if not emission or emission<1 or not burst_off or burst_off<0 then return {-1,0} end; local raw=redis.call('GET',KEYS[1]); local tat=raw and tonumber(raw) or now; local max_tat=now+burst_off+emission; if not tat or tat~=tat or tat<now or tat>max_tat then tat=now end; local allow_at=tat-burst_off; if now<allow_at then return {0,allow_at-now} end; local new_tat=tat+emission; local ttl_ms=math.floor((new_tat-now+999)/1000); if ttl_ms<1 then ttl_ms=1 end; redis.call('SET',KEYS[1],string.format('%.0f',new_tat),'PX',ttl_ms); return {1,0}"
 
 /// 분산 레이트리미터 저장소 설정.
 pub struct RateLimitConfig {
@@ -90,6 +94,9 @@ pub fn derive_ratelimit_key(prefix: str, scope: pump.RateLimitScope) -> str {
 }
 
 /// `RateLimitPolicy`를 오버플로·정밀도 손실 없이 GCRA `(emission_us, burst_offset_us)`로 변환한다.
+///
+/// 주의: 최소 방출 간격은 `1us`(최대 `1,000,000 RPS`)로 올림 클램프되므로 `1M RPS` 초과 정책은
+/// fail-closed 방향으로 `1M RPS` 상한으로 집행된다.
 priv fn gcra_params_us(policy: pump.RateLimitPolicy) -> Option<(u64, u64)> {
     if policy.burst == 0u64 {
         return .None
@@ -153,8 +160,11 @@ priv fn parse_gcra_reply(move reply: redis.Value) -> pump.RateLimitStoreDecision
 
 /// `pump.redis` 기반 분산 `pump.RateLimitStore` 레이어.
 ///
-/// 지연 연결(lazy connect)로 Redis `Client`를 내부 `Mutex`에 보유하며,
-/// `provide` 종료 시 `defer`로 열린 소켓을 자동 해제한다.
+/// 운영 및 보안 주의:
+/// - 유계 커넥션 풀(기본 `8`개)로 Redis `Client`를 재사용하며 `provide` 종료 시 `defer`로 해제한다.
+/// - 서로 다른 정책의 `RateLimitWithStore`를 함께 사용할 때는 버킷 충돌을 막기 위해
+///   정책별로 고유한 `key_prefix` 인스턴스를 분리해야 한다.
+/// - `RateLimitKey.Header`와 조합할 때는 임의 헤더 키 공간 고갈을 막기 위해 `AuthGuard` 안쪽에 배치한다.
 pub layer RedisRateLimitStore(config: RateLimitConfig): pump.RateLimitStore needs {
     std.sys.Net,
     std.sys.Dns,
@@ -164,8 +174,8 @@ pub layer RedisRateLimitStore(config: RateLimitConfig): pump.RateLimitStore need
     std.sys.TlsRoots,
 } fails { ConfigError } {
     let cfg: ValidatedRateLimitConfig = init_validated_ratelimit_config(config)?
-    let slot: std.sync.Mutex<Option<redis.Client>> = std.sync.Mutex.new<Option<redis.Client>>(Option.None)
-    defer drop_client_slot(move slot)
+    let slot: std.sync.Mutex<ClientPool> = new_client_pool(DEFAULT_MAX_REDIS_CONNS)
+    defer drop_client_pool(move slot)
 
     fn check(
         scope: pump.RateLimitScope,

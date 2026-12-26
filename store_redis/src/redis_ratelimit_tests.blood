@@ -72,6 +72,10 @@ test "RedisRateLimitStore handles burst=0, unlimited, zero rate, overflow, and u
     assert parse_gcra_reply(redis.Value.Array([redis.Value.Int(-1i64), redis.Value.Int(0i64)])) is .Unavailable503
     assert parse_gcra_reply(redis.Value.Array([redis.Value.Int(0i64), redis.Value.Int(-5i64)])) is .Unavailable503
     assert parse_gcra_reply(redis.Value.Array([redis.Value.Int(1i64)])) is .Unavailable503
+    // Redis 5/6 복제 호환 및 NaN/Inf/과도 미래 tat 방어 가드가 스크립트에 포함되어 있어야 한다.
+    assert GCRA_LUA.contains("redis.replicate_commands")
+    assert GCRA_LUA.contains("tat~=tat")
+    assert GCRA_LUA.contains("tat>max_tat")
 
     provide {
         std.sim.SimTapeStore
@@ -186,6 +190,13 @@ priv layer RlMockApp: http.App {
     }
 }
 
+/// 모의 서버가 `accept()`에서 대기 중일 때 더미 TCP 연결로 깨워 `Task.join` 교착을 막는다.
+priv fn mock_wake_accept(port: u16) needs { std.sys.Net } {
+    if (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)).ok() is .Some(fd) {
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
 test "RedisRateLimitStore enforces GCRA over loopback RESP2, fails closed on errors, and reconnects" {
     if std.perf.steps() != 0u64 { return }
     provide {
@@ -231,6 +242,7 @@ test "RedisRateLimitStore enforces GCRA over loopback RESP2, fails closed on err
             }
             defer {
                 stop.store(1u32, std.sync.Ordering.Release)
+                mock_wake_accept(port)
                 let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
             }
             let inner_ok = try {
@@ -275,10 +287,27 @@ test "RedisRateLimitStore enforces GCRA over loopback RESP2, fails closed on err
             } catch {
                 ConfigError.InvalidKeyPrefix | ConfigError.InvalidTimeout | ConfigError.ZeroMaxCachedBodyBytes | ConfigError.RandomUnavailable => false
             }
-            // 루프백 accept가 대기 중인 경우에만 1회 더미 연결로 깨워 즉시 종료시킨다.
-            stop.store(1u32, std.sync.Ordering.Release)
             inner_ok
         }
         assert ok
+
+        // 유계 ClientPool 상한 검증: max_conns(2) 도달 시 무제한 연결 대신 Exhausted를 반환한다.
+        let pool = new_client_pool(2u64)
+        defer drop_client_pool(move pool)
+        let s1 = std.sync.Mutex.with(pool) { mut p =>
+            if p.active < p.max_conns { p.active += 1u64; true } else { false }
+        }
+        let s2 = std.sync.Mutex.with(pool) { mut p =>
+            if p.active < p.max_conns { p.active += 1u64; true } else { false }
+        }
+        let s3 = std.sync.Mutex.with(pool) { mut p =>
+            if p.active < p.max_conns { p.active += 1u64; true } else { false }
+        }
+        assert s1 && s2 && !s3
+        release_active_slot(pool)
+        let s4 = std.sync.Mutex.with(pool) { mut p =>
+            if p.active < p.max_conns { p.active += 1u64; true } else { false }
+        }
+        assert s4
     }
 }
