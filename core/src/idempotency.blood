@@ -548,32 +548,61 @@ priv fn build_replay_response(move resp: CachedResponse) -> http.Response {
     base.with_header(IDEMPOTENCY_REPLAYED_HEADER, "true")
 }
 
-/// 캐시 재생 시 복사를 허용하는 안전한 표현 헤더 허용 목록.
+/// 허용된 재생 표현 헤더의 중복 검출용 비트마스크를 반환한다(`0`이면 미허용 헤더).
 ///
 /// `Set-Cookie`, `WWW-Authenticate`, `Authorization`, `Proxy-Authorization`, `X-Api-Key`,
 /// `Cookie`, `Date`, `X-Request-Id`, `Connection`, `Transfer-Encoding`, `Content-Length`,
 /// `Retry-After`, `Clear-Site-Data`, `Alt-Svc` 등은 모두 제외된다.
-priv fn is_allowed_replay_header(raw: [u8], name_start: u64, name_end: u64) -> bool {
-    std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "location")
-        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "etag")
-        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "last-modified")
-        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-language")
-        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-location")
-        || std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-encoding")
+/// 비트 할당은 `pump.redis`의 `allowed_replay_header_bit`과 1:1로 일치한다.
+priv fn allowed_replay_header_bit(raw: [u8], name_start: u64, name_end: u64) -> u8 {
+    if std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "location") {
+        1u8
+    } else if std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "etag") {
+        2u8
+    } else if std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "last-modified") {
+        4u8
+    } else if std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-language") {
+        8u8
+    } else if std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-location") {
+        16u8
+    } else if std.bytes.eq_ignore_ascii_case(raw, name_start, name_end, "content-encoding") {
+        32u8
+    } else {
+        0u8
+    }
 }
 
-/// 응답의 원시 `headers` 문자열에서 허용 목록에 포함된 표현 헤더 라인만 `next_raw_header_line`으로 엄격 추출한다.
+/// RFC 9110 §5.5 기준 헤더 값에 HTAB(`0x09`) 외 ASCII 제어 문자(`0x00..=0x08`, `0x0A..=0x1F`, `0x7F`)가 있는지 검사한다.
+priv fn has_disallowed_header_ctl(raw: [u8], start: u64, end: u64) -> bool {
+    for i in start..end {
+        let b = raw[i]
+        if b != '\t' && (b < 0x20u8 || b == 0x7Fu8) {
+            return true
+        }
+    }
+    false
+}
+
+/// 응답의 원시 `headers` 문자열에서 허용 목록에 포함된 표현 헤더만 중복·제어 문자 없이 엄격 추출한다.
+///
+/// 동일 허용 헤더가 중복되면 첫 등장만 채택하며(첫 항목이 CTL로 거부돼도 후속 중복을 채택하지 않는 fail-closed),
+/// `pump.redis`의 `validate_replay_headers` 불변식과 1:1로 맞춘다.
 priv fn filter_replay_headers(headers: str) -> str {
     let raw: [u8] = headers
     let end: u64 = raw.len()
+    let seen_mask: u8 = 0u8
     let out = std.bytes.Bytes.new()
     loop (at: u64 = 0u64) {
         match next_raw_header_line(raw, at, end) {
             .Done | .Malformed => break
             .Line(line) => {
-                if is_allowed_replay_header(raw, line.name_start, line.name_end) {
-                    out.push_bytes(raw[line.name_start..line.val_end])
-                    out.push_str("\r\n")
+                let bit = allowed_replay_header_bit(raw, line.name_start, line.name_end)
+                if bit != 0u8 && (seen_mask & bit) == 0u8 {
+                    seen_mask = seen_mask | bit
+                    if !has_disallowed_header_ctl(raw, line.val_start, line.val_end) {
+                        out.push_bytes(raw[line.name_start..line.val_end])
+                        out.push_str("\r\n")
+                    }
                 }
                 continue(line.next_at)
             }
@@ -740,23 +769,28 @@ priv enum AcquireOutcome {
 
 /// 2패스 정리·조회 및 슬롯 확보를 단일 짧은 뮤텍스 임계 구역에서 수행한다.
 ///
+/// 호출별 `ttl_ns`/`inflight_lease_ns`를 인자로 받아 `IdempotencyStore.InMemory`가
+/// 매 요청 `ValidatedConfig`(문자열·`Vec` 포함)를 복제하지 않도록 한다.
+///
 /// 테넌트 격리 정책:
 /// - 만료되지 않은 `Completed` 퇴거 시 항상 동일 `(tenant_id, subject)` 주체 항목만 대상으로 삼는다.
 /// - 전역 LRU 채움률을 희생하는 대신, 타 테넌트 캐시 퇴거에 따른 이중 실행 공격 차단을 보장한다.
-priv fn acquire_idempotency_slot(
+priv fn acquire_idempotency_slot_with_ttl(
     cfg: ValidatedConfig,
     store_mutex: std.sync.Shared<std.sync.Mutex<InMemoryIdempotencyState>>,
     move scope: IdempotencyScopeKey,
     req_fp: [u8; 32],
     token: u64,
-    now_ns: u64
+    now_ns: u64,
+    ttl_ns: u64,
+    inflight_lease_ns: u64
 ) -> AcquireOutcome {
     let scope_bytes = scope_approx_bytes(scope)
     let tenant_for_cmp = scope.tenant_id.clone()
     let subject_for_cmp = scope.subject.clone()
     std.sync.Shared.with_mutex(store_mutex) { mut store =>
         // 1패스: 만료 항목을 모두 제거한다.
-        prune_expired_slots(mut store, now_ns, cfg.ttl_ns, cfg.inflight_lease_ns)
+        prune_expired_slots(mut store, now_ns, ttl_ns, inflight_lease_ns)
 
         // 2패스(읽기 전용): 동일 스코프 슬롯과 동일 주체 점유 수를 계산한다.
         let matched_idx: Option<u64> = .None
@@ -842,6 +876,27 @@ priv fn acquire_idempotency_slot(
             }
         }
     }
+}
+
+/// 레이어 기본 `ttl_ns`/`inflight_lease_ns`로 [[acquire_idempotency_slot_with_ttl]]을 호출하는 래퍼.
+priv fn acquire_idempotency_slot(
+    cfg: ValidatedConfig,
+    store_mutex: std.sync.Shared<std.sync.Mutex<InMemoryIdempotencyState>>,
+    move scope: IdempotencyScopeKey,
+    req_fp: [u8; 32],
+    token: u64,
+    now_ns: u64
+) -> AcquireOutcome {
+    acquire_idempotency_slot_with_ttl(
+        cfg,
+        store_mutex,
+        move scope,
+        req_fp,
+        token,
+        now_ns,
+        cfg.ttl_ns,
+        cfg.inflight_lease_ns
+    )
 }
 
 /// 진행 중(`InFlight`) 슬롯이 여전히 동일 `token`일 때만 완료 상태(또는 tombstone)로 전이한다.
@@ -1193,21 +1248,17 @@ pub layer IdempotencyStore.InMemory(config: IdempotencyConfig): IdempotencyStore
         if policy.ttl_ns == 0u64 {
             return IdempotencyAcquireResult.Unavailable503
         }
-        let eff_cfg = ValidatedConfig {
-            header_name: cfg.header_name.clone()
-            eff_max_key_len: cfg.eff_max_key_len
-            ttl_ns: policy.ttl_ns
-            inflight_lease_ns: policy.inflight_lease_ns
-            eff_max_entries: cfg.eff_max_entries
-            max_entries_per_principal: cfg.max_entries_per_principal
-            max_cached_body_bytes: cfg.max_cached_body_bytes
-            max_total_bytes: cfg.max_total_bytes
-            bypass_unauthenticated: cfg.bypass_unauthenticated
-            require_key: cfg.require_key
-            methods: cfg.methods.clone()
-        }
         let internal_scope = to_internal_scope(scope)
-        match move acquire_idempotency_slot(eff_cfg, store, move internal_scope, fingerprint, token, now_ns) {
+        match move acquire_idempotency_slot_with_ttl(
+            cfg,
+            store,
+            move internal_scope,
+            fingerprint,
+            token,
+            now_ns,
+            policy.ttl_ns,
+            policy.inflight_lease_ns
+        ) {
             .Proceed => IdempotencyAcquireResult.Proceed
             .Replay(resp) => IdempotencyAcquireResult.Replay(to_public_cached_response(move resp))
             .Conflict409 => IdempotencyAcquireResult.Conflict409
@@ -1227,19 +1278,6 @@ pub layer IdempotencyStore.InMemory(config: IdempotencyConfig): IdempotencyStore
         if policy.ttl_ns == 0u64 {
             return
         }
-        let eff_cfg = ValidatedConfig {
-            header_name: cfg.header_name.clone()
-            eff_max_key_len: cfg.eff_max_key_len
-            ttl_ns: policy.ttl_ns
-            inflight_lease_ns: policy.inflight_lease_ns
-            eff_max_entries: cfg.eff_max_entries
-            max_entries_per_principal: cfg.max_entries_per_principal
-            max_cached_body_bytes: cfg.max_cached_body_bytes
-            max_total_bytes: cfg.max_total_bytes
-            bypass_unauthenticated: cfg.bypass_unauthenticated
-            require_key: cfg.require_key
-            methods: cfg.methods.clone()
-        }
         let internal_entry = match entry {
             .TooLarge => CompletedEntry.TooLarge
             .Cached(resp) => {
@@ -1257,7 +1295,7 @@ pub layer IdempotencyStore.InMemory(config: IdempotencyConfig): IdempotencyStore
                 })
             }
         }
-        commit_idempotency_slot(eff_cfg, store, token, fingerprint, move internal_entry, completed_ns)
+        commit_idempotency_slot(cfg, store, token, fingerprint, move internal_entry, completed_ns)
     }
 
     fn abort(_scope: IdempotencyScope, token: u64) {

@@ -1699,3 +1699,60 @@ test "IdempotencyStore.InMemory fails closed with Unavailable503 when policy ttl
     }
     assert ok
 }
+
+test "filter_replay_headers deduplicates repeated names, drops non-HTAB CTL, and preserves HTAB" {
+    let dup = filter_replay_headers("Location: /first\r\nlocation: /second\r\nETag: \"v1\"\r\n")
+    assert dup == "Location: /first\r\nETag: \"v1\"\r\n"
+
+    let ctl_bel = filter_replay_headers("Location: /ok\r\nETag: \"bad\x07\"\r\n")
+    assert ctl_bel == "Location: /ok\r\n"
+
+    let ctl_us = filter_replay_headers("Content-Location: /a\x1fb\r\nContent-Encoding: gzip\r\n")
+    assert ctl_us == "Content-Encoding: gzip\r\n"
+
+    let ctl_del = filter_replay_headers("Last-Modified: Mon\x7f\r\n")
+    assert ctl_del == ""
+
+    // 첫 허용 헤더가 CTL로 거부돼도 후속 중복 헤더를 채택하지 않는 fail-closed 동작을 확인한다.
+    let poisoned_then_dup = filter_replay_headers("ETag: \"bad\x07\"\r\nETag: \"second\"\r\n")
+    assert poisoned_then_dup == ""
+
+    let htab = filter_replay_headers("Content-Language: ko\tKR\r\n")
+    assert htab == "Content-Language: ko\tKR\r\n"
+}
+
+test "IdempotencyStore.InMemory.complete with zero ttl_ns leaves slot InFlight" {
+    let ok = try {
+        provide { IdempotencyStore.InMemory(IdempotencyConfig {}) } {
+            let scope = IdempotencyScope {
+                tenant_id: .None
+                subject: "zero-complete-user"
+                method: http.Method.Post
+                route_pattern: "/orders"
+                key: "k-zero-complete"
+            }
+            let fp = [1u8; 32]
+            let valid_policy = IdempotencyStorePolicy { ttl_ns: 60_000_000_000u64, inflight_lease_ns: 0u64 }
+            let zero_policy = IdempotencyStorePolicy { ttl_ns: 0u64, inflight_lease_ns: 0u64 }
+            assert IdempotencyStore.acquire(scope, fp, 10u64, 100u64, valid_policy) is .Proceed
+            let resp = IdempotencyCachedResponse {
+                status: 201u16
+                content_type: "text/plain"
+                headers: ""
+                body: IdempotencyCachedBody.Text("created")
+            }
+            IdempotencyStore.complete(scope, 10u64, fp, IdempotencyCompletion.Cached(move resp), 101u64, zero_policy)
+            // complete가 ttl_ns == 0으로 무시되었으므로 슬롯은 Completed(Replay)가 아니라 InFlight(Conflict409)로 남는다.
+            assert IdempotencyStore.acquire(scope, fp, 11u64, 102u64, valid_policy) is .Conflict409
+        }
+        true
+    } catch {
+        IdempotencyConfigError.InvalidHeaderName
+        | IdempotencyConfigError.ZeroMaxKeyLen
+        | IdempotencyConfigError.ZeroTtl
+        | IdempotencyConfigError.ZeroMaxEntries
+        | IdempotencyConfigError.ZeroMaxPerPrincipal
+        | IdempotencyConfigError.ZeroMaxTotalBytes => false
+    }
+    assert ok
+}
