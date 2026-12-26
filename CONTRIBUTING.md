@@ -23,6 +23,21 @@ blood test
 
 Changes touching authentication, authorization, rate limiting, header parsing, or request context propagation must include negative tests (unauthenticated requests, header spoofing, oversized/CRLF inputs, state isolation) alongside happy-path tests. See [SECURITY.md](SECURITY.md).
 
+## Local Markdown Preview
+
+Use [`grip-live-diff`](https://github.com/babs/grip-live-diff) to preview `README.md`, Mermaid diagrams, word-level diffs (`?diff=head`), and inline review annotations locally before pushing:
+
+```sh
+grip-live-diff README.md
+# Headless / agent preview without opening a system browser tab
+grip-live-diff -b=false --port 6419 README.md
+```
+
+Operational notes:
+- `grip-live-diff` binds all network interfaces (`:port`) even when `-H localhost` is passed. Block inbound port `6419` in your host firewall on shared or untrusted networks.
+- Its `normal` content width (`896px`) is wider than GitHub's repository root (`~823-838px`). Keep tables within `<= 820px` and confirm final layout and Mermaid rendering on GitHub after pushing.
+- Annotation sidecar files (`*.annotations.json5`, `*.annotations.d/`, `*.annotations.ready`) are excluded in `.gitignore`.
+
 ## Pull Requests
 
 Use the provided pull request template and reference the exact `blood check` / `blood lint` / `blood test` results you executed.
