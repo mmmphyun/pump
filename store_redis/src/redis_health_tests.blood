@@ -328,5 +328,12 @@ test "RedisHealthProbe checks PONG, hides NOAUTH errors, reconnects, and short-c
         assert cache_ok
         let cached_ping_count: u64 = std.sync.Shared.with(pings2) { a => a.load(std.sync.Ordering.Acquire) }
         assert cached_ping_count == 1u64
+
+        // cache_ttl_ms 상한 클램프 검증(5000ms 초과 -> 5000ms)
+        let clamped = init_validated_health_config(HealthConfig {
+            redis: HealthConfig.basic("127.0.0.1", port).redis
+            cache_ttl_ms: 99_999u64
+        })?
+        assert clamped.cache_ttl_ns == 5_000_000_000u64
     }
 }

@@ -116,6 +116,12 @@ pub layer RedisHealthProbe(config: HealthConfig): pump.HealthProbe needs {
                 return if snap.checked && snap.healthy { .Ok(()) } else { .Err("redis health probe failed") }
             }
             defer release_probe_inflight(inflight)
+            // CAS 획득 직후 캐시를 재확인해 만료 직후 대기하던 요청들의 연속 중복 PING을 차단한다.
+            let recheck_now_ns: u64 = std.sys.Clock.now()
+            let recheck: HealthCache = std.sync.Mutex.with(cache) { c => c }
+            if recheck.checked && recheck_now_ns < recheck.expires_ns {
+                return if recheck.healthy { .Ok(()) } else { .Err("redis health probe failed") }
+            }
             let ok = exec_ping(cfg.redis, pool)
             let end_ns: u64 = std.sys.Clock.now()
             let expires_ns = health_expires_at(end_ns, cfg.cache_ttl_ns)
