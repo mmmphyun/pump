@@ -32,3 +32,8 @@ Thumbs.db
 # Benchmark baseline deps
 node_modules/
 __pycache__/
+
+# Local Markdown preview annotation sidecars (grip-live-diff)
+*.annotations.json5
+*.annotations.d/
+*.annotations.ready
