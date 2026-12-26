@@ -257,21 +257,25 @@ jobs:
               }
           }
 
-          test "pump-only consumer uses Validator, RequestId, and Idempotency without Env/Stdio" {
+          test "pump-only consumer uses Validator, RequestId, TraceContext, ConcurrencyLimit, and Idempotency without Env/Stdio" {
               let v = pump.Validator.new()
               v.trimmed_non_empty("title", "ok")
               assert v.is_ok()
               provide {
                   std.sys.Clock.Test,
+                  std.sys.Random.Fixed,
                   pump.RequestCtx.Slot,
                   PingApp,
                   pump.Idempotency(pump.IdempotencyConfig { bypass_unauthenticated: true }),
+                  pump.ConcurrencyLimit(pump.ConcurrencyLimitConfig { max_inflight: 4u64 }),
+                  pump.TraceContext(pump.TraceContextConfig {}),
                   pump.RequestId(pump.RequestIdConfig {}),
               } {
                   let client = try { pump.TestClient.new()? } catch { _ => { assert false; return } }
                   let res = client.send(pump.TestRequest.get("/ping").with_header("X-Request-Id", "ext-1"))
                   assert res.status() == 200u16
                   assert res.header("x-request-id") == .Some("ext-1")
+                  assert res.header("traceparent").is_some()
               }
           }
           EOF
@@ -288,7 +292,7 @@ jobs:
               }
           }
 
-          test "pump + pump.ops consumer runs AccessLog and drain lifecycle" {
+          test "pump + pump.ops consumer runs TraceContext, AccessLog SpanContext, and drain lifecycle" {
               let drain = pump.DrainState.new()
               defer drain.release()
               let ran = false
@@ -300,18 +304,23 @@ jobs:
               defer log_buf.close()
               provide {
                   std.sys.Clock.Test,
+                  std.sys.Random.Fixed,
                   std.Log.Null,
                   log.Ring(log_buf),
                   pump.RequestCtx.Slot,
                   OkApp,
                   pump.ops.AccessLog,
+                  pump.TraceContext(pump.TraceContextConfig {}),
                   pump.RequestId(pump.RequestIdConfig {}),
               } {
                   let client = try { pump.TestClient.new()? } catch { _ => { assert false; return } }
                   let res = client.send(pump.TestRequest.get("/ok"))
                   assert res.status() == 200u16
+                  assert res.header("traceparent").is_some()
               }
-              assert log_buf.drain().len() == 1u64
+              let recs = log_buf.drain()
+              assert recs.len() == 1u64
+              assert recs[0].ctx.is_some()
           }
           EOF
 
@@ -428,9 +437,17 @@ jobs:
                   assert bad
 
                   let ok = try {
-                      provide { pump.redis.RedisIdempotencyStore(pump.redis.Config.basic("127.0.0.1", 6379u16)) } {
+                      provide {
+                          pump.redis.RedisIdempotencyStore(pump.redis.Config.basic("127.0.0.1", 6379u16))
+                          pump.redis.RedisRateLimitStore(pump.redis.RateLimitConfig.basic("127.0.0.1", 6379u16))
+                          pump.HealthProbe.AlwaysOk
+                          pump.redis.RedisHealthProbe(pump.redis.HealthConfig.basic("127.0.0.1", 6379u16))
+                      } {
                           let policy = pump.IdempotencyStorePolicy { ttl_ns: pump.DEFAULT_IDEMPOTENCY_TTL_NS, inflight_lease_ns: 0u64 }
                           assert pump.IdempotencyStore.acquire(scope, [1u8; 32], 1u64, 0u64, policy) is .Unavailable503
+                          let rl_policy = pump.RateLimitPolicy { rate: ratelimit.Rate.per_second(1u64), burst: 2u64 }
+                          assert pump.RateLimitStore.check(pump.RateLimitScope.Global, rl_policy, 0u64) is .Unavailable503
+                          assert pump.HealthProbe.check_ready() is .Err(_)
                       }
                       true
                   } catch {

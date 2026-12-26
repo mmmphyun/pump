@@ -1,9 +1,9 @@
 /// NestJS 스타일 모듈형 API 예제: 다중 모듈 정적 합성 + 전체 보안·관측성 파이프라인 + 드레인 종료.
 ///
 /// 파이프라인 순서(요청 진입 -> 핸들러, `provide` 블록에서는 오른쪽 -> 왼쪽으로 실행):
-/// `RequestId` -> `AccessLog` -> `Metrics` -> `SecurityHeaders` -> `Cors` -> `ProblemErrors`
-/// -> `BodyLimit` -> `HealthRoutes` -> `AuthGuard` -> `RateLimit` -> `Idempotency`
-/// -> `OpenApiRoute` -> `ModularApp`.
+/// `RequestId` -> `TraceContext` -> `AccessLog` -> `Metrics` -> `SecurityHeaders` -> `Cors`
+/// -> `ProblemErrors` -> `BodyLimit` -> `HealthRoutes` -> `ConcurrencyLimit` -> `AuthGuard`
+/// -> `RateLimit` -> `Idempotency` -> `OpenApiRoute` -> `ModularApp`.
 ///
 /// `HealthRoutes`만 `AuthGuard` 바깥에 두어 `/healthz`·`/readyz` 프로브를 공개하고,
 /// `/openapi.json`을 포함한 나머지 모든 요청은 `AuthGuard`에서 `401 -> 404/405 -> 403` 우선순위로 차단한다.
@@ -404,11 +404,13 @@ pub fn main() -> u8 needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
+    std.sys.Random,
     std.sys.Signals,
 } fails {
     std.sys.IoError,
     http.RouteConflict,
     pump.AuthConfigError,
+    pump.ConcurrencyLimitConfigError,
     ratelimit.Error,
 } {
     let .Some(tokens) = build_runtime_tokens() else {
@@ -456,6 +458,7 @@ pub fn main() -> u8 needs {
             pump.Idempotency(pump.IdempotencyConfig {}),
             pump.RateLimit(rl_cfg),
             pump.AuthGuard(auth_policy),
+            pump.ConcurrencyLimit(pump.ConcurrencyLimitConfig {}),
             pump.HealthRoutes(drain_routes),
             pump.BodyLimit(pump.BodyLimitConfig {}),
             pump.ProblemErrors,
@@ -463,6 +466,7 @@ pub fn main() -> u8 needs {
             pump.SecurityHeaders(pump.SecurityHeadersConfig {}),
             pump.ops.Metrics(metrics_layer),
             pump.ops.AccessLog,
+            pump.TraceContext(pump.TraceContextConfig {}),
             pump.RequestId(pump.RequestIdConfig {}),
         } {
             pump.ops.serve_with_drain(drain, listener, signals, http.ServeOptions {})?

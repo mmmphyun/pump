@@ -87,8 +87,11 @@ test "modular pipeline covers health, drain, openapi, 401/403/404, 201/422/429, 
         burst: 3u64
     }
 
+    let incoming_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let captured_tp: str = ""
     provide {
         std.sys.Clock.Test,
+        std.sys.Random.Fixed,
         std.Log.Null,
         log.Ring(log_buf),
         pump.RequestCtx.Slot,
@@ -99,6 +102,7 @@ test "modular pipeline covers health, drain, openapi, 401/403/404, 201/422/429, 
         pump.Idempotency(pump.IdempotencyConfig {}),
         pump.RateLimit(rl_cfg),
         pump.AuthGuard(auth_policy),
+        pump.ConcurrencyLimit(pump.ConcurrencyLimitConfig {}),
         pump.HealthRoutes(drain_routes),
         pump.BodyLimit(pump.BodyLimitConfig {}),
         pump.ProblemErrors,
@@ -106,6 +110,7 @@ test "modular pipeline covers health, drain, openapi, 401/403/404, 201/422/429, 
         pump.SecurityHeaders(pump.SecurityHeadersConfig {}),
         pump.ops.Metrics(metrics_layer),
         pump.ops.AccessLog,
+        pump.TraceContext(pump.TraceContextConfig {}),
         pump.RequestId(pump.RequestIdConfig {}),
     } {
         std.sys.Clock.Test.set_step(std.time.nanos(0u64))
@@ -175,8 +180,16 @@ test "modular pipeline covers health, drain, openapi, 401/403/404, 201/422/429, 
             pump.TestRequest.post_json("/v1/tasks", NewTask { title: "ship pump" })
                 .with_bearer("test-user-secret-tok")
                 .with_header("X-Request-Id", "req-task-create")
+                .with_header("traceparent", incoming_tp)
         )
         assert r_create_ok.status() == 201u16
+        let .Some(tp_out) = r_create_ok.header("traceparent") else {
+            assert false
+            return
+        }
+        captured_tp = tp_out
+        assert captured_tp.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-")
+        assert captured_tp != incoming_tp
         let created = try {
             r_create_ok.json<TaskItem>()?
         } catch {
@@ -225,24 +238,32 @@ test "modular pipeline covers health, drain, openapi, 401/403/404, 201/422/429, 
         assert r_health_drain.status() == 200u16
     }
 
-    // 6. 구조화 접근 로그 검증: request_id 포함, Bearer 비밀값 미노출
+    // 6. 구조화 접근 로그 검증: request_id 및 SpanContext 포함, Bearer 비밀값 미노출
     let recs = log_buf.drain()
     assert recs.len() == 15u64
     let saw_create_req_id = false
+    let saw_create_span = false
     for rec in recs {
         assert !record_has_secret(rec, "test-user-secret-tok")
         assert !record_has_secret(rec, "test-admin-secret-tok")
+        assert rec.ctx.is_some()
         match find_field(rec, "request_id") {
             .Some(.Str(id)) => {
                 assert !id.is_empty()
                 if id == "req-task-create" {
                     saw_create_req_id = true
+                    if rec.ctx is .Some(sc) {
+                        if sc.to_traceparent() == captured_tp {
+                            saw_create_span = true
+                        }
+                    }
                 }
             }
             _ => assert false
         }
     }
     assert saw_create_req_id
+    assert saw_create_span
 
     // 7. 고정 카디널리티 HTTP 메트릭 집계 검증
     // 총 15건: 2xx=6(/healthz, /readyz ready, /openapi.json auth, POST 201, GET 200, /healthz drain)
