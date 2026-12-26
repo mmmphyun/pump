@@ -1,11 +1,11 @@
 # Contributing to pump
 
-`pump` targets **Blood `v0.0.22`** (pinned in `workspace.blood`). Do not assume API compatibility across pre-1.0 Blood releases.
+`pump` targets **Blood `v0.0.23`** (pinned in `workspace.blood`). Do not assume API compatibility across pre-1.0 Blood releases.
 
 ## Development Workflow
 
 1. Use LF line endings (`core.autocrlf=false`, `core.eol=lf`, `core.symlinks=false`).
-2. Keep dependencies minimal and never duplicate functionality that already exists in `std`, `pkg/http`, `pkg/ratelimit`, `pkg/log`, or `pkg/metrics`.
+2. Keep dependencies minimal and never duplicate functionality that already exists in `std`, `pkg/http`, `pkg/ratelimit`, `pkg/log`, `pkg/metrics`, `pkg/jwt`, or `pkg/redis`.
 3. Write idiomatic Blood:
    - Use `//` and `///` comments only (`/* */` is rejected).
    - Put `needs` and `fails` after the return type (`fn f(x: T) -> U needs { S } fails { E }`).

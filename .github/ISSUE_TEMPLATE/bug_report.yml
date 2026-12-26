@@ -14,7 +14,7 @@ body:
     id: blood_version
     attributes:
       label: Blood version
-      placeholder: "0.0.22"
+      placeholder: "0.0.23"
     validations:
       required: true
   - type: input
