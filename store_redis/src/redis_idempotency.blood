@@ -510,8 +510,8 @@ pub layer RedisIdempotencyStore(config: Config): pump.IdempotencyStore needs {
     std.sys.TlsRoots,
 } fails { ConfigError } {
     let cfg: ValidatedConfig = init_validated_config(config)?
-    let slot: std.sync.Mutex<Option<redis.Client>> = std.sync.Mutex.new<Option<redis.Client>>(Option.None)
-    defer drop_client_slot(move slot)
+    let slot: std.sync.Mutex<ClientPool> = new_client_pool(DEFAULT_MAX_REDIS_CONNS)
+    defer drop_client_pool(move slot)
 
     fn acquire(
         scope: pump.IdempotencyScope,

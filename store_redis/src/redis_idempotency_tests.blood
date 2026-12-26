@@ -613,6 +613,7 @@ test "RedisIdempotencyStore enforces fencing, replay, mismatch, TooLarge, abort,
             let srv = fork { run_mock_redis_server(listener, stop) }
             defer {
                 stop.store(1u32, std.sync.Ordering.Release)
+                mock_wake_accept(port)
                 let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
             }
             let cfg = Config.basic("127.0.0.1", port)
@@ -761,6 +762,7 @@ test "IdempotencyWithStore replays and rejects mismatch over RedisIdempotencySto
             let srv = fork { run_mock_redis_server(listener, stop) }
             defer {
                 stop.store(1u32, std.sync.Ordering.Release)
+                mock_wake_accept(port)
                 let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
             }
             let ok_redis = try {

@@ -1,9 +1,10 @@
-/// `pump.redis` 공통 버전 상수, 연결·접두사 검증, 해시, 락 밖 소켓 실행(`EVAL`/`PING`) 헬퍼.
+/// `pump.redis` 공통 버전 상수, 연결·접두사 검증, 해시, 유계 커넥션 풀 기반 락 밖 `EVAL`/`PING` 헬퍼.
 ///
 /// 보안 및 락 경계:
 /// - `pkg/redis`의 `Client`는 동기 블로킹 I/O 클라이언트다.
-/// - 모든 `Mutex<Option<redis.Client>>` 임계 구역 내부에서는 핸들 꺼내기·반납만 수행하고,
+/// - 모든 `Mutex<ClientPool>` 임계 구역 내부에서는 핸들 꺼내기·반납·카운터 갱신만 수행하고,
 ///   `connect`, `eval`, `ping`, `close`는 항상 락 밖에서 실행한다.
+/// - 동시 활성+유휴 연결 수를 `max_conns`(기본 `8`, 최대 `64`) 이하로 제한해 버스트 시 TCP 폭주를 차단한다.
 namespace pump.redis
 
 /// 확장 패키지 버전 문자열.
@@ -17,6 +18,12 @@ pub const DEFAULT_REDIS_TIMEOUT_MS: u64 = 200u64
 
 /// `key_prefix` 최대 바이트 길이.
 pub const MAX_KEY_PREFIX_BYTES: u64 = 64u64
+
+/// 단일 `pump.redis` 레이어 인스턴스의 기본 최대 동시 Redis 연결 수.
+pub const DEFAULT_MAX_REDIS_CONNS: u64 = 8u64
+
+/// 단일 `pump.redis` 레이어 인스턴스가 허용할 최대 Redis 연결 상한.
+pub const MAX_REDIS_CONNS_CAP: u64 = 64u64
 
 /// `pump.redis` 레이어 초기화 시 발생하는 설정 검증 오류.
 @derive(Copy, Eq, Show)
@@ -34,6 +41,39 @@ pub enum ConfigError {
 /// 검증을 마친 Redis 연결 설정 스냅샷.
 priv struct ValidatedRedisConn {
     redis: redis.Config
+}
+
+/// 유계 Redis 클라이언트 연결 풀 상태(`Mutex` 내부 전용).
+///
+/// `idle`은 정상 유휴 연결 1개를 보관하고, `active`로 동시 실행·연결 중 TCP 소켓 수를
+/// `max_conns`(기본 `8`, 최대 `64`) 이하로 엄격히 제한해 버스트 시 연결 폭주를 차단한다.
+priv struct ClientPool {
+    idle: Option<redis.Client>
+    active: u64
+    max_conns: u64
+}
+
+/// 풀 획득 시도 결과(`Mutex` 밖에서 실제 네트워크 I/O 분기용).
+priv enum PoolAcquire {
+    Reused(redis.Client)
+    ConnectSlot
+    Exhausted
+}
+
+/// 유계 `ClientPool` 뮤텍스를 생성한다(`0`이면 기본 `8`, `64` 초과 시 `64` 클램프).
+priv fn new_client_pool(max_conns: u64) -> std.sync.Mutex<ClientPool> {
+    let eff: u64 = if max_conns == 0u64 {
+        DEFAULT_MAX_REDIS_CONNS
+    } else if max_conns > MAX_REDIS_CONNS_CAP {
+        MAX_REDIS_CONNS_CAP
+    } else {
+        max_conns
+    }
+    std.sync.Mutex.new<ClientPool>(ClientPool {
+        idle: .None
+        active: 0u64
+        max_conns: eff
+    })
 }
 
 /// 로컬·LAN 기본 타임아웃(`200ms`)과 `RESP2` 프로토콜을 적용한 `redis.Config`를 반환한다.
@@ -76,14 +116,7 @@ priv fn validate_timeouts(cfg: redis.Config) fails { ConfigError } {
 
 /// `redis.Config`의 타임아웃을 검증해 `ValidatedRedisConn` 복사본을 반환한다.
 priv fn init_validated_redis_conn(cfg: redis.Config) -> ValidatedRedisConn fails { ConfigError } {
-    let ct = cfg.connect_timeout_ms
-    let rt = cfg.read_timeout_ms
-    let wt = cfg.write_timeout_ms
-    if ct == 0u64 || ct > MAX_REDIS_TIMEOUT_MS
-        || rt == 0u64 || rt > MAX_REDIS_TIMEOUT_MS
-        || wt == 0u64 || wt > MAX_REDIS_TIMEOUT_MS {
-        fail ConfigError.InvalidTimeout
-    }
+    validate_timeouts(cfg)?
     ValidatedRedisConn { redis: cfg.clone() }
 }
 
@@ -136,84 +169,121 @@ priv fn u64_dec(v: u64) -> str {
     out
 }
 
-/// `Option<redis.Client>` 슬롯 내부의 열린 연결을 안전하게 해제한다.
-priv fn drop_client_slot(move slot: std.sync.Mutex<Option<redis.Client>>) needs { std.sys.Net, std.sys.Poll } {
-    let opt = std.sync.Mutex.into_inner<Option<redis.Client>>(move slot)
-    if move opt is .Some(c) {
+/// 유계 `ClientPool`에 남은 유휴 연결을 안전하게 해제한다.
+priv fn drop_client_pool(move pool: std.sync.Mutex<ClientPool>) needs { std.sys.Net, std.sys.Poll } {
+    let p = std.sync.Mutex.into_inner<ClientPool>(move pool)
+    let ClientPool { idle, .. } = move p
+    if move idle is .Some(c) {
         c.close()
     }
 }
 
-/// 슬롯에서 열린 연결을 꺼내거나 락 밖에서 새로 연결한다.
-priv fn take_or_connect_client(
-    cfg: redis.Config,
-    slot: std.sync.Mutex<Option<redis.Client>>
-) -> Option<redis.Client> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let existing: Option<redis.Client> = std.sync.Mutex.with(slot) { mut opt =>
-        std.mem.replace(mut opt, .None)
-    }
-    let client_opt: Option<redis.Client> = match move existing {
-        .Some(c) => if c.is_closed() {
-            c.close()
-            .None
-        } else {
-            .Some(move c)
-        }
-        .None => .None
-    }
-    match move client_opt {
-        .Some(c) => .Some(move c)
-        .None => try {
-            Option<redis.Client>.Some(redis.Client.connect(cfg)?)
-        } catch {
-            redis.Error.Config(_)
-            | redis.Error.Io(_)
-            | redis.Error.Timeout(_)
-            | redis.Error.Protocol(_)
-            | redis.Error.Server(_)
-            | redis.Error.Auth(_)
-            | redis.Error.Tls(_)
-            | redis.Error.TypeMismatch { .. }
-            | redis.Error.Closed
-            | redis.Error.BufferLimit(_)
-            | redis.Error.Unsupported(_) => .None
+/// 예약한 `active` 슬롯을 반납한다(연결 실패·폐기 경로 전용).
+priv fn release_active_slot(pool: std.sync.Mutex<ClientPool>) {
+    std.sync.Mutex.with(pool) { mut p =>
+        if p.active > 0u64 {
+            p.active -= 1u64
         }
     }
 }
 
-/// 정상 완료된 연결을 슬롯에 반납하고, 이미 슬롯이 찼거나 닫힌 연결은 락 밖에서 닫는다.
-priv fn return_client(
-    slot: std.sync.Mutex<Option<redis.Client>>,
-    move client: redis.Client
-) needs { std.sys.Net, std.sys.Poll } {
-    if !client.is_closed() {
-        let excess: Option<redis.Client> = std.sync.Mutex.with(slot) { mut opt =>
-            if opt is .None {
-                std.mem.replace(mut opt, .Some(move client))
-            } else {
-                .Some(move client)
+/// `ClientPool`에서 상한 내 연결을 재사용하거나 락 밖에서 새 연결을 연다.
+priv fn acquire_pooled_client(
+    cfg: redis.Config,
+    pool: std.sync.Mutex<ClientPool>
+) -> Option<redis.Client> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let acq: PoolAcquire = std.sync.Mutex.with(pool) { mut p =>
+        let taken: Option<redis.Client> = std.mem.replace(mut p.idle, .None)
+        match move taken {
+            .Some(c) => {
+                p.active += 1u64
+                PoolAcquire.Reused(move c)
+            }
+            .None => {
+                if p.active < p.max_conns {
+                    p.active += 1u64
+                    PoolAcquire.ConnectSlot
+                } else {
+                    PoolAcquire.Exhausted
+                }
             }
         }
-        if move excess is .Some(prev) {
-            prev.close()
+    }
+    match move acq {
+        .Exhausted => .None
+        .Reused(c) => {
+            if !c.is_closed() {
+                .Some(move c)
+            } else {
+                c.close()
+                try_connect_with_slot(cfg, pool)
+            }
         }
-    } else {
-        client.close()
+        .ConnectSlot => try_connect_with_slot(cfg, pool)
     }
 }
 
-/// 현재 연결을 재사용하거나 필요 시 새로 연결해 Lua `EVAL`을 실행하고, 오류 시 연결을 폐기한다.
-///
-/// 락 경계: `Mutex` 내부에서는 `Option<redis.Client>` 꺼내기·반납만 수행하고,
-/// 모든 블로킹 네트워크 I/O(`connect`, `eval`, `close`)는 락 밖에서 실행한다.
+/// 이미 확보한 `active` 슬롯을 사용해 락 밖에서 연결을 시도하고, 실패 시 슬롯을 반납한다.
+priv fn try_connect_with_slot(
+    cfg: redis.Config,
+    pool: std.sync.Mutex<ClientPool>
+) -> Option<redis.Client> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let conn: Option<redis.Client> = try {
+        Option<redis.Client>.Some(redis.Client.connect(cfg)?)
+    } catch {
+        redis.Error.Config(_)
+        | redis.Error.Io(_)
+        | redis.Error.Timeout(_)
+        | redis.Error.Protocol(_)
+        | redis.Error.Server(_)
+        | redis.Error.Auth(_)
+        | redis.Error.Tls(_)
+        | redis.Error.TypeMismatch { .. }
+        | redis.Error.Closed
+        | redis.Error.BufferLimit(_)
+        | redis.Error.Unsupported(_) => .None
+    }
+    if conn is .None {
+        release_active_slot(pool)
+    }
+    conn
+}
+
+/// 정상 완료된 연결은 유계 풀에 반납하고, 오류·닫힘·초과 연결은 락 밖에서 폐기한다.
+priv fn release_pooled_client(
+    pool: std.sync.Mutex<ClientPool>,
+    move client: redis.Client,
+    healthy: bool
+) needs { std.sys.Net, std.sys.Poll } {
+    if !healthy || client.is_closed() {
+        client.close()
+        release_active_slot(pool)
+        return
+    }
+    let excess: Option<redis.Client> = std.sync.Mutex.with(pool) { mut p =>
+        if p.active > 0u64 {
+            p.active -= 1u64
+        }
+        if p.idle is .None {
+            std.mem.replace(mut p.idle, .Some(move client))
+        } else {
+            .Some(move client)
+        }
+    }
+    if move excess is .Some(prev) {
+        prev.close()
+    }
+}
+
+/// 풀 연결을 재사용하거나 상한 내 새 연결로 Lua `EVAL`을 실행하고, 오류 시 연결을 폐기한다.
 priv fn exec_eval(
     cfg: redis.Config,
-    slot: std.sync.Mutex<Option<redis.Client>>,
+    pool: std.sync.Mutex<ClientPool>,
     script: str,
     keys: [str],
     args: [str]
 ) -> Option<redis.Value> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let .Some(client) = take_or_connect_client(cfg, slot) else {
+    let .Some(client) = acquire_pooled_client(cfg, pool) else {
         return .None
     }
     let res: Option<redis.Value> = try {
@@ -233,24 +303,24 @@ priv fn exec_eval(
     }
     match move res {
         .Some(val) => {
-            return_client(slot, move client)
+            release_pooled_client(pool, move client, true)
             .Some(move val)
         }
         .None => {
-            client.close()
+            release_pooled_client(pool, move client, false)
             .None
         }
     }
 }
 
-/// 현재 연결을 재사용하거나 필요 시 새로 연결해 `PING`을 실행하고 `"PONG"`(대소문자 무시) 응답만 `true`로 반환한다.
+/// 풀 연결로 `PING`을 실행하고 `"PONG"`(대소문자 무시) 응답만 `true`로 반환한다.
 ///
 /// 오류나 비-`PONG` 응답 시 소켓을 즉시 폐기하고 `false`를 반환한다(내부 오류 사유 미노출).
 priv fn exec_ping(
     cfg: redis.Config,
-    slot: std.sync.Mutex<Option<redis.Client>>
+    pool: std.sync.Mutex<ClientPool>
 ) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let .Some(client) = take_or_connect_client(cfg, slot) else {
+    let .Some(client) = acquire_pooled_client(cfg, pool) else {
         return false
     }
     let reply: Option<str> = try {
@@ -271,15 +341,15 @@ priv fn exec_ping(
     match move reply {
         .Some(msg) => {
             if msg.eq_ignore_ascii_case("pong") {
-                return_client(slot, move client)
+                release_pooled_client(pool, move client, true)
                 true
             } else {
-                client.close()
+                release_pooled_client(pool, move client, false)
                 false
             }
         }
         .None => {
-            client.close()
+            release_pooled_client(pool, move client, false)
             false
         }
     }
