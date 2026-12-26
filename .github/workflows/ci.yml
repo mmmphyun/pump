@@ -102,6 +102,22 @@ jobs:
       - name: Verify modular_app startup gates, endpoints, and in-flight SIGTERM drain
         run: python3 scripts/verify_graceful_drain.py --binary target/modular_app
 
+      - name: Verify pump.redis Lua scripts against live redis-server
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends redis-server
+          redis-server --bind 127.0.0.1 --port 16379 --save "" --appendonly no --daemonize yes
+          trap 'redis-cli -h 127.0.0.1 -p 16379 shutdown nosave >/dev/null 2>&1 || true' EXIT
+          for _ in $(seq 1 30); do
+            if redis-cli -h 127.0.0.1 -p 16379 ping >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.1
+          done
+          python3 scripts/verify_redis_lua.py --host 127.0.0.1 --port 16379
+
       - name: Verify external consumer package install (5 consumers)
         shell: bash
         env:
