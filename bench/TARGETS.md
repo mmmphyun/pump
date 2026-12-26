@@ -16,6 +16,7 @@
 | `AuthGuard` 우선순위 (`401 -> 404/405 -> 403`) | 전수 소진(`30` 조합, `31` 상태) | `pkg/verify` `verify.Model` |
 | `Idempotency` 상태 전이 결정 | 전수 소진(`22` 조합, `23` 상태) | `pkg/verify` `verify.Model` |
 | `DrainState` 상태 전이 단조성 | 전수 소진(`16` 전이 엣지, `5` 상태) | `pkg/verify` `verify.Model`(`5` 상태) + `4x4` 전수 루프(`16` 엣지) |
+| `ConcurrencyLimit` 상한·비음수 불변식 | 전수 소진(`5` 상태) | `pkg/verify` `verify.Model`(`max_inflight = 3`, `5` 상태) |
 
 ## 3. E2E 시나리오 및 공정성 규칙
 
