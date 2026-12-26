@@ -1,0 +1,292 @@
+/// `concurrency.blood`의 `pkg/verify` 전수 상태 검증, `@budget(0)` 할당 검증,
+/// 과부하 `503 + Retry-After` 차단, 언더플로 방지 및 멀티태스크 경합 테스트.
+namespace pump
+
+/// `ConcurrencyLimit` 상태 모델의 최대 동시 허용 수.
+priv const CONCURRENCY_MODEL_MAX: u64 = 3u64
+
+/// `verify.Model` 상태: 현재 인플라이트 수와 직전 동작의 거부·언더플로 관측 여부.
+@derive(Copy, Eq, Hash, Show)
+priv struct ConcurrencyModelState {
+    inflight: u64
+    rejected: bool
+}
+
+/// `verify.Model` 액션: 획득 시도 또는 해제 시도.
+@derive(Copy, Eq, Show)
+priv enum ConcurrencyModelAction {
+    Acquire
+    Release
+}
+
+/// `try_acquire_slot_step`/`release_slot_step`의 상한·비음수 불변식을 전수 탐색하는 모델.
+@derive(Copy)
+priv struct ConcurrencyModel {}
+
+impl verify.Model<ConcurrencyModelState, ConcurrencyModelAction> for ConcurrencyModel {
+    fn init(_m: ConcurrencyModel, mut out: Vec<ConcurrencyModelState>) {
+        out.push(ConcurrencyModelState { inflight: 0u64, rejected: false })
+    }
+
+    fn actions(_m: ConcurrencyModel, _s: ConcurrencyModelState, mut out: Vec<ConcurrencyModelAction>) {
+        out.push(ConcurrencyModelAction.Acquire)
+        out.push(ConcurrencyModelAction.Release)
+    }
+
+    fn step(_m: ConcurrencyModel, s: ConcurrencyModelState, a: ConcurrencyModelAction) -> Option<ConcurrencyModelState> {
+        match a {
+            .Acquire => match try_acquire_slot_step(s.inflight, CONCURRENCY_MODEL_MAX) {
+                .Acquired { next_inflight } => .Some(ConcurrencyModelState {
+                    inflight: next_inflight
+                    rejected: false
+                })
+                .Rejected503 => .Some(ConcurrencyModelState {
+                    inflight: s.inflight
+                    rejected: true
+                })
+            }
+            .Release => .Some(ConcurrencyModelState {
+                inflight: release_slot_step(s.inflight)
+                rejected: false
+            })
+        }
+    }
+
+    fn check(_m: ConcurrencyModel, s: ConcurrencyModelState, mut broken: Vec<verify.FailureId>) {
+        if s.inflight > CONCURRENCY_MODEL_MAX {
+            broken.push(verify.FailureId.invariant("concurrency_model", .Custom("inflight exceeded max")))
+        }
+        if s.rejected && s.inflight != CONCURRENCY_MODEL_MAX {
+            broken.push(verify.FailureId.invariant("concurrency_model", .Custom("premature rejection")))
+        }
+    }
+}
+
+impl verify.Named<ConcurrencyModelAction> for ConcurrencyModel {
+    fn action_name(_m: ConcurrencyModel, a: ConcurrencyModelAction) -> str {
+        match a {
+            .Acquire => "acquire"
+            .Release => "release"
+        }
+    }
+}
+
+/// `try_acquire_slot_step`·`release_slot_step`이 힙 할당 0회임을 검증하는 래퍼.
+@budget(max_heap_allocs: 0)
+priv fn check_concurrency_steps_zero_alloc(cur: u64, max_inflight: u64) -> (bool, u64) {
+    let acq = try_acquire_slot_step(cur, max_inflight) is .Acquired { .. }
+    let rel = release_slot_step(cur)
+    (acq, rel)
+}
+
+/// `InflightCounter.try_acquire`·`release_slot` 원자 경로가 힙 할당 0회임을 검증하는 래퍼.
+@budget(max_heap_allocs: 0)
+priv fn check_atomic_slot_zero_alloc(c: InflightCounter) -> bool {
+    let ok = c.try_acquire()
+    if ok {
+        c.release_slot()
+    }
+    ok
+}
+
+/// `layer` 종료 `defer`용 비제네릭 원자 핸들 해제 헬퍼.
+priv fn drop_test_atomic(move a: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.release_atomic(move a)
+}
+
+/// 하위 핸들러 호출 횟수를 세는 테스트 전용 카운터 앱.
+priv layer ConcurrencyTestApp(move hits: std.sync.Shared<std.sync.Atomic<u64>>): http.App {
+    defer drop_test_atomic(move hits)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/work", 1u32)?
+    }
+
+    fn handle(mut _req: http.Request) -> http.Response {
+        std.sync.Shared.with(hits) { a =>
+            let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.AcqRel)
+        }
+        http.Response.ok("done")
+    }
+}
+
+test "verify.Model proves ConcurrencyLimit never exceeds cap or underflows" {
+    let space = verify.spec(ConcurrencyModel {}).explore(verify.ExploreOptions {
+        name: "concurrency_limit_bounds"
+        deadlock: false
+    })
+    assert space.is_exhausted()
+    // inflight in {0,1,2,3} with rejected=false (4) + inflight=3 with rejected=true (1) = 5 states
+    assert space.states_len() == 5u64
+    assert try_acquire_slot_step(std.u64.MAX, std.u64.MAX) is .Rejected503
+    assert try_acquire_slot_step(0u64, 0u64) is .Rejected503
+    assert release_slot_step(0u64) == 0u64
+}
+
+test "ConcurrencyLimit hot path performs zero heap allocations" {
+    let (ok0, rel0) = check_concurrency_steps_zero_alloc(0u64, 2u64)
+    assert ok0 && rel0 == 0u64
+    let (ok_full, rel_full) = check_concurrency_steps_zero_alloc(2u64, 2u64)
+    assert !ok_full && rel_full == 1u64
+
+    let ok = try {
+        let counter = InflightCounter.new(2u64)?
+        defer counter.release()
+        assert check_atomic_slot_zero_alloc(counter)
+        assert counter.inflight() == 0u64
+        true
+    } catch {
+        ConcurrencyLimitConfigError.ZeroMaxInflight => false
+    }
+    assert ok
+}
+
+test "ConcurrencyLimit rejects zero max_inflight and clamps zero retry_after_secs to 1" {
+    let dummy_hits = std.sync.Shared.new_atomic(0u64)
+    let rejected = try {
+        provide {
+            ConcurrencyTestApp(move dummy_hits)
+            ConcurrencyLimit(ConcurrencyLimitConfig { max_inflight: 0u64 })
+        } {}
+        false
+    } catch {
+        ConcurrencyLimitConfigError.ZeroMaxInflight => true
+    }
+    assert rejected
+
+    let hits = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move hits)
+    let counter = InflightCounter.new(1u64)?
+    let observer = counter.share()
+    defer observer.release()
+    let hits_for_app = std.sync.Shared.share(hits)
+    // 슬롯을 선점해 즉시 503 과부하 차단을 유발한다.
+    assert observer.try_acquire()
+    provide {
+        ConcurrencyTestApp(move hits_for_app)
+        ProblemErrors
+        ConcurrencyLimitShared(move counter, 0u64)
+    } {
+        let client = try { TestClient.new()? } catch { _ => { assert false; return } }
+        let res = client.send(TestRequest.get("/work"))
+        assert res.status() == 503u16
+        assert res.header("retry-after") == .Some("1")
+        assert res.header("content-type") == .Some("application/problem+json")
+    }
+    std.sync.Shared.with(hits) { a =>
+        assert a.load(std.sync.Ordering.Acquire) == 0u64
+    }
+    // 과다 release_slot 호출에도 0 아래로 언더플로하지 않는다.
+    observer.release_slot()
+    observer.release_slot()
+    assert observer.inflight() == 0u64
+}
+
+test "ConcurrencyLimitShared sheds overload, preserves Retry-After through ProblemErrors, and recovers" {
+    let hits = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move hits)
+    let counter = InflightCounter.new(2u64)?
+    let obs = counter.share()
+    defer obs.release()
+    let hits_for_app = std.sync.Shared.share(hits)
+    provide {
+        ConcurrencyTestApp(move hits_for_app)
+        ProblemErrors
+        ConcurrencyLimitShared(move counter, 3u64)
+    } {
+        let client = try { TestClient.new()? } catch { _ => { assert false; return } }
+        assert obs.try_acquire()
+        assert obs.try_acquire()
+        assert obs.inflight() == 2u64
+
+        let shed = client.send(TestRequest.get("/work"))
+        assert shed.status() == 503u16
+        assert shed.header("retry-after") == .Some("3")
+        assert shed.header("content-type") == .Some("application/problem+json")
+        std.sync.Shared.with(hits) { a =>
+            assert a.load(std.sync.Ordering.Acquire) == 0u64
+        }
+
+        obs.release_slot()
+        let recovered = client.send(TestRequest.get("/work"))
+        assert recovered.status() == 200u16
+        assert obs.inflight() == 1u64
+        obs.release_slot()
+        assert obs.inflight() == 0u64
+    }
+}
+
+test "ConcurrencyLimit rejects zero config through layer constructor and handles normal requests" {
+    let hits = std.sync.Shared.new_atomic(0u64)
+    let hits_for_app = std.sync.Shared.share(hits)
+    defer std.sync.Shared.release_atomic(move hits)
+
+    let ok = try {
+        provide {
+            ConcurrencyTestApp(move hits_for_app)
+            ConcurrencyLimit(ConcurrencyLimitConfig { max_inflight: 4u64, retry_after_secs: 2u64 })
+        } {
+            let client = try { TestClient.new()? } catch { _ => { assert false; return } }
+            let res = client.send(TestRequest.get("/work"))
+            assert res.status() == 200u16
+        }
+        true
+    } catch {
+        ConcurrencyLimitConfigError.ZeroMaxInflight => false
+    }
+    assert ok
+    std.sync.Shared.with(hits) { a =>
+        assert a.load(std.sync.Ordering.Acquire) == 1u64
+    }
+}
+
+/// 멀티태스크 경합 테스트용 워커 함수.
+priv fn run_concurrency_worker(
+    move active: std.sync.Shared<std.sync.Atomic<u64>>,
+    max_inflight: u64,
+    move wm: std.sync.Shared<std.sync.Atomic<u64>>
+) {
+    defer std.sync.Shared.release_atomic(move active)
+    defer std.sync.Shared.release_atomic(move wm)
+    for _ in 0u64..200u64 {
+        let acquired = std.sync.Shared.with(active) { a => atomic_try_acquire(a, max_inflight) }
+        if acquired {
+            let cur = std.sync.Shared.with(active) { a => a.load(std.sync.Ordering.Acquire) }
+            std.sync.Shared.with(wm) { a =>
+                let prev = a.load(std.sync.Ordering.Acquire)
+                if cur > prev {
+                    let _ = a.compare_exchange(prev, cur, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+                }
+            }
+            std.sync.Shared.with(active) { a => atomic_release(a) }
+        }
+    }
+}
+
+test "InflightCounter CAS loop never exceeds max_inflight under concurrent fork contention" {
+    let active = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move active)
+    let max_seen = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move max_seen)
+
+    provide { std.tasks.Tasks.Deterministic } {
+        scope {
+            let t1 = fork { run_concurrency_worker(std.sync.Shared.share(active), 2u64, std.sync.Shared.share(max_seen)) }
+            let t2 = fork { run_concurrency_worker(std.sync.Shared.share(active), 2u64, std.sync.Shared.share(max_seen)) }
+            let t3 = fork { run_concurrency_worker(std.sync.Shared.share(active), 2u64, std.sync.Shared.share(max_seen)) }
+            let t4 = fork { run_concurrency_worker(std.sync.Shared.share(active), 2u64, std.sync.Shared.share(max_seen)) }
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t1)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t2)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t3)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t4)
+        }
+    }
+    let final_active: u64 = std.sync.Shared.with(active) { a =>
+        a.load(std.sync.Ordering.Acquire)
+    }
+    let observed_max: u64 = std.sync.Shared.with(max_seen) { a =>
+        a.load(std.sync.Ordering.Acquire)
+    }
+    assert final_active == 0u64
+    assert observed_max <= 2u64
+}

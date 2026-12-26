@@ -1,0 +1,236 @@
+/// 락프리 `Atomic<u64>` 기반 인플라이트 요청 상한·즉시 과부하 차단 미들웨어(`ConcurrencyLimit`).
+///
+/// 왜 필요한가:
+/// 처리량 한계를 넘는 동시 요청이 유입될 때 무제한 큐잉으로 지연과 메모리가 폭증하는 상황을 막고,
+/// 상한 도달 즉시 `503 Service Unavailable` + `Retry-After`로 하위 계층 진입 전에 부하를 차단하기 위함이다.
+namespace pump
+
+/// `ConcurrencyLimit` 초기화 시 발생하는 설정 검증 오류.
+@derive(Copy, Eq, Show)
+pub enum ConcurrencyLimitConfigError {
+    /// `max_inflight`가 `0`으로 지정되어 어떠한 요청도 처리할 수 없음.
+    ZeroMaxInflight
+}
+
+/// `ConcurrencyLimit` 미들웨어 설정.
+@derive(Copy, Eq, Show)
+pub struct ConcurrencyLimitConfig {
+    /// 동시에 처리할 최대 인플라이트 요청 수(기본 `1024`, `0`이면 초기화 실패).
+    pub max_inflight: u64 = 1024u64
+    /// `503` 거부 응답에 실을 `Retry-After` 초 단위 값(`0`이면 재시도 폭주 방지를 위해 `1`로 클램프).
+    pub retry_after_secs: u64 = 1u64
+}
+
+/// 순수 인플라이트 슬롯 획득 전이 결과.
+@derive(Copy, Eq, Show)
+pub enum ConcurrencyStep {
+    /// 슬롯을 확보하고 다음 인플라이트 수로 전이함.
+    Acquired { next_inflight: u64 }
+    /// 상한에 도달했거나 `max_inflight == 0`이어서 즉시 `503`으로 거부함.
+    Rejected503
+}
+
+/// 현재 인플라이트 수와 상한을 받아 획득 전이를 계산하는 순수 함수(`pkg/verify` 전수 검증 대상).
+///
+/// 불변식: `current >= max_inflight` 또는 `current == std.u64.MAX`이면 오버플로 없이 `Rejected503`을 반환한다.
+pub fn try_acquire_slot_step(current: u64, max_inflight: u64) -> ConcurrencyStep {
+    if max_inflight == 0u64 || current >= max_inflight || current == std.u64.MAX {
+        ConcurrencyStep.Rejected503
+    } else {
+        ConcurrencyStep.Acquired { next_inflight: current + 1u64 }
+    }
+}
+
+/// 현재 인플라이트 수에서 `1`을 포화 감산해 다음 값을 계산하는 순수 함수.
+///
+/// 불변식: `current == 0`일 때 `u64::MAX` 언더플로 없이 `0`을 반환한다.
+pub fn release_slot_step(current: u64) -> u64 {
+    if current == 0u64 {
+        0u64
+    } else {
+        current - 1u64
+    }
+}
+
+/// 원자 카운터에서 CAS 루프로 슬롯 획득을 시도한다.
+///
+/// 상한 도달 시 즉시 `false`를 반환하고 뮤텍스·대기 큐·힙 할당을 전혀 사용하지 않는다.
+priv fn atomic_try_acquire(atom: std.sync.Atomic<u64>, max_inflight: u64) -> bool {
+    let init_cur: u64 = std.sync.Atomic.load(atom, std.sync.Ordering.Acquire)
+    loop (cur: u64 = init_cur) {
+        match try_acquire_slot_step(cur, max_inflight) {
+            .Rejected503 => return false
+            .Acquired { next_inflight } => {
+                let (observed, ok) = std.sync.Atomic.compare_exchange(
+                    atom,
+                    cur,
+                    next_inflight,
+                    std.sync.Ordering.AcqRel,
+                    std.sync.Ordering.Acquire
+                )
+                if ok {
+                    return true
+                }
+                continue(observed)
+            }
+        }
+    }
+}
+
+/// 원자 카운터에서 CAS 루프로 슬롯을 포화 해제한다(`0` 아래로 감산하지 않음).
+priv fn atomic_release(atom: std.sync.Atomic<u64>) {
+    let init_cur: u64 = std.sync.Atomic.load(atom, std.sync.Ordering.Acquire)
+    loop (cur: u64 = init_cur) {
+        let next: u64 = release_slot_step(cur)
+        if next == cur {
+            return
+        }
+        let (observed, ok) = std.sync.Atomic.compare_exchange(
+            atom,
+            cur,
+            next,
+            std.sync.Ordering.AcqRel,
+            std.sync.Ordering.Acquire
+        )
+        if ok {
+            return
+        }
+        continue(observed)
+    }
+}
+
+/// `Atomic<u64>` 기반의 공유 가능한 선형 인플라이트 카운터 핸들.
+///
+/// 수명 제약:
+/// - 복제 시 [[InflightCounter.share]]를 호출하고, 모든 소유 핸들은 [[InflightCounter.release]]로 해제한다.
+/// - 여러 태스크·테스트가 동일 상한 카운터를 관측하거나 공유할 때 사용한다.
+pub linear struct InflightCounter {
+    priv active: std.sync.Shared<std.sync.Atomic<u64>>
+    priv max_inflight: u64
+}
+
+/// 지정한 `max_inflight` 상한을 갖는 새 [[InflightCounter]]를 생성한다.
+///
+/// 제약: `max_inflight == 0`이면 [[ConcurrencyLimitConfigError.ZeroMaxInflight]]로 실패한다.
+pub fn InflightCounter.new(max_inflight: u64) -> InflightCounter fails { ConcurrencyLimitConfigError } {
+    if max_inflight == 0u64 {
+        fail ConcurrencyLimitConfigError.ZeroMaxInflight
+    }
+    InflightCounter {
+        active: std.sync.Shared.new_atomic(0u64)
+        max_inflight
+    }
+}
+
+/// 동일 원자 셀을 가리키는 추가 [[InflightCounter]] 핸들을 반환한다.
+pub fn InflightCounter.share(c: InflightCounter) -> InflightCounter {
+    InflightCounter {
+        active: std.sync.Shared.share(c.active)
+        max_inflight: c.max_inflight
+    }
+}
+
+/// 핸들을 소비하고 원자 참조 카운트를 감소시킨다.
+pub fn InflightCounter.release(move c: InflightCounter) {
+    let InflightCounter { active, .. } = move c
+    std.sync.Shared.release_atomic(move active)
+}
+
+/// 현재 인플라이트 요청 수를 `Acquire` 순서로 읽는다.
+pub fn InflightCounter.inflight(c: InflightCounter) -> u64 {
+    std.sync.Shared.with(c.active) { atom =>
+        std.sync.Atomic.load(atom, std.sync.Ordering.Acquire)
+    }
+}
+
+/// 설정된 최대 인플라이트 요청 상한을 반환한다.
+pub fn InflightCounter.max_inflight(c: InflightCounter) -> u64 {
+    c.max_inflight
+}
+
+/// 상한 이내이면 인플라이트 수를 1 증가시키고 `true`를 반환한다.
+pub fn InflightCounter.try_acquire(c: InflightCounter) -> bool {
+    std.sync.Shared.with(c.active) { atom =>
+        atomic_try_acquire(atom, c.max_inflight)
+    }
+}
+
+/// 인플라이트 수를 1 포화 감산해 해제한다(`0`에서는 no-op).
+pub fn InflightCounter.release_slot(c: InflightCounter) {
+    std.sync.Shared.with(c.active) { atom =>
+        atomic_release(atom)
+    }
+}
+
+/// `retry_after_secs`를 최소 `1`초로 클램프해 `Retry-After` 헤더 문자열로 사전 포맷한다.
+priv fn init_retry_after_str(secs: u64) -> str {
+    let eff: u64 = if secs == 0u64 { 1u64 } else { secs }
+    let out: str = ""
+    std.text.push_u64(mut out, eff)
+    out
+}
+
+/// `ConcurrencyLimitConfig`에서 `retry_after_secs`를 최소 `1`초로 클램프해 사전 포맷한다.
+priv fn init_retry_after_from_config(config: ConcurrencyLimitConfig) -> str {
+    init_retry_after_str(config.retry_after_secs)
+}
+
+/// `ConcurrencyLimit` 레이어 초기화 시 `max_inflight` 검증과 카운터 생성을 수행한다.
+priv fn init_inflight_counter(config: ConcurrencyLimitConfig) -> InflightCounter fails { ConcurrencyLimitConfigError } {
+    InflightCounter.new(config.max_inflight)?
+}
+
+/// `layer` 종료 `defer`용 비제네릭 카운터 해제 헬퍼.
+priv fn drop_inflight_counter(move c: InflightCounter) {
+    c.release()
+}
+
+/// `Retry-After` 헤더가 포함된 `503 Service Unavailable` Problem Details 응답을 반환한다.
+priv fn overload_response(retry_after: str) -> http.Response {
+    http.Response.status_problem(503u16).with_header("Retry-After", retry_after)
+}
+
+/// 락프리 `Atomic<u64>` 카운터로 인플라이트 요청 수를 제한하고 초과 시 즉시 `503`을 반환하는 미들웨어.
+///
+/// 배치 규칙:
+/// - 권장 파이프라인에서 `HealthRoutes` 안쪽, `AuthGuard` 바깥쪽에 배치해
+///   과부하 중에도 `/healthz`·`/readyz` 프로브 응답을 유지하고 비싼 인증·검증 비용 진입 전에 차단한다.
+/// - 획득 성공 직후 `defer`로 슬롯을 해제한다(정상 반환·조기 반환 공통).
+pub layer ConcurrencyLimit(config: ConcurrencyLimitConfig): http.App needs { http.App } fails { ConcurrencyLimitConfigError } {
+    let counter: InflightCounter = init_inflight_counter(config)?
+    let retry_after: str = init_retry_after_from_config(config)
+    defer drop_inflight_counter(move counter)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !counter.try_acquire() {
+            return overload_response(retry_after)
+        }
+        defer counter.release_slot()
+        http.App.handle(mut req)
+    }
+}
+
+/// 외부에서 생성한 공유 [[InflightCounter]]를 사용해 인플라이트 요청 수를 제한하는 미들웨어.
+///
+/// 수명 주의: 전달된 `counter` 소유권은 레이어가 인수하며 `provide` 종료 시 자동 `release()`된다.
+/// 호출자는 관측이 필요하면 미리 `counter.share()`로 별도 핸들을 보유해야 한다.
+pub layer ConcurrencyLimitShared(move counter: InflightCounter, retry_after_secs: u64): http.App needs { http.App } {
+    let retry_after: str = init_retry_after_str(retry_after_secs)
+    defer drop_inflight_counter(move counter)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !counter.try_acquire() {
+            return overload_response(retry_after)
+        }
+        defer counter.release_slot()
+        http.App.handle(mut req)
+    }
+}
