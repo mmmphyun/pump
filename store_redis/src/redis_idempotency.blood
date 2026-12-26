@@ -9,6 +9,9 @@
 /// - `complete`/`abort` 오류는 연결만 폐기하고 서버 트랩(`exit 101`) 없이 반환해 임대 TTL 만료에 위임한다.
 namespace pump.redis
 
+/// 확장 패키지 버전 문자열.
+pub const VERSION: str = "0.3.0"
+
 /// 허용할 최대 Redis 연결·읽기·쓰기 타임아웃(밀리초).
 pub const MAX_REDIS_TIMEOUT_MS: u64 = 5_000u64
 
