@@ -51,6 +51,7 @@ test "Validator.non_empty and trimmed_non_empty check ASCII and Unicode whitespa
     ok.trimmed_non_empty("e", "  한글  ")
     // ASCII 제어 문자(U+0001)는 Unicode White_Space가 아니므로 통과해야 한다.
     ok.trimmed_non_empty("f", "\u{0001}")
+    ok.trimmed_non_empty("mixed_ok", " \t\u{00A0}x")
     assert ok.is_ok()
     assert ok.len() == 0
     expect_finish_ok(move ok)
@@ -61,10 +62,11 @@ test "Validator.non_empty and trimmed_non_empty check ASCII and Unicode whitespa
     bad.trimmed_non_empty("ws_ascii", " \t\r\n ")
     // NBSP(U+00A0)와 전각 공백(U+3000)도 유니코드 공백으로 거부되어야 한다.
     bad.trimmed_non_empty("ws_unicode", "\u{00A0}\u{3000}")
+    bad.trimmed_non_empty("ws_mixed", " \t\u{00A0}\u{3000}")
     assert !bad.is_ok()
-    assert bad.len() == 4
+    assert bad.len() == 5
     let err = expect_finish_err(move bad)
-    assert err.issues.len() == 4
+    assert err.issues.len() == 5
     assert !err.truncated
 }
 
@@ -97,6 +99,31 @@ test "Validator.min_len, max_len, and max_bytes handle multi-byte UTF-8 and u64.
     assert err.issues[1].code == "max_len"
     assert err.issues[2].code == "max_len"
     assert err.issues[3].code == "max_bytes"
+    assert err.issues[4].code == "max_len"
+    assert err.issues[5].code == "min_len"
+}
+
+test "Validator.trimmed_non_empty matches std.text.is_whitespace across all ASCII bytes 0x00-0x7F" {
+    for i in 0u64..128u64 {
+        let buf = std.bytes.Bytes.new()
+        buf.push_byte(i.to_u8())
+        let s = (try buf.to_str()).ok() ?? ""
+        assert s.len() == 1u64
+        let expected_ws = for cp in s.chars() {
+            let is_ws = match std.text.Char.check(cp) {
+                .Some(ch) => std.text.is_whitespace(ch)
+                .None => false
+            }
+            if !is_ws {
+                break false
+            }
+        } else {
+            true
+        }
+        let v = Validator.new()
+        v.trimmed_non_empty("b", s)
+        assert v.is_ok() == !expected_ws
+    }
 }
 
 test "Validator numeric ranges handle i64.MIN, i64.MAX, and u64.MAX without overflow" {
