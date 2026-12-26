@@ -156,7 +156,9 @@ pub fn InflightCounter.try_acquire(c: InflightCounter) -> bool {
 }
 
 /// 인플라이트 수를 1 포화 감산해 해제한다(`0`에서는 no-op).
-pub fn InflightCounter.release_slot(c: InflightCounter) {
+///
+/// 보안 제약: 외부 관측자가 `share()` 핸들로 임의 호출해 동시성 상한을 우회하지 못하도록 `priv`로 제한한다.
+priv fn InflightCounter.release_slot(c: InflightCounter) {
     std.sync.Shared.with(c.active) { atom =>
         atomic_release(atom)
     }

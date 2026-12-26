@@ -116,7 +116,7 @@ test "verify.Model proves ConcurrencyLimit never exceeds cap or underflows" {
         deadlock: false
     })
     assert space.is_exhausted()
-    // inflight in {0,1,2,3} with rejected=false (4) + inflight=3 with rejected=true (1) = 5 states
+    // inflight 0..=3(rejected=false, 4개) + inflight 3(rejected=true, 1개) = 총 5상태
     assert space.states_len() == 5u64
     assert try_acquire_slot_step(std.u64.MAX, std.u64.MAX) is .Rejected503
     assert try_acquire_slot_step(0u64, 0u64) is .Rejected503
