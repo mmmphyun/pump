@@ -185,6 +185,54 @@ pub layer HealthProbe.AlwaysOk: HealthProbe {
     }
 }
 
+/// 항상 지정한 사유로 준비 미완료(`.Err(reason)`)를 반환하는 `HealthProbe` 구현(점검 모드·테스트용).
+///
+/// 주의: `reason`은 내부 로그·테스트 전용이며 `HealthRoutes`는 `/readyz` 응답 본문에 절대 노출하지 않는다.
+pub layer HealthProbe.Fail(reason: str): HealthProbe {
+    fn check_ready() -> Result<(), str> {
+        .Err(reason.clone())
+    }
+}
+
+/// 준비성 플래그(`Shared<Atomic<bool>>`)를 초기값으로 생성한다.
+pub fn readiness_flag_new(initial: bool) -> std.sync.Shared<std.sync.Atomic<bool>> {
+    std.sync.Shared.new_atomic(initial)
+}
+
+/// 준비성 플래그를 `Release` 순서로 갱신한다.
+pub fn readiness_flag_set(flag: std.sync.Shared<std.sync.Atomic<bool>>, ready: bool) {
+    std.sync.Shared.with(flag) { atom =>
+        std.sync.Atomic.store(atom, ready, std.sync.Ordering.Release)
+    }
+}
+
+/// 준비성 플래그를 `Acquire` 순서로 읽는다(락프리 0-alloc).
+pub fn readiness_flag_is_ready(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with(flag) { atom =>
+        std.sync.Atomic.load(atom, std.sync.Ordering.Acquire)
+    }
+}
+
+/// 준비성 플래그 핸들을 소비하고 참조 카운트를 감소시킨다.
+pub fn readiness_flag_release(move flag: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.release_atomic(move flag)
+}
+
+/// 안쪽 `HealthProbe`를 먼저 검사(fail-fast)하고 통과 시 원자 플래그(`flag`) 상태를 확인하는 합성 레이어.
+///
+/// 멀티워커 `shareable` 안전성과 락프리 0-alloc 조회를 보장하며,
+/// `provide` 블록에 여러 `HealthProbe.AndFlag`·`RedisHealthProbe`를 나열해 임의 개수를 좌->우 정적 체이닝할 수 있다.
+pub layer HealthProbe.AndFlag(flag: std.sync.Shared<std.sync.Atomic<bool>>, reason: str): HealthProbe needs { HealthProbe } {
+    fn check_ready() -> Result<(), str> {
+        HealthProbe.check_ready()?
+        if readiness_flag_is_ready(flag) {
+            .Ok(())
+        } else {
+            .Err(reason.clone())
+        }
+    }
+}
+
 /// 헬스·준비 응답에 `Cache-Control: no-store`와 `application/json`을 부여해 생성한다.
 ///
 /// 정적 리터럴 본문(23B 이하 inline SSO)만 전달하므로 힙 할당 없이 직렬화된다.

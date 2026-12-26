@@ -564,3 +564,88 @@ test "mount_table composes disjoint modules, merges contracts, and restores pref
     assert flat[1].operation == "users.get"
     assert flat[2].operation == "orders.create"
 }
+
+/// `readiness_flag_is_ready`가 힙 할당 0회임을 검증하는 비공개 래퍼.
+@budget(max_heap_allocs: 0)
+priv fn check_readiness_flag_zero_alloc(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    readiness_flag_is_ready(flag)
+}
+
+/// 테스트 전용 통과 프로브 앱(빈 라우터).
+priv layer EmptyProbeApp: http.App {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut req: http.Request) -> http.Response {
+        http.Response.status_problem(req.match_status)
+    }
+}
+
+test "HealthProbe Fail and AndFlag chain fail-fast, toggle dynamically, and hide reasons on /readyz" {
+    let f1 = readiness_flag_new(true)
+    defer readiness_flag_release(move f1)
+    let f2 = readiness_flag_new(true)
+    defer readiness_flag_release(move f2)
+    assert check_readiness_flag_zero_alloc(f1)
+
+    let drain_ok = DrainState.new()
+    defer drain_ok.release()
+    assert drain_ok.mark_ready()
+    let d1 = drain_ok.share()
+    defer d1.release()
+
+    provide {
+        HealthProbe.AlwaysOk
+        HealthProbe.AndFlag(f1, "secret-db-pass")
+        HealthProbe.AndFlag(f2, "secret-cache-pass")
+        EmptyProbeApp
+        HealthRoutes(d1)
+        ProblemErrors
+    } {
+        let client = try { TestClient.new()? } catch { _ => { assert false; return } }
+        let ok_res = client.send(TestRequest.get("/readyz"))
+        assert ok_res.status() == 200u16
+        assert ok_res.header("cache-control") == .Some("no-store")
+
+        // 첫 번째 플래그 false 전환 -> ProblemErrors 경유 503 RFC 9457 + no-store + 비밀 사유 미노출
+        readiness_flag_set(f1, false)
+        let bad1 = client.send(TestRequest.get("/readyz"))
+        assert bad1.status() == 503u16
+        assert bad1.header("cache-control") == .Some("no-store")
+        let b1 = bad1.body_text()?
+        assert b1 == "{\"title\":\"Service Unavailable\",\"status\":503}"
+        assert !b1.contains("secret-db-pass")
+        assert !b1.contains("secret-cache-pass")
+
+        // 동적 복구 -> 200
+        readiness_flag_set(f1, true)
+        assert client.send(TestRequest.get("/readyz")).status() == 200u16
+
+        // 두 번째 플래그 false 전환 -> 503 RFC 9457 + 비밀 사유 미노출
+        readiness_flag_set(f2, false)
+        let bad2 = client.send(TestRequest.get("/readyz"))
+        assert bad2.status() == 503u16
+        let b2 = bad2.body_text()?
+        assert b2 == "{\"title\":\"Service Unavailable\",\"status\":503}"
+        assert !b2.contains("secret-cache-pass")
+    }
+
+    // ProblemErrors 없이 HealthRoutes 직접 응답 시에도 고정 본문 + no-store + 사유 미노출 검증
+    let d2 = drain_ok.share()
+    defer d2.release()
+    let f3 = readiness_flag_new(true)
+    defer readiness_flag_release(move f3)
+    provide {
+        HealthProbe.Fail("secret-inner-token")
+        HealthProbe.AndFlag(f3, "secret-outer-token")
+        EmptyProbeApp
+        HealthRoutes(d2)
+    } {
+        let client = try { TestClient.new()? } catch { _ => { assert false; return } }
+        let res = client.send(TestRequest.get("/readyz"))
+        assert res.status() == 503u16
+        assert res.header("cache-control") == .Some("no-store")
+        let body = res.body_text()?
+        assert body == "{\"status\":\"not_ready\"}"
+        assert !body.contains("secret-inner-token")
+        assert !body.contains("secret-outer-token")
+    }
+}
