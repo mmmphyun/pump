@@ -585,8 +585,8 @@ priv fn has_disallowed_header_ctl(raw: [u8], start: u64, end: u64) -> bool {
 
 /// 응답의 원시 `headers` 문자열에서 허용 목록에 포함된 표현 헤더만 중복·제어 문자 없이 엄격 추출한다.
 ///
-/// 동일 허용 헤더가 중복되면 첫 등장만 채택하며(첫 항목이 CTL로 거부돼도 후속 중복을 채택하지 않는 fail-closed),
-/// `pump.redis`의 `validate_replay_headers` 불변식과 1:1로 맞춘다.
+/// 동일 허용 헤더가 중복되면 첫 등장만 채택한다(첫 항목이 CTL로 거부돼도 후속 중복을 채택하지 않는 fail-closed).
+/// 헤더 프레이밍이 손상된 경우(`.Malformed`) 부분 반환하지 않고 빈 문자열(`""`)을 반환한다.
 priv fn filter_replay_headers(headers: str) -> str {
     let raw: [u8] = headers
     let end: u64 = raw.len()
@@ -594,7 +594,8 @@ priv fn filter_replay_headers(headers: str) -> str {
     let out = std.bytes.Bytes.new()
     loop (at: u64 = 0u64) {
         match next_raw_header_line(raw, at, end) {
-            .Done | .Malformed => break
+            .Done => break
+            .Malformed => return ""
             .Line(line) => {
                 let bit = allowed_replay_header_bit(raw, line.name_start, line.name_end)
                 if bit != 0u8 && (seen_mask & bit) == 0u8 {

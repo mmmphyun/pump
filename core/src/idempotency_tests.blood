@@ -1713,12 +1713,97 @@ test "filter_replay_headers deduplicates repeated names, drops non-HTAB CTL, and
     let ctl_del = filter_replay_headers("Last-Modified: Mon\x7f\r\n")
     assert ctl_del == ""
 
+    let ctl_nul = filter_replay_headers("Location: /a\0b\r\n")
+    assert ctl_nul == ""
+
+    let ctl_bs = filter_replay_headers("Location: /a\x08b\r\n")
+    assert ctl_bs == ""
+
     // 첫 허용 헤더가 CTL로 거부돼도 후속 중복 헤더를 채택하지 않는 fail-closed 동작을 확인한다.
     let poisoned_then_dup = filter_replay_headers("ETag: \"bad\x07\"\r\nETag: \"second\"\r\n")
     assert poisoned_then_dup == ""
 
+    // 손상된 헤더 라인이 뒤에 이어지면 앞선 유효 헤더도 폐기하고 fail-closed로 ""를 반환한다.
+    assert filter_replay_headers("Location: /ok\r\nBadLine\r\n") == ""
+    assert filter_replay_headers("Location: /ok\r\nETag: ab\rcd\r\n") == ""
+    assert filter_replay_headers("Location: /ok\r\nETag: ab\ncd\r\n") == ""
+    assert filter_replay_headers("Location: /ok\r\n cont: fold\r\n") == ""
+    assert filter_replay_headers("Location: /ok\r\nETag : \"v1\"\r\n") == ""
+
     let htab = filter_replay_headers("Content-Language: ko\tKR\r\n")
     assert htab == "Content-Language: ko\tKR\r\n"
+}
+
+test "IdempotencyStore.InMemory honors per-call policy over layer cfg" {
+    let ok = try {
+        // cfg는 긴 TTL(5분)과 임대 비활성(0)으로 두고 호출별 policy 덮어쓰기를 검증한다.
+        let cfg_long = IdempotencyConfig {
+            ttl_ns: 300_000_000_000u64
+            inflight_lease_ns: 0u64
+        }
+        provide { IdempotencyStore.InMemory(cfg_long) } {
+            let scope_ttl = IdempotencyScope {
+                tenant_id: .None
+                subject: "policy-user"
+                method: http.Method.Post
+                route_pattern: "/orders"
+                key: "k-short-ttl"
+            }
+            let fp = [2u8; 32]
+            let short_ttl = IdempotencyStorePolicy { ttl_ns: 50u64, inflight_lease_ns: 0u64 }
+            assert IdempotencyStore.acquire(scope_ttl, fp, 1u64, 100u64, short_ttl) is .Proceed
+            let resp = IdempotencyCachedResponse {
+                status: 200u16
+                content_type: "text/plain"
+                headers: ""
+                body: IdempotencyCachedBody.Text("ok")
+            }
+            IdempotencyStore.complete(scope_ttl, 1u64, fp, IdempotencyCompletion.Cached(move resp), 100u64, short_ttl)
+            assert IdempotencyStore.acquire(scope_ttl, fp, 2u64, 149u64, short_ttl) is .Replay(_)
+            assert IdempotencyStore.acquire(scope_ttl, fp, 3u64, 150u64, short_ttl) is .Proceed
+
+            // cfg.inflight_lease_ns == 0이어도 policy.inflight_lease_ns > 0이면 만료 슬롯을 회수한다.
+            let scope_lease = IdempotencyScope {
+                tenant_id: .None
+                subject: "policy-user"
+                method: http.Method.Post
+                route_pattern: "/orders"
+                key: "k-policy-lease"
+            }
+            let with_lease = IdempotencyStorePolicy { ttl_ns: 1_000u64, inflight_lease_ns: 20u64 }
+            assert IdempotencyStore.acquire(scope_lease, fp, 4u64, 200u64, with_lease) is .Proceed
+            assert IdempotencyStore.acquire(scope_lease, fp, 5u64, 219u64, with_lease) is .Conflict409
+            assert IdempotencyStore.acquire(scope_lease, fp, 6u64, 220u64, with_lease) is .Proceed
+        }
+
+        // 반대로 cfg.inflight_lease_ns > 0이어도 policy.inflight_lease_ns == 0이면 회수하지 않는다.
+        let cfg_leased = IdempotencyConfig {
+            ttl_ns: 1_000u64
+            inflight_lease_ns: 10u64
+        }
+        provide { IdempotencyStore.InMemory(cfg_leased) } {
+            let scope_no_lease = IdempotencyScope {
+                tenant_id: .None
+                subject: "policy-user"
+                method: http.Method.Post
+                route_pattern: "/orders"
+                key: "k-no-lease"
+            }
+            let fp = [3u8; 32]
+            let no_lease = IdempotencyStorePolicy { ttl_ns: 1_000u64, inflight_lease_ns: 0u64 }
+            assert IdempotencyStore.acquire(scope_no_lease, fp, 7u64, 100u64, no_lease) is .Proceed
+            assert IdempotencyStore.acquire(scope_no_lease, fp, 8u64, 500u64, no_lease) is .Conflict409
+        }
+        true
+    } catch {
+        IdempotencyConfigError.InvalidHeaderName
+        | IdempotencyConfigError.ZeroMaxKeyLen
+        | IdempotencyConfigError.ZeroTtl
+        | IdempotencyConfigError.ZeroMaxEntries
+        | IdempotencyConfigError.ZeroMaxPerPrincipal
+        | IdempotencyConfigError.ZeroMaxTotalBytes => false
+    }
+    assert ok
 }
 
 test "IdempotencyStore.InMemory.complete with zero ttl_ns leaves slot InFlight" {
