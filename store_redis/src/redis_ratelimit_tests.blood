@@ -311,3 +311,66 @@ test "RedisRateLimitStore enforces GCRA over loopback RESP2, fails closed on err
         assert s4
     }
 }
+
+test "ClientPool clamps bounds and releases active slots on connect failure" {
+    provide {
+        std.sim.SimTapeStore
+        std.sim.SimClockStore
+        std.sim.SimNetStore
+        std.sim.NetEnv
+        std.sys.Dns.Memory
+        std.sys.Random.Fixed
+        std.sys.TlsRoots.Empty
+    } {
+        let p_default = new_client_pool(0u64)
+        defer drop_client_pool(move p_default)
+        let max_default: u64 = std.sync.Mutex.with(p_default) { p => p.max_conns }
+        assert max_default == DEFAULT_MAX_REDIS_CONNS
+
+        let p_capped = new_client_pool(999u64)
+        defer drop_client_pool(move p_capped)
+        let max_capped: u64 = std.sync.Mutex.with(p_capped) { p => p.max_conns }
+        assert max_capped == MAX_REDIS_CONNS_CAP
+
+        let p_exact = new_client_pool(3u64)
+        defer drop_client_pool(move p_exact)
+        let max_exact: u64 = std.sync.Mutex.with(p_exact) { p => p.max_conns }
+        assert max_exact == 3u64
+
+        // 연결 불가 환경에서 max_conns(2)를 초과해 연속 호출해도 슬롯이 누수되지 않는다.
+        let pool = new_client_pool(2u64)
+        defer drop_client_pool(move pool)
+        let cfg = basic_redis_config("127.0.0.1", 6379u16)
+        for _ in 0u64..5u64 {
+            let acquired = acquire_pooled_client(cfg, pool)
+            let failed_cleanly = match move acquired {
+                .None => true
+                .Some(c) => {
+                    c.close()
+                    false
+                }
+            }
+            assert failed_cleanly
+        }
+        let (active_after, idle_empty) = std.sync.Mutex.with(pool) { p => (p.active, p.idle is .None) }
+        assert active_after == 0u64
+        assert idle_empty
+        std.test.assert_eq("no sockets leaked on failed ClientPool connects", std.sim.NetCtrl.open_socket_count(), 0)
+
+        // active == max_conns 포화 시 소켓 연결 없이 즉시 Exhausted(.None)로 거부한다.
+        std.sync.Mutex.with(pool) { mut p => p.active = p.max_conns }
+        let sat = acquire_pooled_client(cfg, pool)
+        let sat_none = match move sat {
+            .None => true
+            .Some(c) => {
+                c.close()
+                false
+            }
+        }
+        assert sat_none
+        let active_sat: u64 = std.sync.Mutex.with(pool) { p => p.active }
+        assert active_sat == 2u64
+        std.sync.Mutex.with(pool) { mut p => p.active = 0u64 }
+        std.test.assert_eq("no sockets opened when ClientPool is saturated", std.sim.NetCtrl.open_socket_count(), 0)
+    }
+}
