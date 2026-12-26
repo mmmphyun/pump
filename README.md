@@ -18,9 +18,9 @@
 
 `pump`는 Blood 기본 패키지 `pkg/http`의 HTTP/1.1·HTTP/2 리액터, 라우터, `@derive(http.Api)`를 다시 구현하지 않습니다. 그 위에 컴파일 시점 `service`/`layer` 조합만으로 신뢰 경계 미들웨어, 선형 시간 입력 검증, OpenAPI `3.1.0` 생성, 테스트킷, 정적 다중 모듈 스파인을 얹는 구조입니다.
 
-- **제로 할당 핫 패스.** 인증, 요청 ID, 헤더 프레이밍 스캔, 동시성 카운터, 준비성 플래그, 레이트리밋 대기 계산, 멱등성 키 검증 등 핵심 경계에 `@budget(max_heap_allocs: 0)` 검증을 적용했습니다.
+- **제로 할당 핫 패스.** 역할 검사(`Principal.has_role`), 요청 ID, `traceparent`·원시 헤더 프레이밍 스캔, 동시성 카운터, 준비성 플래그, 레이트리밋 대기 계산, 멱등성 키 검증 등 핵심 경계에 `@budget(max_heap_allocs: 0)` 검증을 적용했습니다.
 - **컴파일 시점 의존성 주입.** `service`/`layer`로 조합하므로 런타임 DI 컨테이너나 리플렉션이 필요 없습니다. `core`와 선택 패키지(`ops`, `auth_jwt`, `store_redis`)를 분리해 불필요한 `.Env`·`.Stdio` 권한 상속도 차단했습니다.
-- **형식 검증과 실소켓 검증.** `AuthGuard`(`31`상태), `Idempotency`(`23`상태), `DrainState`(`16`엣지, `5`상태), `ConcurrencyLimit`(`5`상태)을 `pkg/verify`로 전수 탐색하고 `SIGTERM` 인플라이트 드레인과 실제 `redis-server` Lua 스크립트 실행까지 CI에서 직접 확인합니다.
+- **형식 검증과 실소켓 검증.** `AuthGuard`(`31`상태), `Idempotency`(`23`상태), `DrainState`(`5`상태 + `16`엣지 전수 루프), `ConcurrencyLimit`(`5`상태)을 `pkg/verify`로 전수 탐색하고 `SIGTERM` 인플라이트 드레인과 실제 `redis-server` Lua 스크립트 실행까지 CI에서 직접 확인합니다.
 - **가볍고 빠른 단일 바이너리.** Linux x86-64 `--release` 기준 전체 미들웨어 스택 서버가 `963K`(`0.94 MiB`)입니다. 동일 조건 단일 워커 Go `net/http`(`GOMAXPROCS=1`)와 비교하면 바이너리가 `6.3x` 작고 안정 RSS가 `4.5x` 낮습니다. ([CI Run `51904152169`](#벤치마크))
 - **기계적 버전 동기화.** `scripts/verify_version_sync.py`가 `workspace.blood`와 `core/package.blood`를 단일 진실 원천으로 삼아 매니페스트, `VERSION` 상수, CI, 한/영 README, `CHANGELOG.md`의 버전 불일치를 CI에서 바로 막습니다.
 
@@ -40,7 +40,7 @@ blood pkg lock
 ```
 
 - 코어 `pump`만 쓰면 `.Env`·`.Stdio` 권한 없이 설치됩니다. `pump.ops`만 단독 추가해도 `Grant { via: ["pump.ops", "pump"], caps: [...] }` 선언 덕분에 같은 커밋의 형제 `pump`가 함께 해소됩니다.
-- `http`와 `redis`가 모두 `tls`·`tls.io`에 의존하므로 `workspace.blood`와 소비자 매니페스트의 `grants`에는 `tls`·`tls.io`를 한 번씩만 적어야 합니다. 중복 선언 시 `blood pkg lock`이 `'grants' names 'tls' twice` 오류로 거부합니다.
+- `http`와 `redis`가 모두 `tls`·`tls.io`에 의존하므로 `workspace.blood`와 소비자 매니페스트의 `grants`에는 `tls`·`tls.io`를 한 번씩만 적어야 합니다. 중복 선언 시 `blood pkg lock`이 거부합니다.
 
 ## 예제
 
@@ -126,7 +126,7 @@ flowchart LR
 - `ConcurrencyLimit`은 `HealthRoutes` 안쪽, `AuthGuard` 바깥 위치입니다. 과부하 중에도 `/healthz`·`/readyz` 프로브는 응답하고 초과 요청은 비싼 인증·검증 진입 전에 `503` + `Retry-After`로 바로 걸러냅니다.
 - 운영 환경 기본값으로 `OpenApiRoute`는 `AuthGuard` 안쪽에 배치하고 `/healthz`·`/readyz`만 바깥에 둡니다.
 - `PrincipalSub`·`PrincipalTenant`·`Header` 기반 `RateLimit`은 반드시 `AuthGuard` 안쪽에 두어야 미인증 요청이 버킷이나 키 공간을 소모하지 못합니다.
-- `ProblemErrors`는 `4xx`·`5xx` 정규화 시 `Cache-Control: no-store` 허용 목록만 보존해 드레인 중 `/readyz` `503` 응답의 프록시 캐싱을 막습니다.
+- `ProblemErrors`는 `4xx`·`5xx` 정규화 시 `Allow`(`405`), `WWW-Authenticate`(`401`), `Retry-After`(`429`/`503`)와 `Cache-Control` 중 `no-store`만 허용 목록으로 보존해 드레인 중 `/readyz` `503` 응답의 프록시 캐싱을 막습니다.
 
 ## 패키지 구성
 

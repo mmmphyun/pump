@@ -18,9 +18,9 @@
 
 `pump` does not re-implement `pkg/http`'s HTTP/1.1 or HTTP/2 reactor, router, or `@derive(http.Api)`. It layers compile-time `service`/`layer` composition on top for trust-boundary middleware, linear-time validation, OpenAPI `3.1.0` generation, a test kit, and an optional static multi-module spine.
 
-- **Zero-allocation hot paths.** Authentication, request IDs, raw header framing scans, concurrency counters, readiness flags, retry-after math, and idempotency key checks are verified with `@budget(max_heap_allocs: 0)`.
+- **Zero-allocation hot paths.** Role checks (`Principal.has_role`), request IDs, `traceparent` and raw header framing scans, concurrency counters, readiness flags, retry-after math, and idempotency key checks are verified with `@budget(max_heap_allocs: 0)`.
 - **Compile-time dependency injection.** `service`/`layer` wiring replaces runtime DI containers and reflection. Separating `core/` from optional packages (`ops/`, `auth_jwt/`, `store_redis/`) keeps `.Env` and `.Stdio` out of core consumers.
-- **Model checking and live socket tests.** `AuthGuard` (`31` states), `Idempotency` (`23` states), `DrainState` (`16` edges, `5` states), and `ConcurrencyLimit` (`5` states) are exhaustively explored with `pkg/verify`, while CI also runs live in-flight `SIGTERM` drain and real `redis-server` Lua script checks.
+- **Model checking and live socket tests.** `AuthGuard` (`31` states), `Idempotency` (`23` states), `DrainState` (`5` states + `16`-edge exhaustive loop), and `ConcurrencyLimit` (`5` states) are exhaustively explored with `pkg/verify`, while CI also runs live in-flight `SIGTERM` drain and real `redis-server` Lua script checks.
 - **Tiny native binaries.** On Linux x86-64 `--release`, the full middleware benchmark server compiles to `963K` (`0.94 MiB`) — `6.3x` smaller than a single-worker Go `net/http` binary (`GOMAXPROCS=1`) with `4.5x` lower steady RSS. ([CI Run `51904152169`](#benchmarks))
 - **Automated version-sync gate.** `scripts/verify_version_sync.py` treats `workspace.blood` and `core/package.blood` as the single sources of truth and blocks drift across manifests, `VERSION` constants, CI, both READMEs, and `CHANGELOG.md`.
 
@@ -40,7 +40,7 @@ blood pkg lock
 ```
 
 - Using `pump` alone requires no `.Env` or `.Stdio` capabilities. Installing `pump.ops` standalone resolves its sibling `pump` from the same commit via `Grant { via: ["pump.ops", "pump"], caps: [...] }`.
-- Both `http` and `redis` depend on `tls` and `tls.io`, so list `tls` and `tls.io` only once in `grants` inside `workspace.blood` or consumer manifests. Duplicate entries fail `blood pkg lock` with `'grants' names 'tls' twice`.
+- Both `http` and `redis` depend on `tls` and `tls.io`, so list `tls` and `tls.io` only once in `grants` inside `workspace.blood` or consumer manifests. Duplicate entries are rejected by `blood pkg lock`.
 
 ## Examples
 
@@ -126,7 +126,7 @@ flowchart LR
 - Placing `ConcurrencyLimit` inside `HealthRoutes` and outside `AuthGuard` keeps `/healthz` and `/readyz` responsive during overload while shedding excess traffic with `503` + `Retry-After` before auth or validation runs.
 - In production configurations, keep `OpenApiRoute` inside `AuthGuard` and expose only `/healthz` and `/readyz` publicly.
 - Keep `PrincipalSub`, `PrincipalTenant`, and `Header` rate limiters inside `AuthGuard` so unauthenticated callers cannot drain buckets or exhaust key space.
-- `ProblemErrors` preserves allowlisted `Cache-Control: no-store` during `4xx`/`5xx` normalization so draining `/readyz 503` responses are never cached by proxies.
+- `ProblemErrors` preserves `Allow` (`405`), `WWW-Authenticate` (`401`), `Retry-After` (`429`/`503`), and allowlisted `Cache-Control: no-store` during `4xx`/`5xx` normalization so draining `/readyz 503` responses are never cached by proxies.
 
 ## Packages
 
