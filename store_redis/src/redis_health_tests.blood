@@ -372,11 +372,13 @@ priv fn run_singleflight_mock_server(
                     break
                 }
             } else if cmd.eq_ignore_ascii_case("PING") {
-                std.sync.Shared.with(ping_count) { a =>
-                    let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.AcqRel)
+                let prev_pings: u64 = std.sync.Shared.with(ping_count) { a =>
+                    std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.AcqRel)
                 }
-                let _ = started_barrier.wait()
-                let _ = release_barrier.wait()
+                if prev_pings == 0u64 {
+                    let _ = started_barrier.wait()
+                    let _ = release_barrier.wait()
+                }
                 if stop.load(std.sync.Ordering.Acquire) != 0u32 {
                     break
                 }
