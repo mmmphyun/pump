@@ -380,3 +380,182 @@ test "RateLimit combined with ProblemErrors preserves Retry-After on 429 and 503
         assert RlHitCounter.count() == 1u64
     }
 }
+
+/// `RateLimitStore.check` 호출 횟수를 세고 고정 결정을 반환하는 스파이 저장소.
+priv layer SpyRateLimitStore(
+    move calls: std.sync.Shared<std.sync.Atomic<u64>>,
+    decision: RateLimitStoreDecision,
+): RateLimitStore {
+    defer drop_rl_spy_atomic(move calls)
+
+    fn check(_scope: RateLimitScope, _policy: RateLimitPolicy, _now_ns: u64) -> RateLimitStoreDecision {
+        std.sync.Shared.with(calls) { a =>
+            let _ = std.sync.Atomic.fetch_add(a, 1u64, std.sync.Ordering.AcqRel)
+        }
+        decision
+    }
+}
+
+/// `layer` 종료 `defer`용 비제네릭 원자 핸들 해제 헬퍼.
+priv fn drop_rl_spy_atomic(move a: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.release_atomic(move a)
+}
+
+test "RateLimitWithStore with InMemory enforces quota and maps Unavailable503 to 503" {
+    let cfg = RateLimitConfig {
+        key: RateLimitKey.Header { name: "x-client" }
+        rate: ratelimit.Rate.per_second(1u64)
+        burst: 1u64
+        max_keys: 4u64
+    }
+    provide {
+        AtomicTestClock
+        RequestCtx.Empty
+        RlHitCounter.Slot
+        RateLimitStore.InMemory(cfg)
+        RlOkApp
+        RateLimitWithStore(cfg)
+        ProblemErrors
+    } {
+        let r1 = rl_build_req("X-Client: user-1\r\n")
+        assert http.App.handle(mut r1).status == 200u16
+
+        let r2 = rl_build_req("X-Client: user-1\r\n")
+        let denied = http.App.handle(mut r2)
+        assert denied.status == 429u16
+        assert denied.content_type == http.PROBLEM_MEDIA_TYPE
+        assert denied.header("Retry-After") == .Some("1")
+
+        // 다른 헤더 키는 별도 버킷을 사용한다.
+        let r3 = rl_build_req("X-Client: user-2\r\n")
+        assert http.App.handle(mut r3).status == 200u16
+        assert RlHitCounter.count() == 2u64
+    }
+
+    let spy_calls = std.sync.Shared.new_atomic(0u64)
+    let spy_obs = std.sync.Shared.share(spy_calls)
+    defer std.sync.Shared.release_atomic(move spy_obs)
+    provide {
+        AtomicTestClock
+        RequestCtx.Empty
+        RlHitCounter.Slot
+        SpyRateLimitStore(move spy_calls, RateLimitStoreDecision.Unavailable503)
+        RlOkApp
+        RateLimitWithStore(cfg)
+        ProblemErrors
+    } {
+        let r = rl_build_req("X-Client: user-1\r\n")
+        let res = http.App.handle(mut r)
+        assert res.status == 503u16
+        assert res.content_type == http.PROBLEM_MEDIA_TYPE
+        assert res.header("Retry-After") == .Some("1")
+        assert RlHitCounter.count() == 0u64
+    }
+    let count: u64 = std.sync.Shared.with(spy_obs) { a => a.load(std.sync.Ordering.Acquire) }
+    assert count == 1u64
+}
+
+test "RateLimitWithStore rejects unauth, invalid header, and zero burst before calling store" {
+    let sub_cfg = RateLimitConfig {
+        key: RateLimitKey.PrincipalSub
+        rate: ratelimit.Rate.per_second(1u64)
+        burst: 1u64
+    }
+    let c1 = std.sync.Shared.new_atomic(0u64)
+    let o1 = std.sync.Shared.share(c1)
+    defer std.sync.Shared.release_atomic(move o1)
+    provide {
+        AtomicTestClock
+        RequestCtx.Empty
+        RlHitCounter.Slot
+        SpyRateLimitStore(move c1, RateLimitStoreDecision.Allowed)
+        RlOkApp
+        RateLimitWithStore(sub_cfg)
+    } {
+        let r = rl_build_req("")
+        assert http.App.handle(mut r).status == 401u16
+    }
+    let calls1: u64 = std.sync.Shared.with(o1) { a => a.load(std.sync.Ordering.Acquire) }
+    assert calls1 == 0u64
+
+    let hdr_cfg = RateLimitConfig {
+        key: RateLimitKey.Header { name: "x-client", max_len: 4u64 }
+        rate: ratelimit.Rate.per_second(1u64)
+        burst: 0u64
+    }
+    let c2 = std.sync.Shared.new_atomic(0u64)
+    let o2 = std.sync.Shared.share(c2)
+    defer std.sync.Shared.release_atomic(move o2)
+    provide {
+        AtomicTestClock
+        RequestCtx.Empty
+        RlHitCounter.Slot
+        SpyRateLimitStore(move c2, RateLimitStoreDecision.Allowed)
+        RlOkApp
+        RateLimitWithStore(hdr_cfg)
+    } {
+        let bad = rl_build_req("X-Client: toolong\r\n")
+        assert http.App.handle(mut bad).status == 400u16
+
+        let zero_burst = rl_build_req("X-Client: ok\r\n")
+        let zres = http.App.handle(mut zero_burst)
+        assert zres.status == 429u16
+        assert zres.header("Retry-After").is_none()
+    }
+    let calls2: u64 = std.sync.Shared.with(o2) { a => a.load(std.sync.Ordering.Acquire) }
+    assert calls2 == 0u64
+}
+
+test "RateLimitStore InMemory normalizes Header case and isolates Global and PrincipalTenant scopes" {
+    assert encode_in_memory_scope_key(RateLimitScope.Header { name: "X-Client", value: "v1" })
+        == encode_in_memory_scope_key(RateLimitScope.Header { name: "x-client", value: "v1" })
+    assert encode_in_memory_scope_key(RateLimitScope.PrincipalSub("alice"))
+        != encode_in_memory_scope_key(RateLimitScope.PrincipalTenant("alice"))
+
+    let global_cfg = RateLimitConfig {
+        key: RateLimitKey.Global
+        rate: ratelimit.Rate.per_second(1u64)
+        burst: 1u64
+    }
+    provide {
+        AtomicTestClock
+        RequestCtx.Empty
+        RlHitCounter.Slot
+        RateLimitStore.InMemory(global_cfg)
+        RlOkApp
+        RateLimitWithStore(global_cfg)
+    } {
+        let r1 = rl_build_req("")
+        assert http.App.handle(mut r1).status == 200u16
+        let r2 = rl_build_req("")
+        assert http.App.handle(mut r2).status == 429u16
+        assert RlHitCounter.count() == 1u64
+    }
+
+    let tenant_cfg = RateLimitConfig {
+        key: RateLimitKey.PrincipalTenant
+        rate: ratelimit.Rate.per_second(1u64)
+        burst: 1u64
+        max_keys: 4u64
+    }
+    provide {
+        AtomicTestClock
+        RequestCtx.Slot
+        RlHitCounter.Slot
+        RateLimitStore.InMemory(tenant_cfg)
+        RlOkApp
+        RateLimitWithStore(tenant_cfg)
+    } {
+        RequestCtx.set_principal(Principal { subject: "alice", tenant_id: .Some("t-a") })
+        let r1 = rl_build_req("")
+        assert http.App.handle(mut r1).status == 200u16
+        let r2 = rl_build_req("")
+        assert http.App.handle(mut r2).status == 429u16
+
+        // 다른 테넌트는 별도 버킷을 사용한다.
+        RequestCtx.set_principal(Principal { subject: "alice", tenant_id: .Some("t-b") })
+        let r3 = rl_build_req("")
+        assert http.App.handle(mut r3).status == 200u16
+        assert RlHitCounter.count() == 2u64
+    }
+}

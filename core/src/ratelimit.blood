@@ -232,3 +232,186 @@ pub layer RateLimit(config: RateLimitConfig): http.App needs { http.App, Request
         }
     }
 }
+
+/// 분산 레이트리미터 저장소에서 버킷 네임스페이스를 격리하는 타입 지정 키.
+///
+/// 변형별 구분으로 `Global`, `PrincipalSub("global")`, `Header { name, value }` 간 키 충돌을 차단한다.
+@derive(Eq, Show)
+pub enum RateLimitScope {
+    /// 전역 단일 버킷.
+    Global
+    /// 인증 주체 `subject` 기반 버킷.
+    PrincipalSub(str)
+    /// 인증 주체 `tenant_id` 기반 버킷.
+    PrincipalTenant(str)
+    /// 요청 헤더 이름과 값 기반 버킷.
+    Header { name: str, value: str }
+}
+
+/// `RateLimitStore.check`에 전달하는 보충 속도·버스트 정책.
+@derive(Copy, Eq, Show)
+pub struct RateLimitPolicy {
+    /// 토큰 보충 속도(`ratelimit.Rate`).
+    pub rate: ratelimit.Rate
+    /// 최대 버스트 용량(`0`이면 모든 요청 거부).
+    pub burst: u64
+}
+
+/// `RateLimitStore.check`의 결정 결과.
+@derive(Copy, Eq, Show)
+pub enum RateLimitStoreDecision {
+    /// 요청 허용.
+    Allowed
+    /// 일시 거부(RFC 9110 `Retry-After` 계산용 나노초 대기 시간 포함).
+    Denied { retry_after_ns: u64 }
+    /// 버스트 상한 초과(`burst == 0` 등 `Retry-After` 미포함 `429`).
+    ExceedsBurst
+    /// 저장소 장애·설정 오류·키 상한 포화 시 fail-closed `503`.
+    Unavailable503
+}
+
+/// 외부·분산 레이트리밋 저장소(예: 인메모리, Redis)를 위한 공유 가능 서비스 경계.
+///
+/// 불변식:
+/// - 저장소 연결·타임아웃·프로토콜·키 상한 오류 시 항상 `Unavailable503`(fail-closed)을 반환해야 한다.
+/// - 모든 원격 I/O는 뮤텍스 임계 구역 밖에서 수행해야 한다.
+pub shareable service RateLimitStore {
+    /// `scope`와 `policy` 기준으로 현재 시각(`now_ns`)의 허용 여부를 판정한다.
+    fn check(scope: RateLimitScope, policy: RateLimitPolicy, now_ns: u64) -> RateLimitStoreDecision
+}
+
+/// `RateLimitConfig`에서 `RateLimitPolicy`를 추출한다(`layer` 초기화 제약 대응).
+priv fn init_rate_limit_policy(cfg: RateLimitConfig) -> RateLimitPolicy {
+    RateLimitPolicy {
+        rate: cfg.rate
+        burst: cfg.burst
+    }
+}
+
+/// `ratelimit.Decision`을 `RateLimitStoreDecision`으로 변환한다.
+priv fn to_store_decision(dec: ratelimit.Decision) -> RateLimitStoreDecision {
+    match dec {
+        .Allowed => RateLimitStoreDecision.Allowed
+        .Denied { retry_after_ns } => RateLimitStoreDecision.Denied { retry_after_ns }
+        .ExceedsBurst => RateLimitStoreDecision.ExceedsBurst
+    }
+}
+
+/// `RateLimitStoreDecision`을 거부 응답으로 변환한다. 허용 시 `.None`을 반환한다.
+priv fn store_decision_denied_response(dec: RateLimitStoreDecision) -> Option<http.Response> {
+    match dec {
+        .Allowed => .None
+        .Denied { retry_after_ns } => {
+            let secs = retry_after_secs_ceil(retry_after_ns)
+            .Some(http.Response.status_problem(429u16).with_header("Retry-After", "$secs"))
+        }
+        .ExceedsBurst => .Some(http.Response.status_problem(429u16))
+        .Unavailable503 => .Some(http.Response.status_problem(503u16).with_header("Retry-After", "1"))
+    }
+}
+
+/// 헤더 이름을 ASCII 소문자로 정규화해 `X-Client`와 `x-client`가 동일 버킷으로 매핑되게 한다.
+priv fn ascii_lowercase_str(s: str) -> str {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let b: u8 = raw[i]
+        let lower: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        out.push_byte(lower)
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// 인메모리 `KeyedLimiter`에서 변형별 네임스페이스 충돌을 막는 접두 키를 만든다.
+priv fn encode_in_memory_scope_key(scope: RateLimitScope) -> Option<str> {
+    match scope {
+        .Global => .None
+        .PrincipalSub(sub) => .Some("s:${sub}")
+        .PrincipalTenant(tid) => .Some("t:${tid}")
+        .Header { name, value } => {
+            let norm_name = ascii_lowercase_str(name)
+            .Some("h:${norm_name.len()}:${norm_name}:${value}")
+        }
+    }
+}
+
+/// 요청과 키 정책으로부터 네임스페이스가 분리된 [[RateLimitScope]]를 추출한다.
+priv fn resolve_rate_limit_scope(req: http.Request, key_cfg: RateLimitKey) -> Result<RateLimitScope, http.Response> needs { RequestCtx } {
+    match key_cfg {
+        .Global => .Ok(RateLimitScope.Global)
+        .PrincipalSub => match move resolve_rate_limit_key(req, key_cfg) {
+            .Ok(sub) => .Ok(RateLimitScope.PrincipalSub(sub))
+            .Err(res) => .Err(res)
+        }
+        .PrincipalTenant => match move resolve_rate_limit_key(req, key_cfg) {
+            .Ok(tid) => .Ok(RateLimitScope.PrincipalTenant(tid))
+            .Err(res) => .Err(res)
+        }
+        .Header { name, .. } => match move resolve_rate_limit_key(req, key_cfg) {
+            .Ok(value) => .Ok(RateLimitScope.Header { name: name.clone(), value })
+            .Err(res) => .Err(res)
+        }
+    }
+}
+
+/// 기존 `ratelimit.AtomicLimiter`/`KeyedLimiter`를 `RateLimitStore` 서비스로 노출하는 인메모리 구현.
+///
+/// 제약: `check`는 `policy.burst == 0`을 즉시 `ExceedsBurst`로 거부하며,
+/// 실제 토큰 보충 속도와 버스트는 레이어 초기화 시 전달한 `config`를 기준으로 집행한다.
+pub layer RateLimitStore.InMemory(config: RateLimitConfig): RateLimitStore fails { ratelimit.Error } {
+    let global_lim: ratelimit.AtomicLimiter = init_global_limiter(config)
+    let keyed_lim: std.sync.Shared<std.sync.Mutex<ratelimit.KeyedLimiter<str>>> =
+        init_keyed_limiter(config)?
+
+    fn check(scope: RateLimitScope, policy: RateLimitPolicy, now_ns: u64) -> RateLimitStoreDecision {
+        if policy.burst == 0u64 {
+            return RateLimitStoreDecision.ExceedsBurst
+        }
+        match encode_in_memory_scope_key(scope) {
+            .None => to_store_decision(global_lim.check(now_ns))
+            .Some(key) => {
+                let checked: Result<ratelimit.Decision, ratelimit.Error> =
+                    std.sync.Shared.with_mutex(keyed_lim) { mut lim =>
+                        try lim.check(key, now_ns)
+                    }
+                match checked {
+                    .Ok(dec) => to_store_decision(dec)
+                    .Err(err) => match err {
+                        ratelimit.Error.KeyLimitReached | ratelimit.Error.InvalidConfig =>
+                            RateLimitStoreDecision.Unavailable503
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 외부·분산 `RateLimitStore` 서비스를 주입받아 레이트리밋을 강제하는 `http.App` 미들웨어.
+///
+/// 배치 규칙:
+/// - `PrincipalSub`·`PrincipalTenant` 모드는 반드시 `AuthGuard` 안쪽에 배치한다.
+/// - 인증(`401`)·키 형식(`400`)·`burst == 0`(`429`) 거부는 스토어 호출(네트워크 I/O) 전에 끝낸다.
+pub layer RateLimitWithStore(config: RateLimitConfig): http.App needs { http.App, RequestCtx, RateLimitStore, std.sys.Clock } {
+    let policy: RateLimitPolicy = init_rate_limit_policy(config)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let scope: RateLimitScope = match move resolve_rate_limit_scope(req, config.key) {
+            .Ok(s) => s
+            .Err(res) => return res
+        }
+        if policy.burst == 0u64 {
+            return http.Response.status_problem(429u16)
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+        let dec = RateLimitStore.check(scope, policy, now_ns)
+        if store_decision_denied_response(dec) is .Some(res) {
+            return res
+        }
+        http.App.handle(mut req)
+    }
+}
