@@ -77,7 +77,7 @@ priv fn resolve_rate_limit_key(req: http.Request, key_cfg: RateLimitKey) -> Resu
     match key_cfg {
         .PrincipalSub => match move RequestCtx.principal_subject() {
             .Some(sub) => {
-                if sub.len() == 0u64 {
+                if sub.len() == 0u64 || is_blank_header_value(sub) {
                     .Err(http.Response.status_problem(401u16))
                 } else {
                     .Ok(sub)
@@ -142,6 +142,12 @@ priv fn resolve_rate_limit_key(req: http.Request, key_cfg: RateLimitKey) -> Resu
                             }
                             if s == e || e - s > eff_max {
                                 return .Err(http.Response.status_problem(400u16))
+                            }
+                            for i in s..e {
+                                let b: u8 = raw[i]
+                                if b != '\t' && (b < 0x20u8 || b == 0x7Fu8) {
+                                    return .Err(http.Response.status_problem(400u16))
+                                }
                             }
                             found = true
                             val_start = s

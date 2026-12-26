@@ -32,13 +32,13 @@ MANIFEST_PATHS = (
 )
 
 BLOOD_VERSION_REF_RE = re.compile(
-    rf"Blood\s*\(?`v?({SEMVER_TOKEN_RE})`\)?(?![0-9A-Za-z.\-])"
+    r"Blood\s*\(?`v?([0-9][^`\s\)]*)`\)?"
 )
 PUMP_INSTALL_TAG_RE = re.compile(
-    rf"github:mmmphyun/pump@v({SEMVER_TOKEN_RE})(?![0-9A-Za-z.\-])"
+    r"github:mmmphyun/pump@v([^\s`'\"\)]+)"
 )
 HISTORICAL_BLOOD_REF_RE = re.compile(
-    rf"`v[0-9]+\.[0-9]+\.[0-9]+`\s*\(\s*Blood\s*`v?{SEMVER_TOKEN_RE}`"
+    rf"`v({SEMVER_TOKEN_RE})`\s*\(\s*Blood\s*`v?{SEMVER_TOKEN_RE}`"
 )
 
 
@@ -83,14 +83,18 @@ def check_blood_refs(
     text: str,
     expected_blood: str,
     min_count: int = 1,
-    allow_historical_release_tuple: bool = False,
+    expected_pump_for_history: str | None = None,
 ) -> None:
     found_total = 0
     for lineno, line in enumerate(text.splitlines(), start=1):
-        # Exclude only an explicit prior-release tuple such as "`v0.2.1`(Blood `0.0.22`, ...)".
+        # Exclude only an explicit prior-release tuple whose pump version differs from the current release.
         ignored_spans: list[tuple[int, int]] = []
-        if allow_historical_release_tuple:
-            ignored_spans = [m.span() for m in HISTORICAL_BLOOD_REF_RE.finditer(line)]
+        if expected_pump_for_history is not None:
+            ignored_spans = [
+                m.span()
+                for m in HISTORICAL_BLOOD_REF_RE.finditer(line)
+                if m.group(1) != expected_pump_for_history
+            ]
         for match in BLOOD_VERSION_REF_RE.finditer(line):
             if any(start <= match.start() < end for start, end in ignored_spans):
                 continue
@@ -260,7 +264,7 @@ def verify(root: pathlib.Path, allow_missing_en_readme: bool) -> list[str]:
             readme_text,
             blood_ver,
             min_count=3,
-            allow_historical_release_tuple=True,
+            expected_pump_for_history=pump_ver,
         )
         check_pump_install_tags_in_readme(errors, readme_rel, readme_text, pump_ver)
 
@@ -278,7 +282,7 @@ def verify(root: pathlib.Path, allow_missing_en_readme: bool) -> list[str]:
             readme_en_text,
             blood_ver,
             min_count=3,
-            allow_historical_release_tuple=True,
+            expected_pump_for_history=pump_ver,
         )
         check_pump_install_tags_in_readme(errors, readme_en_rel, readme_en_text, pump_ver)
 
