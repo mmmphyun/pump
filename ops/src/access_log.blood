@@ -31,7 +31,7 @@ pub fn redact_header_value(name: str, value: str) -> str {
     }
 }
 
-/// HTTP 요청마다 메서드, 라우트 패턴, 상태 코드, 지연 시간(`ns`), `request_id`만 기록하는 레이어.
+/// HTTP 요청마다 메서드, 라우트 패턴, 상태 코드, 지연 시간(`ns`), `request_id`와 선택적 W3C `SpanContext`를 기록하는 레이어.
 ///
 /// 보안 제약 및 부작용:
 /// - `Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `Proxy-Authorization`을 포함한
@@ -39,6 +39,7 @@ pub fn redact_header_value(name: str, value: str) -> str {
 /// - 원시 URL/쿼리 문자열에 비밀값이 포함될 수 있으므로 매칭된 `req.route_pattern()`만 기록하며,
 ///   미매칭 또는 빈 패턴은 `"unmatched"`로 대체한다.
 /// - `request_id`가 채워진 상태로 기록되려면 `pump.RequestId` 레이어를 `AccessLog` 바깥쪽에 배치해야 한다.
+/// - W3C `SpanContext`가 기록되려면 `pump.TraceContext` 레이어를 `AccessLog` 바깥쪽에 배치해야 한다.
 /// - 단조 시계 역행이나 스큐가 발생해도 트랩 없이 `duration_ns = 0`으로 포화 감산한다.
 pub layer AccessLog: http.App needs { http.App, pump.RequestCtx, std.Log, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -57,13 +58,23 @@ pub layer AccessLog: http.App needs { http.App, pump.RequestCtx, std.Log, std.sy
         let duration_ns: u64 = if end_ns >= start_ns { end_ns - start_ns } else { 0u64 }
         let status: u64 = res.status.to_u64()
         let request_id: str = pump.RequestCtx.request_id()
-        std.Log.info("http.request", [
-            .Str("method", method),
-            .Str("route", route),
-            .Uint("status", status),
-            .Uint("duration_ns", duration_ns),
-            .Str("request_id", request_id),
-        ])
+        let span_ctx: Option<std.log.SpanContext> = match pump.RequestCtx.trace_context() {
+            .Some(tc) => tc.to_span_context()
+            .None => .None
+        }
+        std.Log.log(
+            std.log.Level.Info,
+            "pump.ops",
+            "http.request",
+            [
+                .Str("method", method),
+                .Str("route", route),
+                .Uint("status", status),
+                .Uint("duration_ns", duration_ns),
+                .Str("request_id", request_id),
+            ],
+            span_ctx,
+        )
         res
     }
 }

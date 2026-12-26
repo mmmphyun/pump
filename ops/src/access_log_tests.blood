@@ -206,4 +206,54 @@ test "AccessLog logs unmatched for routes without a matched pattern" {
         _ => assert false
     }
     assert !record_contains_secret(rec, "do-not-log")
+    assert rec.ctx.is_none()
+}
+
+test "AccessLog attaches native SpanContext when TraceContext runs outside AccessLog" {
+    let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let buf = log.Ring.Buffer.new(16u64)
+    defer buf.close()
+    let resp_traceparent: str = ""
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.Log.Null,
+        log.Ring(buf),
+        pump.RequestCtx.Slot,
+        AccessLogTestApp,
+        AccessLog,
+        pump.TraceContext(pump.TraceContextConfig {}),
+        pump.RequestId(pump.RequestIdConfig {}),
+    } {
+        let client = try {
+            pump.TestClient.new()?
+        } catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let req = pump.TestRequest.get("/ping")
+            .with_header("traceparent", incoming)
+            .with_header("Authorization", "Bearer top-secret-trace-token")
+        let res = client.send(req)
+        assert res.status() == 200u16
+        let .Some(tp) = res.header("traceparent") else {
+            assert false
+            return
+        }
+        resp_traceparent = tp
+    }
+    let recs = buf.drain()
+    assert recs.len() == 1u64
+    let rec = recs[0]
+    let .Some(sc) = rec.ctx else {
+        assert false
+        return
+    }
+    assert sc.to_traceparent() == resp_traceparent
+    assert sc.trace_id.to_hex() == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert sc.span_id.to_hex() != "00f067aa0ba902b7"
+    assert sc.is_sampled()
+    assert !record_contains_secret(rec, "top-secret-trace-token")
 }
