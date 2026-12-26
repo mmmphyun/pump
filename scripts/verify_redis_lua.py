@@ -133,8 +133,14 @@ def main() -> int:
             client.cmd("SET", rl_key, poison)
             res = client.cmd("EVAL", gcra_lua, "1", rl_key, "1000000", "1000000")
             assert res == [1, 0], f"failed to recover from poison tat={poison!r}: {res!r}"
+            stored = client.cmd("GET", rl_key)
+            assert isinstance(stored, str) and stored.isdigit(), f"non-integer stored tat: {stored!r}"
 
         assert client.cmd("EVAL", gcra_lua, "1", rl_key, "0", "0") == [-1, 0]
+        assert client.cmd("EVAL", gcra_lua, "1", rl_key, "nan", "0") == [-1, 0]
+        assert client.cmd("EVAL", gcra_lua, "1", rl_key, "inf", "0") == [-1, 0]
+        assert client.cmd("EVAL", gcra_lua, "1", rl_key, "1000000", "nan") == [-1, 0]
+        assert client.cmd("EVAL", gcra_lua, "1", rl_key, "1000000", "inf") == [-1, 0]
 
         # 2. Verify idempotency Lua fencing: ACQUIRED -> CONFLICT -> stale COMPLETE=0 -> COMPLETE=1 -> REPLAY -> MISMATCH -> ABORT
         idem_key = "pump:test:idem"
