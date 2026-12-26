@@ -4,6 +4,38 @@ All notable changes to `pump` will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) within Blood pre-1.0 constraints.
 
+## [0.4.0] - 2026-12-26
+
+### Added
+- `core/src/concurrency.blood`: 락프리 `Atomic<u64>` 기반 `InflightCounter`, `ConcurrencyLimit`, `ConcurrencyLimitShared` 미들웨어 추가(`max_inflight == 0` 초기화 거부, `retry_after_secs == 0 -> 1` 클램프, 즉시 `503 + Retry-After`, `release_inflight_slot` 비공개화, `pkg/verify` 5상태 전수 검증, `@budget(max_heap_allocs: 0)` 검증, `std.tasks.PoolTasks` 병렬 경합 테스트).
+- `core/src/ctx.blood` & `core/src/trace.blood`: `RequestCtx` 내 락프리 `has_trace` 플래그와 `RequestSlotState` 추가 및 `pkg/http`의 `http.TraceContext`를 재사용하는 W3C `traceparent` 미들웨어 구현(원시 헤더 1패스 스캔으로 중복·비정상·`> 128B` 거부, 항상 서버 신규 `span_id` 발급, CSPRNG 실패/all-zero 무트랩 폴백, `@budget(max_heap_allocs: 0)` 검증).
+- `ops/src/access_log.blood`: `AccessLog`가 `pump.RequestCtx.trace_context()`를 `std.Log.log(..., span_ctx)`로 네이티브 연계(기존 민감 헤더·쿼리·본문 마스킹 유지).
+- `core/src/ratelimit.blood`: 분산 레이트리밋 서비스 경계 `RateLimitScope`, `RateLimitPolicy`, `RateLimitStoreDecision`, `shareable service RateLimitStore`, `RateLimitStore.InMemory`, `RateLimitWithStore` 추가(헤더 이름 ASCII 소문자 정규화, 정책 불일치 fail-closed `503`).
+- `store_redis/src/redis_common.blood`: `pump.redis` 공통 `VERSION`, 검증, 해시, 유계 `ClientPool`(`idle: Option<redis.Client>`, `active <= max_conns`, 기본 `8`, 상한 `64`) 및 락 밖 `EVAL`/`PING` 헬퍼 추출.
+- `store_redis/src/redis_ratelimit.blood`: Redis 서버 `TIME` 기반 원자적 GCRA Lua 스크립트 `RedisRateLimitStore` 추가(`redis.replicate_commands()` 호환, `ARGV`·`tat` `NaN`/`Inf`/과도 미래값 위생 처리, `string.format('%.0f', ...)`, `MAX_GCRA_WINDOW_US = 10^15 us`, `1us`/`1M RPS` 클램프, 루프백 RESP2 테스트).
+- `core/src/module.blood`: `shareable` `HealthProbe.Fail`, `HealthProbe.AndFlag`, `readiness_flag_*` 헬퍼(`@budget(max_heap_allocs: 0)`) 추가.
+- `store_redis/src/redis_health.blood`: `PING` 기반 `RedisHealthProbe` 추가(안쪽 프로브 fail-fast 단락 평가, 기본 `1000ms` TTL 캐시·이중 확인 `singleflight`로 `/readyz` 증폭 DoS 차단, 고정 오류 문자열 은폐, 루프백 RESP2 테스트).
+- `scripts/verify_version_sync.py`: `workspace.blood`(Blood 버전) 및 `core/package.blood`(`pump` 버전)를 단일 진실 원천으로 삼는 버전 동기화 자동 검증 게이트 추가 및 CI 연동.
+- `scripts/verify_redis_lua.py`: 실제 `redis-server` 대상 `ACQUIRE_LUA`·`COMPLETE_LUA`·`ABORT_LUA`·`GCRA_LUA` 직접 `EVAL` 검증(`nan`/`inf`/`1e18`/`1e30`/`garbage` 독성 키 복구, `ARGV` 변조 차단, 펜싱 토큰 검증) 및 CI 연동.
+- `README.en.md`: 영문 README 추가 및 상단 상호 언어 전환 링크 배치(`verify_version_sync.py` 영구 필수화).
+
+### Changed
+- `core`, `ops`, `auth_jwt`, `store_redis`, `bench/middleware_bench` 매니페스트 및 `pump`·`pump.ops`·`pump.jwt`·`pump.redis` `VERSION` 상수를 `0.4.0`으로 일괄 승격(기존 `pump`·`pump.ops` `0.1.0` 드리프트 해소 포함).
+- `examples/modular_app`: `TraceContext`(`RequestId` 안쪽·`AccessLog` 바깥쪽) 및 `ConcurrencyLimit`(`HealthRoutes` 안쪽·`AuthGuard` 바깥쪽) 연동.
+- `.github/workflows/ci.yml`: 외부 소비자 스모크(`core_only`, `with_ops`, `with_redis`)에 `v0.4.0` 신규 API 검증 확장, `verify_version_sync.py` 및 `verify_redis_lua.py` 필수 단계 추가.
+- `README.md`: 오픈소스 표준 가독성 구조로 개편 및 `humanize-korean` 윤문 적용.
+- `bench/RESULTS.md`, `bench/results.json`: Linux CI Run `51904152169` 실측 결과 반영.
+- `bench/TARGETS.md`: `ConcurrencyLimit` `pkg/verify` 5상태 모델 추가.
+- `SECURITY.md`: `ConcurrencyLimit`, `TraceContext`, `RateLimitStore`/`RedisRateLimitStore`, `RedisHealthProbe` 신뢰 경계 및 운영 제약 반영.
+
+### Fixed
+- `core/src/ratelimit.blood`: `RateLimitKey.Header` 원시 1패스 스캔으로 중복·비정상·공백·비-HTAB CTL·비-UTF-8 헤더 `400` 거부, `PrincipalSub` 공백 `401` 거부, `PrincipalTenant` 공백 `400` 거부.
+- `store_redis/src/*_tests.blood`: 루프백 모의 서버 `defer`에 `mock_wake_accept(port)` 추가해 조기 실패 시 `Task.join` 교착 차단.
+
+### Verified
+- 코드 커밋 Linux x86-64 CI Run `51904152169` (`025c7e6`, Blood `0.0.23`, Go `1.26.12`): `pkg: 11 verified dependencies`, `blood check` 통과, `blood lint` `0`건, `blood test` `172/172`, `blood test --release --skip-tag vm-fuzz` `171/171`, `PASS in-flight SIGTERM drain: readyz=503, inflight=201, exit=0`, `PASS live redis-server Lua verification`, 외부 소비자 5종 통과, E2E 벤치마크 `0` errors(`pump` vs `raw_pkg_http` RPS: `S1 87.6%`, `S2 90.4%`, `S3 93.0%`, `S4 94.7%`; p99: `S1 0.97x`, `S2 1.51x`, `S3 0.90x`, `S4 1.07x`).
+- 클린 컨텍스트 레드팀 감사 Pass 2 재검증(`9f8ed99c-10e4-4b23-8abd-5e72ba452765`): `VERDICT: PASS`.
+
 ## [0.3.0] - 2026-12-25
 
 ### Added
