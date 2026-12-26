@@ -47,6 +47,10 @@ test "Validator.non_empty and trimmed_non_empty check ASCII and Unicode whitespa
     ok.non_empty("a", "x")
     ok.trimmed_non_empty("b", "  ok  ")
     ok.trimmed_non_empty("c", "한글😀")
+    ok.trimmed_non_empty("d", "a")
+    ok.trimmed_non_empty("e", "  한글  ")
+    // ASCII 제어 문자(U+0001)는 Unicode White_Space가 아니므로 통과해야 한다.
+    ok.trimmed_non_empty("f", "\u{0001}")
     assert ok.is_ok()
     assert ok.len() == 0
     expect_finish_ok(move ok)
@@ -72,6 +76,7 @@ test "Validator.min_len, max_len, and max_bytes handle multi-byte UTF-8 and u64.
     ok.min_len("s", s, 0)
     ok.min_len("s", s, 3)
     ok.max_len("s", s, 3)
+    ok.max_len("ko2", "한글", 2)
     ok.max_len("s", s, std.u64.MAX)
     ok.max_bytes("s", s, 10)
     ok.max_len("empty", "", 0)
@@ -81,15 +86,17 @@ test "Validator.min_len, max_len, and max_bytes handle multi-byte UTF-8 and u64.
     let bad = Validator.new()
     bad.min_len("too_short", s, 4)
     bad.max_len("too_long", s, 2)
+    bad.max_len("ko3", "한글아", 2)
     bad.max_bytes("too_many_bytes", s, 9)
     bad.max_len("non_empty_zero", "a", 0)
     bad.min_len("empty_one", "", 1)
-    assert bad.len() == 5
+    assert bad.len() == 6
     let err = expect_finish_err(move bad)
-    assert err.issues.len() == 5
+    assert err.issues.len() == 6
     assert err.issues[0].code == "min_len"
     assert err.issues[1].code == "max_len"
-    assert err.issues[2].code == "max_bytes"
+    assert err.issues[2].code == "max_len"
+    assert err.issues[3].code == "max_bytes"
 }
 
 test "Validator numeric ranges handle i64.MIN, i64.MAX, and u64.MAX without overflow" {

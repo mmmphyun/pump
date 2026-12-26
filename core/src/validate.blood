@@ -167,7 +167,30 @@ pub fn Validator.non_empty(mut v: Validator, field: str, value: str) {
 }
 
 /// 문자열에 유니코드 공백(`White_Space`)이 아닌 스칼라가 하나 이상 있는지 힙 할당 없이 검증한다.
+///
+/// 순수 ASCII 입력은 바이트 스캔으로 즉시 판정하고(`White_Space`: `0x09..=0x0D`, `0x20`),
+/// 비-ASCII 바이트를 만나면 `chars()` 기반 유니코드 판별로 폴백한다.
 pub fn Validator.trimmed_non_empty(mut v: Validator, field: str, value: str) {
+    let n = value.len()
+    if n == 0u64 {
+        v.record(field, "required", "must not be blank")
+        return
+    }
+    let saw_non_ascii = for i in 0..n {
+        let b = value.byte(i)
+        if b >= 0x80u8 {
+            break true
+        }
+        if b != 0x20u8 && (b < 0x09u8 || b > 0x0Du8) {
+            return
+        }
+    } else {
+        false
+    }
+    if !saw_non_ascii {
+        v.record(field, "required", "must not be blank")
+        return
+    }
     for cp in value.chars() {
         let is_ws = match std.text.Char.check(cp) {
             .Some(ch) => std.text.is_whitespace(ch)
@@ -199,9 +222,13 @@ pub fn Validator.min_len(mut v: Validator, field: str, value: str, min: u64) {
 
 /// 문자열의 유니코드 스칼라 개수가 `max` 이하인지 검증한다.
 ///
+/// UTF-8 스칼라 수는 바이트 길이를 넘지 않으므로 `value.len() <= max`이면 순회 없이 통과한다.
 /// 증가 전 `count == max`를 검사하므로 `max == std.u64.MAX`에서도 오버플로가 발생하지 않으며,
 /// 상한을 넘는 즉시 순회를 중단한다.
 pub fn Validator.max_len(mut v: Validator, field: str, value: str, max: u64) {
+    if value.len() <= max {
+        return
+    }
     let count: u64 = 0
     for _ in value.chars() {
         if count == max {
