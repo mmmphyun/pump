@@ -557,5 +557,40 @@ test "RateLimitStore InMemory normalizes Header case and isolates Global and Pri
         let r3 = rl_build_req("")
         assert http.App.handle(mut r3).status == 200u16
         assert RlHitCounter.count() == 2u64
+
+        // 공백 전용 tenant_id는 400으로 거부한다.
+        RequestCtx.set_principal(Principal { subject: "alice", tenant_id: .Some("   ") })
+        let r_blank = rl_build_req("")
+        assert http.App.handle(mut r_blank).status == 400u16
     }
+
+    // InMemory 스토어에 초기화 config와 다른 policy를 넘기면 fail-closed Unavailable503을 반환한다.
+    let mismatch_policy = RateLimitPolicy { rate: ratelimit.Rate.per_second(99u64), burst: 5u64 }
+    provide { RateLimitStore.InMemory(tenant_cfg) } {
+        assert RateLimitStore.check(RateLimitScope.PrincipalTenant("t-a"), mismatch_policy, 0u64) is .Unavailable503
+    }
+
+    // 중복 헤더 키는 모호성 방지를 위해 스토어 호출 전 400으로 거부한다.
+    let hdr_cfg = RateLimitConfig {
+        key: RateLimitKey.Header { name: "x-client" }
+        rate: ratelimit.Rate.per_second(1u64)
+        burst: 1u64
+        max_keys: 4u64
+    }
+    let spy = std.sync.Shared.new_atomic(0u64)
+    let spy_obs = std.sync.Shared.share(spy)
+    defer std.sync.Shared.release_atomic(move spy_obs)
+    provide {
+        AtomicTestClock
+        RequestCtx.Empty
+        RlHitCounter.Slot
+        SpyRateLimitStore(move spy, RateLimitStoreDecision.Allowed)
+        RlOkApp
+        RateLimitWithStore(hdr_cfg)
+    } {
+        let dup = rl_build_req("X-Client: a\r\nx-client: b\r\n")
+        assert http.App.handle(mut dup).status == 400u16
+    }
+    let dup_calls: u64 = std.sync.Shared.with(spy_obs) { a => a.load(std.sync.Ordering.Acquire) }
+    assert dup_calls == 0u64
 }

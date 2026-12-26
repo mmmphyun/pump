@@ -85,7 +85,7 @@ priv fn resolve_rate_limit_key(req: http.Request, key_cfg: RateLimitKey) -> Resu
             }
             .None => .Err(http.Response.status_problem(401u16))
         }
-        // 미인증(401)과 테넌트 누락 인증 주체(400)를 구분하면서도 roles/scopes 복제는 피한다.
+        // 미인증(401)과 테넌트 누락·공백 인증 주체(400)를 구분하면서도 roles/scopes 복제는 피한다.
         .PrincipalTenant => match move RequestCtx.principal_subject() {
             .Some(sub) => {
                 if sub.len() == 0u64 {
@@ -93,7 +93,7 @@ priv fn resolve_rate_limit_key(req: http.Request, key_cfg: RateLimitKey) -> Resu
                 } else {
                     match move RequestCtx.principal_tenant_id() {
                         .Some(tid) => {
-                            if tid.len() == 0u64 {
+                            if tid.len() == 0u64 || is_blank_header_value(tid) {
                                 .Err(http.Response.status_problem(400u16))
                             } else {
                                 .Ok(tid)
@@ -111,14 +111,51 @@ priv fn resolve_rate_limit_key(req: http.Request, key_cfg: RateLimitKey) -> Resu
             } else {
                 max_len
             }
-            match move req.header(name) {
-                .Some(v) => {
-                    if v.len() == 0u64 || v.len() > eff_max {
-                        .Err(http.Response.status_problem(400u16))
-                    } else {
-                        .Ok(v)
+            if eff_max == 0u64 {
+                return .Err(http.Response.status_problem(400u16))
+            }
+            let raw: [u8] = req.rx.view_of()
+            let (start, end) = match raw_header_bounds(raw, req.head.headers) {
+                .Some(b) => b
+                .None => return .Err(http.Response.status_problem(400u16))
+            }
+            let found: bool = false
+            let val_start: u64 = 0u64
+            let val_end: u64 = 0u64
+            loop (at: u64 = start) {
+                match next_raw_header_line(raw, at, end) {
+                    .Done => break
+                    .Malformed => return .Err(http.Response.status_problem(400u16))
+                    .Line(line) => {
+                        if std.bytes.eq_ignore_ascii_case(raw, line.name_start, line.name_end, name) {
+                            // 중복 헤더 스머글링 및 버킷 모호성을 fail-closed 400으로 거부한다.
+                            if found {
+                                return .Err(http.Response.status_problem(400u16))
+                            }
+                            let s: u64 = line.val_start
+                            while s < line.val_end && (raw[s] == ' ' || raw[s] == '\t') {
+                                s += 1u64
+                            }
+                            let e: u64 = line.val_end
+                            while e > s && (raw[e - 1u64] == ' ' || raw[e - 1u64] == '\t') {
+                                e -= 1u64
+                            }
+                            if s == e || e - s > eff_max {
+                                return .Err(http.Response.status_problem(400u16))
+                            }
+                            found = true
+                            val_start = s
+                            val_end = e
+                        }
+                        continue(line.next_at)
                     }
                 }
+            }
+            if !found {
+                return .Err(http.Response.status_problem(400u16))
+            }
+            match (try std.bytes.to_str(raw[val_start..val_end])).ok() {
+                .Some(v) => .Ok(v)
                 .None => .Err(http.Response.status_problem(400u16))
             }
         }
@@ -357,9 +394,11 @@ priv fn resolve_rate_limit_scope(req: http.Request, key_cfg: RateLimitKey) -> Re
 
 /// 기존 `ratelimit.AtomicLimiter`/`KeyedLimiter`를 `RateLimitStore` 서비스로 노출하는 인메모리 구현.
 ///
-/// 제약: `check`는 `policy.burst == 0`을 즉시 `ExceedsBurst`로 거부하며,
-/// 실제 토큰 보충 속도와 버스트는 레이어 초기화 시 전달한 `config`를 기준으로 집행한다.
+/// 제약:
+/// - `check`는 `policy.burst == 0`을 즉시 `ExceedsBurst`로 거부하며,
+///   레이어 초기화 `config`와 다른 `policy`(rate/burst 불일치)는 fail-closed `Unavailable503`으로 거부한다.
 pub layer RateLimitStore.InMemory(config: RateLimitConfig): RateLimitStore fails { ratelimit.Error } {
+    let expected_policy: RateLimitPolicy = init_rate_limit_policy(config)
     let global_lim: ratelimit.AtomicLimiter = init_global_limiter(config)
     let keyed_lim: std.sync.Shared<std.sync.Mutex<ratelimit.KeyedLimiter<str>>> =
         init_keyed_limiter(config)?
@@ -367,6 +406,9 @@ pub layer RateLimitStore.InMemory(config: RateLimitConfig): RateLimitStore fails
     fn check(scope: RateLimitScope, policy: RateLimitPolicy, now_ns: u64) -> RateLimitStoreDecision {
         if policy.burst == 0u64 {
             return RateLimitStoreDecision.ExceedsBurst
+        }
+        if policy != expected_policy {
+            return RateLimitStoreDecision.Unavailable503
         }
         match encode_in_memory_scope_key(scope) {
             .None => to_store_decision(global_lim.check(now_ns))
